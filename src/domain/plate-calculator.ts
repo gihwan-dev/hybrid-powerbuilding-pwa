@@ -2,7 +2,8 @@ import type { PlateBreakdown, PlatePairCount } from './types';
 
 export const DEFAULT_BAR_WEIGHT_KG = 20;
 
-export const STANDARD_PLATES_KG = [25, 20, 15, 10, 5, 2.5, 1.25] as const;
+// The gym has no 1.25kg plates, so 2.5kg is the smallest step per side
+export const STANDARD_PLATES_KG = [25, 20, 15, 10, 5, 2.5] as const;
 
 export function calculatePlateBreakdown(
   targetWeightKg: number,

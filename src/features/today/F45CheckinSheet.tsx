@@ -11,14 +11,15 @@ export interface F45CheckinSheetProps {
   dayKey: DayKey;
   defaultFocus?: string;
   existingLog?: F45SessionLog;
+  /** What the class is called on this program: F45 on the classic routine, HIIT otherwise. */
+  label?: 'F45' | 'HIIT';
 }
 
-const FOCUS_PRESETS = [
-  { id: '하이브리드', title: 'F45 하이브리드' },
-  { id: '카디오', title: 'F45 카디오' },
-  { id: '하체 집중', title: 'F45 하체 집중' },
-  { id: '상체 집중', title: 'F45 상체 집중' },
-] as const;
+const FOCUS_PRESET_IDS = ['하이브리드', '카디오', '하체 집중', '상체 집중'] as const;
+
+function buildFocusPresets(label: string) {
+  return FOCUS_PRESET_IDS.map((id) => ({ id, title: `${label} ${id}` }));
+}
 
 const RPE_VALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
@@ -33,6 +34,7 @@ const IMPACT_OPTIONS: readonly {
 ];
 
 function resolveInitialTitle(
+  label: string,
   existingLog?: F45SessionLog,
   defaultFocus?: string,
 ): string {
@@ -40,9 +42,9 @@ function resolveInitialTitle(
     return existingLog.classTitle;
   }
   if (defaultFocus?.includes('카디오')) {
-    return 'F45 카디오';
+    return `${label} 카디오`;
   }
-  return 'F45 하이브리드';
+  return `${label} 하이브리드`;
 }
 
 export function F45CheckinSheet({
@@ -52,12 +54,14 @@ export function F45CheckinSheet({
   dayKey,
   defaultFocus,
   existingLog,
+  label = 'F45',
 }: F45CheckinSheetProps) {
+  const focusPresets = buildFocusPresets(label);
   const logF45Session = useWorkoutStore((s) => s.logF45Session);
   const { triggerTapHaptic } = useSoundHaptics();
 
   const [classTitle, setClassTitle] = useState<string>(() =>
-    resolveInitialTitle(existingLog, defaultFocus),
+    resolveInitialTitle(label, existingLog, defaultFocus),
   );
   const [rpe, setRpe] = useState<number>(existingLog?.rpe ?? 7);
   const [lowerBodyImpact, setLowerBodyImpact] = useState<LowerBodyImpact>(
@@ -66,13 +70,13 @@ export function F45CheckinSheet({
 
   useEffect(() => {
     if (open) {
-      setClassTitle(resolveInitialTitle(existingLog, defaultFocus));
+      setClassTitle(resolveInitialTitle(label, existingLog, defaultFocus));
       setRpe(existingLog?.rpe ?? 7);
       setLowerBodyImpact(
         existingLog?.lowerBodyImpact ?? (dayKey === 'wed' ? 'low' : 'medium'),
       );
     }
-  }, [open, existingLog, defaultFocus, dayKey]);
+  }, [open, existingLog, defaultFocus, dayKey, label]);
 
   const handleSave = () => {
     triggerTapHaptic();
@@ -84,7 +88,11 @@ export function F45CheckinSheet({
       lowerBodyImpact,
       durationMinutes: 45,
     });
-    showToast('F45 출석과 피로도를 기록했어요');
+    showToast(
+      label === 'F45'
+        ? 'F45 출석과 피로도를 기록했어요'
+        : 'HIIT 강도와 피로도를 기록했어요',
+    );
     onClose();
   };
 
@@ -92,14 +100,14 @@ export function F45CheckinSheet({
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="F45 출석 기록하기"
+      title={label === 'F45' ? 'F45 출석 기록하기' : 'HIIT 기록하기'}
       description="수업 유형과 체감 강도를 터치 한 번으로 기록해요"
     >
       <div className="space-y-5">
         <div className="space-y-2">
           <p className="text-[13px] font-semibold text-[#4E5968]">수업 유형</p>
           <div className="grid grid-cols-2 gap-2">
-            {FOCUS_PRESETS.map((preset) => {
+            {focusPresets.map((preset) => {
               const isSelected = classTitle === preset.title;
               return (
                 <button

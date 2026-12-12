@@ -8,6 +8,18 @@ import {
   prescribeSession,
   recalculateLiveBackoff,
 } from '../domain/progression-engine';
+import { DEFAULT_PT_PARTS } from '../domain/day-plan';
+import {
+  getMealPlanById,
+  getMealPlanForDate,
+  resolveLineFood,
+  type DietDayLog,
+} from '../domain/diet';
+import {
+  DEFAULT_PROGRAM_ID,
+  findTemplateById,
+  getProgram,
+} from '../domain/program';
 import {
   DEFAULT_USER_PROFILE,
   findExerciseById,
@@ -22,7 +34,11 @@ import type {
   LowerBodyImpact,
   OneRmMap,
   PrescribedExercise,
+  PtBodyPart,
+  PtSessionLog,
   RecoveryCheckLog,
+  SlotKind,
+  WeekLayout,
   UserProfile,
   WeightExerciseLog,
   WeightSessionLog,
@@ -105,6 +121,12 @@ function buildDefaultDemoPersistedState(
     activeSession: null,
     lastCompletedSummary: null,
     settings: cloneSettings(settings),
+    programId: DEFAULT_PROGRAM_ID,
+    customDefaultWeeks: {},
+    weekLayoutOverrides: {},
+    liftChoices: {},
+    ptLogs: [],
+    dietLogs: [],
   };
 }
 
@@ -122,6 +144,12 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     activeSession: null,
     lastCompletedSummary: null,
     settings: cloneSettings(settings),
+    programId: DEFAULT_PROGRAM_ID,
+    customDefaultWeeks: {},
+    weekLayoutOverrides: {},
+    liftChoices: {},
+    ptLogs: [],
+    dietLogs: [],
   };
 }
 
@@ -163,6 +191,12 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     activeSession: state.activeSession,
     lastCompletedSummary: state.lastCompletedSummary,
     settings: state.settings,
+    programId: state.programId,
+    customDefaultWeeks: state.customDefaultWeeks,
+    weekLayoutOverrides: state.weekLayoutOverrides,
+    liftChoices: state.liftChoices,
+    ptLogs: state.ptLogs,
+    dietLogs: state.dietLogs,
   };
 }
 
@@ -206,6 +240,28 @@ function loadInitialPersistedState(
   const fallback = buildDefaultDemoPersistedState(todayISO);
   persistState(storage, fallback);
   return fallback;
+}
+
+function getDietDraft(
+  dietLogs: DietDayLog[],
+  dateISO: string,
+): DietDayLog | null {
+  const validDate = IsoDateSchema.safeParse(dateISO);
+  if (!validDate.success) return null;
+  const existing = dietLogs.find((log) => log.dateISO === validDate.data);
+  if (existing && getMealPlanById(existing.planId)) return existing;
+  return {
+    dateISO: validDate.data,
+    planId: getMealPlanForDate(validDate.data).id,
+    meals: {},
+  };
+}
+
+function upsertDietLog(dietLogs: DietDayLog[], next: DietDayLog): DietDayLog[] {
+  const exists = dietLogs.some((log) => log.dateISO === next.dateISO);
+  return exists
+    ? dietLogs.map((log) => (log.dateISO === next.dateISO ? next : log))
+    : [...dietLogs, next];
 }
 
 function createSessionId(prefix: string): string {
@@ -465,6 +521,9 @@ function buildFinalizedSessionPatch(
     id: activeSession.id,
     dateISO: activeSession.dateISO,
     dayKey: activeSession.dayKey,
+    ...(activeSession.templateId !== undefined
+      ? { templateId: activeSession.templateId }
+      : {}),
     cycleWeek: activeSession.cycleWeek,
     title: activeSession.title,
     durationMinutes,
@@ -613,6 +672,8 @@ function commitSetWithRir(
 export interface StartWorkoutOptions {
   applyCnsTrim?: boolean;
   dateISO?: string;
+  /** Which session to run; defaults to the classic routine for dayKey. */
+  templateId?: string;
 }
 
 export interface SetDraftPatch {
@@ -628,6 +689,12 @@ export interface LogF45Input {
   rpe: number;
   lowerBodyImpact: LowerBodyImpact;
   durationMinutes?: number;
+  note?: string;
+}
+
+export interface LogPtInput {
+  dateISO: string;
+  parts: PtBodyPart[];
   note?: string;
 }
 
@@ -658,6 +725,25 @@ export interface WorkoutStoreActions {
   dismissCompletedSummary: () => void;
   logF45Session: (input: LogF45Input) => void;
   toggleRecoveryCheckItem: (dateISO: string, itemId: string) => void;
+  setProgram: (programId: string) => void;
+  /** Change one day's slot for the week starting mondayISO only. */
+  setWeekSlot: (mondayISO: string, dayKey: DayKey, slot: SlotKind) => void;
+  /** Keep this week's layout as the program's default from now on. */
+  saveWeekAsDefault: (mondayISO: string) => void;
+  /** Drop this week's changes and go back to the default week. */
+  resetWeekLayout: (mondayISO: string) => void;
+  /** Pick a lift template for a date; null goes back to the recommendation. */
+  chooseLiftTemplate: (dateISO: string, templateId: string | null) => void;
+  logPtSession: (input: LogPtInput) => void;
+  removePtSession: (dateISO: string) => void;
+  toggleMealDone: (dateISO: string, mealId: string) => void;
+  /** Swap one line of a meal; picking the line's default food clears the swap. */
+  swapMealFood: (
+    dateISO: string,
+    mealId: string,
+    lineId: string,
+    foodId: string,
+  ) => void;
   loadDemoData: () => void;
   resetToLiveCleanState: () => void;
   updateUserProfile: (patch: Partial<Omit<UserProfile, 'baseOneRm'>>) => void;
@@ -719,8 +805,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
       startWorkout: (dayKey, options) => {
         commitPersisted((state) => {
+          const template = findTemplateById(options?.templateId);
           const prescribed = prescribeSession({
             dayKey,
+            ...(template ? { template } : {}),
             cycleWeek: state.currentCycleWeek,
             weightLogs: state.weightLogs,
             baseOneRm: state.userProfile.baseOneRm,
@@ -749,6 +837,9 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           const activeSession: ActiveWorkoutSession = {
             id: createSessionId('session'),
             dayKey,
+            ...(finalPrescribed.templateId !== undefined
+              ? { templateId: finalPrescribed.templateId }
+              : {}),
             dateISO,
             title: finalPrescribed.title,
             startedAtMs: Date.now(),
@@ -1102,8 +1193,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             [targetExercise.exerciseId]: nextUseAlt,
           };
 
+          const sessionTemplate = findTemplateById(session.templateId);
           let prescribed = prescribeSession({
             dayKey: session.dayKey,
+            ...(sessionTemplate ? { template: sessionTemplate } : {}),
             cycleWeek: session.cycleWeek,
             weightLogs: state.weightLogs,
             baseOneRm: state.userProfile.baseOneRm,
@@ -1296,9 +1389,162 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         });
       },
 
+      setProgram: (programId) => {
+        commitPersisted((state) => {
+          const program = getProgram(programId);
+          if (program.id === state.programId) return null;
+          // Day picks and this-week changes belong to the old program.
+          return {
+            programId: program.id,
+            weekLayoutOverrides: {},
+            liftChoices: {},
+          };
+        });
+      },
+
+      setWeekSlot: (mondayISO, dayKey, slot) => {
+        commitPersisted((state) => {
+          if (!IsoDateSchema.safeParse(mondayISO).success) return null;
+          const program = getProgram(state.programId);
+          const current: WeekLayout = state.weekLayoutOverrides[mondayISO] ?? {
+            ...(state.customDefaultWeeks[program.id] ?? program.defaultWeek),
+          };
+          if (current[dayKey] === slot) return null;
+          return {
+            weekLayoutOverrides: {
+              ...state.weekLayoutOverrides,
+              [mondayISO]: { ...current, [dayKey]: slot },
+            },
+          };
+        });
+      },
+
+      saveWeekAsDefault: (mondayISO) => {
+        commitPersisted((state) => {
+          const layout = state.weekLayoutOverrides[mondayISO];
+          if (!layout) return null;
+          const program = getProgram(state.programId);
+          const { [mondayISO]: _saved, ...restOverrides } =
+            state.weekLayoutOverrides;
+          return {
+            customDefaultWeeks: {
+              ...state.customDefaultWeeks,
+              [program.id]: { ...layout },
+            },
+            weekLayoutOverrides: restOverrides,
+          };
+        });
+      },
+
+      resetWeekLayout: (mondayISO) => {
+        commitPersisted((state) => {
+          if (!state.weekLayoutOverrides[mondayISO]) return null;
+          const { [mondayISO]: _dropped, ...restOverrides } =
+            state.weekLayoutOverrides;
+          return { weekLayoutOverrides: restOverrides };
+        });
+      },
+
+      chooseLiftTemplate: (dateISO, templateId) => {
+        commitPersisted((state) => {
+          if (!IsoDateSchema.safeParse(dateISO).success) return null;
+          const { [dateISO]: _previous, ...rest } = state.liftChoices;
+          if (templateId === null) {
+            return state.liftChoices[dateISO] ? { liftChoices: rest } : null;
+          }
+          const program = getProgram(state.programId);
+          if (!program.templates.some((t) => t.id === templateId)) return null;
+          return { liftChoices: { ...rest, [dateISO]: templateId } };
+        });
+      },
+
+      logPtSession: (input) => {
+        commitPersisted((state) => {
+          const validDate = IsoDateSchema.safeParse(input.dateISO);
+          if (!validDate.success) return null;
+          const parts = input.parts.length > 0
+            ? [...new Set(input.parts)]
+            : [...DEFAULT_PT_PARTS];
+          const existing = state.ptLogs.find(
+            (log) => log.dateISO === validDate.data,
+          );
+          const note = input.note?.trim();
+          const entry: PtSessionLog = {
+            id: existing?.id ?? createSessionId('pt'),
+            dateISO: validDate.data,
+            dayKey: getDayKeyFromIsoDate(validDate.data),
+            parts,
+            ...(note ? { note } : {}),
+          };
+          return {
+            ptLogs: existing
+              ? state.ptLogs.map((log) => (log === existing ? entry : log))
+              : [...state.ptLogs, entry],
+          };
+        });
+      },
+
+      removePtSession: (dateISO) => {
+        commitPersisted((state) => {
+          if (!state.ptLogs.some((log) => log.dateISO === dateISO)) return null;
+          return {
+            ptLogs: state.ptLogs.filter((log) => log.dateISO !== dateISO),
+          };
+        });
+      },
+
+      toggleMealDone: (dateISO, mealId) => {
+        commitPersisted((state) => {
+          const draft = getDietDraft(state.dietLogs, dateISO);
+          if (!draft) return null;
+          const plan = getMealPlanById(draft.planId);
+          if (!plan?.meals.some((meal) => meal.id === mealId)) return null;
+          const current = draft.meals[mealId] ?? { done: false, picks: {} };
+          return {
+            dietLogs: upsertDietLog(state.dietLogs, {
+              ...draft,
+              meals: {
+                ...draft.meals,
+                [mealId]: { ...current, done: !current.done },
+              },
+            }),
+          };
+        });
+      },
+
+      swapMealFood: (dateISO, mealId, lineId, foodId) => {
+        commitPersisted((state) => {
+          const draft = getDietDraft(state.dietLogs, dateISO);
+          if (!draft) return null;
+          const meal = getMealPlanById(draft.planId)?.meals.find(
+            (m) => m.id === mealId,
+          );
+          const line = meal?.lines.find((l) => l.id === lineId);
+          if (!line) return null;
+          const resolved = resolveLineFood(line, { [lineId]: foodId });
+          if (resolved.id !== foodId) return null;
+
+          const current = draft.meals[mealId] ?? { done: false, picks: {} };
+          const { [lineId]: _old, ...otherPicks } = current.picks;
+          const picks =
+            foodId === line.defaultFoodId
+              ? otherPicks
+              : { ...otherPicks, [lineId]: foodId };
+          return {
+            dietLogs: upsertDietLog(state.dietLogs, {
+              ...draft,
+              meals: { ...draft.meals, [mealId]: { ...current, picks } },
+            }),
+          };
+        });
+      },
+
       loadDemoData: () => {
         commitPersisted((state) => ({
           ...buildDefaultDemoPersistedState(getLocalTodayIso(), state.settings),
+          // The chosen program and saved week are preferences, not records.
+          programId: state.programId,
+          customDefaultWeeks: state.customDefaultWeeks,
           isWorkoutOverlayOpen: false,
         }));
       },
@@ -1306,6 +1552,9 @@ export function createWorkoutStore(customStorage?: Storage | null) {
       resetToLiveCleanState: () => {
         commitPersisted((state) => ({
           ...buildCleanPersistedState(state.settings),
+          // The chosen program and saved week are preferences, not records.
+          programId: state.programId,
+          customDefaultWeeks: state.customDefaultWeeks,
           isWorkoutOverlayOpen: false,
         }));
       },

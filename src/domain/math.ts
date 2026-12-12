@@ -12,6 +12,37 @@ export function roundTo2_5(value: number): number {
   return rounded === 0 ? 0 : Number(rounded.toFixed(2));
 }
 
+/** The gym has no 1.25kg plates, so a loaded bar moves in 5kg steps. */
+export const BARBELL_INCREMENT_KG = 5;
+export const SMALL_INCREMENT_KG = 2.5;
+
+export function roundTo5(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round(value / BARBELL_INCREMENT_KG) * BARBELL_INCREMENT_KG;
+  return rounded === 0 ? 0 : Number(rounded.toFixed(2));
+}
+
+export function isPlateLoaded(
+  equipment: string,
+  unit: string,
+): boolean {
+  return unit === 'kg' && (equipment === 'barbell' || equipment === 'trapbar');
+}
+
+/** Smallest weight change this movement can make at the gym. */
+export function getLoadIncrementKg(equipment: string, unit: string): number {
+  return isPlateLoaded(equipment, unit) ? BARBELL_INCREMENT_KG : SMALL_INCREMENT_KG;
+}
+
+/** Snaps plate-loaded weights to 5kg; other equipment keeps its weight. */
+export function roundToGymIncrement(
+  value: number,
+  equipment: string,
+  unit: string,
+): number {
+  return isPlateLoaded(equipment, unit) ? roundTo5(value) : value;
+}
+
 export function roundToHalf(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const rounded = Math.round(value * 2) / 2;

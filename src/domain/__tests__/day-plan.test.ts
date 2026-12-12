@@ -1,0 +1,226 @@
+import {
+  countPtSessionsInWeek,
+  recommendLiftTemplate,
+  resolveDayPlan,
+  resolveLogTemplateId,
+  resolveWeekLayout,
+} from '../day-plan';
+import { CLASSIC_PROGRAM, PT_PROGRAM } from '../program';
+import type {
+  F45SessionLog,
+  LowerBodyImpact,
+  WeightSessionLog,
+} from '../types';
+
+function liftLog(
+  dateISO: string,
+  templateId: string | undefined,
+  firstExerciseId: string,
+): WeightSessionLog {
+  return {
+    id: `w_${dateISO}`,
+    dateISO,
+    dayKey: 'mon',
+    ...(templateId ? { templateId } : {}),
+    cycleWeek: 1,
+    title: 'x',
+    exercises: [
+      {
+        exerciseId: firstExerciseId,
+        exerciseName: firstExerciseId,
+        role: 'top',
+        usedAlternative: false,
+        sets: [{ setNumber: 1, weightKg: 100, actualReps: 5, rir: 2, completed: true }],
+      },
+    ],
+  };
+}
+
+function hiitLog(dateISO: string, impact: LowerBodyImpact): F45SessionLog {
+  return {
+    id: `h_${dateISO}`,
+    dateISO,
+    dayKey: 'mon',
+    classTitle: 'HIIT',
+    rpe: 8,
+    lowerBodyImpact: impact,
+  };
+}
+
+const EMPTY_LAYOUT_STATE = { customDefaultWeeks: {}, weekLayoutOverrides: {} };
+
+// Week of Monday 2026-12-07. PT default: mon pt, tue lift, wed hiit,
+// thu pt, fri lift, sat hiit, sun lift.
+const PT_WEEK = PT_PROGRAM.defaultWeek;
+
+describe('lift recommendation for the PT program', () => {
+  it('puts a leg day before tomorrow\'s HIIT when nothing is done yet', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-08',
+      weekLayout: PT_WEEK,
+      weightLogs: [],
+      f45Logs: [],
+    });
+    expect(rec?.templateId).toBe('pt_lower_a');
+    expect(rec?.reasons).toEqual([
+      '이번 주 아직 안 했어요',
+      '하체는 HIIT 전날이 나아요',
+    ]);
+    expect(rec?.warning).toBeUndefined();
+  });
+
+  it('skips legs the day after a hard HIIT and picks what is left this week', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-13',
+      weekLayout: PT_WEEK,
+      weightLogs: [
+        liftLog('2026-12-08', 'pt_lower_a', 'squat_top'),
+        liftLog('2026-12-11', 'pt_lower_b_chest', 'deadlift_top'),
+      ],
+      f45Logs: [hiitLog('2026-12-12', 'high')],
+    });
+    expect(rec?.templateId).toBe('pt_chest_arms');
+    expect(rec?.doneTemplateIds).toEqual(['pt_lower_a', 'pt_lower_b_chest']);
+    expect(rec?.reasons).toContain('어제 HIIT로 하체가 지쳤어요, 하체는 쉬어요');
+  });
+
+  it('still picks the only template left when it is legs, with a warning', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-13',
+      weekLayout: PT_WEEK,
+      weightLogs: [
+        liftLog('2026-12-08', 'pt_lower_a', 'squat_top'),
+        liftLog('2026-12-11', 'pt_chest_arms', 'bench_top'),
+      ],
+      f45Logs: [hiitLog('2026-12-12', 'medium')],
+    });
+    expect(rec?.templateId).toBe('pt_lower_b_chest');
+    expect(rec?.warning).toContain('하체 루틴만 남아서');
+  });
+
+  it('ignores an easy HIIT the day before', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-13',
+      weekLayout: PT_WEEK,
+      weightLogs: [
+        liftLog('2026-12-08', 'pt_lower_a', 'squat_top'),
+        liftLog('2026-12-11', 'pt_chest_arms', 'bench_top'),
+      ],
+      f45Logs: [hiitLog('2026-12-12', 'low')],
+    });
+    expect(rec?.templateId).toBe('pt_lower_b_chest');
+    expect(rec?.warning).toBeUndefined();
+  });
+
+  it('starts the rotation again once all three are done this week', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-13',
+      weekLayout: PT_WEEK,
+      weightLogs: [
+        liftLog('2026-12-08', 'pt_lower_a', 'squat_top'),
+        liftLog('2026-12-09', 'pt_chest_arms', 'bench_top'),
+        liftLog('2026-12-11', 'pt_lower_b_chest', 'deadlift_top'),
+      ],
+      f45Logs: [],
+    });
+    expect(rec?.templateId).toBe('pt_lower_a');
+    expect(rec?.reasons[0]).toBe('이번 주 3개 루틴을 다 했어요');
+  });
+
+  it('does not count last week or today towards this week', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-08',
+      weekLayout: { ...PT_WEEK, wed: 'rest' },
+      weightLogs: [
+        liftLog('2026-12-06', 'pt_lower_a', 'squat_top'),
+        liftLog('2026-12-08', 'pt_lower_a', 'squat_top'),
+      ],
+      f45Logs: [],
+    });
+    expect(rec?.doneTemplateIds).toEqual([]);
+    expect(rec?.templateId).toBe('pt_lower_a');
+  });
+
+  it('recognises older logs without a template id by their first exercise', () => {
+    expect(resolveLogTemplateId(liftLog('2026-12-01', undefined, 'bench_top'), PT_PROGRAM)).toBe('pt_chest_arms');
+    expect(resolveLogTemplateId(liftLog('2026-12-01', undefined, 'squat_top'), PT_PROGRAM)).toBe('pt_lower_a');
+    expect(resolveLogTemplateId(liftLog('2026-12-01', undefined, 'speed_bench'), PT_PROGRAM)).toBeUndefined();
+    expect(resolveLogTemplateId(liftLog('2026-12-01', 'upper_a', 'bench_top'), CLASSIC_PROGRAM)).toBe('upper_a');
+  });
+});
+
+describe('day plan', () => {
+  it('keeps the classic weekday routine on the classic program', () => {
+    const base = {
+      program: CLASSIC_PROGRAM,
+      ...EMPTY_LAYOUT_STATE,
+      liftChoices: {},
+      weightLogs: [],
+      f45Logs: [],
+    };
+    expect(resolveDayPlan({ ...base, dateISO: '2026-12-07' }).slot).toBe('hiit');
+    const tue = resolveDayPlan({ ...base, dateISO: '2026-12-08' });
+    expect(tue.slot).toBe('lift');
+    expect(tue.template?.id).toBe('upper_a');
+    expect(tue.templateSource).toBe('fixed');
+    expect(resolveDayPlan({ ...base, dateISO: '2026-12-10' }).slot).toBe('rest');
+    expect(resolveDayPlan({ ...base, dateISO: '2026-12-13' }).template?.id).toBe('lower_b');
+  });
+
+  it('lets a picked template win over the recommendation and keeps the reasons', () => {
+    const plan = resolveDayPlan({
+      program: PT_PROGRAM,
+      ...EMPTY_LAYOUT_STATE,
+      dateISO: '2026-12-08',
+      liftChoices: { '2026-12-08': 'pt_chest_arms' },
+      weightLogs: [],
+      f45Logs: [],
+    });
+    expect(plan.template?.id).toBe('pt_chest_arms');
+    expect(plan.templateSource).toBe('chosen');
+    expect(plan.recommendation?.templateId).toBe('pt_lower_a');
+  });
+
+  it('uses this week\'s changes, then the saved default, then the program default', () => {
+    const custom = { ...PT_WEEK, mon: 'lift' as const, tue: 'pt' as const };
+    const thisWeek = { ...PT_WEEK, mon: 'rest' as const };
+    expect(resolveWeekLayout(PT_PROGRAM, '2026-12-07', EMPTY_LAYOUT_STATE).mon).toBe('pt');
+    expect(
+      resolveWeekLayout(PT_PROGRAM, '2026-12-14', {
+        customDefaultWeeks: { pt_hybrid: custom },
+        weekLayoutOverrides: { '2026-12-07': thisWeek },
+      }).mon,
+    ).toBe('lift');
+    expect(
+      resolveWeekLayout(PT_PROGRAM, '2026-12-07', {
+        customDefaultWeeks: { pt_hybrid: custom },
+        weekLayoutOverrides: { '2026-12-07': thisWeek },
+      }).mon,
+    ).toBe('rest');
+
+    const plan = resolveDayPlan({
+      program: PT_PROGRAM,
+      customDefaultWeeks: { pt_hybrid: custom },
+      weekLayoutOverrides: {},
+      dateISO: '2026-12-14',
+      liftChoices: {},
+      weightLogs: [],
+      f45Logs: [],
+    });
+    expect(plan.slot).toBe('lift');
+    expect(plan.templateSource).toBe('recommended');
+  });
+
+  it('counts PT sessions inside the week only', () => {
+    const logs = ['2026-12-06', '2026-12-07', '2026-12-10', '2026-12-14'].map(
+      (dateISO) => ({ id: dateISO, dateISO, dayKey: 'mon' as const, parts: [] }),
+    );
+    expect(countPtSessionsInWeek(logs, '2026-12-07')).toBe(2);
+  });
+});

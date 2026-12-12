@@ -3,6 +3,8 @@ import type { MuscleVolumeSummary } from '../../domain/types';
 export interface MuscleVolumeCardProps {
   summaries: MuscleVolumeSummary[];
   isDeloadWeek: boolean;
+  /** PT sessions this week, shown when the program leaves back and shoulders to PT. */
+  ptSummary?: { done: number; planned: number };
 }
 
 const VOLUME_STATUS_STYLES: Record<
@@ -31,6 +33,7 @@ const TRACK_MAX_SETS = 20;
 export function MuscleVolumeCard({
   summaries,
   isDeloadWeek,
+  ptSummary,
 }: MuscleVolumeCardProps) {
   return (
     <section
@@ -45,6 +48,23 @@ export function MuscleVolumeCard({
           {isDeloadWeek ? '5~7세트 디로드 권장' : '10~14세트 권장'}
         </span>
       </div>
+
+      {ptSummary ? (
+        <div className="flex items-center justify-between gap-2 rounded-[14px] bg-[#F2F4F6] px-4 py-3">
+          <span className="text-[14px] font-semibold text-[#191F28]">
+            등, 어깨는 PT 담당
+          </span>
+          <span
+            className={`whitespace-nowrap text-[14px] font-bold tabular-nums ${
+              ptSummary.done >= ptSummary.planned
+                ? 'text-[#027A48]'
+                : 'text-[#1B64DA]'
+            }`}
+          >
+            이번 주 {ptSummary.done}/{ptSummary.planned}회
+          </span>
+        </div>
+      ) : null}
 
       <div className="divide-y divide-[#F2F4F6]">
         {summaries.map((item) => {

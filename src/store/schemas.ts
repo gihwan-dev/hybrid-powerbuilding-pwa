@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEFAULT_PROGRAM_ID } from '../domain/program';
 import type {
   CycleWeek,
   DayKey,
@@ -8,7 +9,11 @@ import type {
   LiftKey,
   LowerBodyImpact,
   OneRmMap,
+  PtBodyPart,
+  PtSessionLog,
   RecoveryCheckLog,
+  SlotKind,
+  WeekLayout,
   SetRole,
   UserProfile,
   WeightSessionLog,
@@ -124,6 +129,7 @@ export const WeightSessionLogSchema = z.object({
   id: z.string(),
   dateISO: IsoDateSchema,
   dayKey: DayKeySchema,
+  templateId: z.string().optional(),
   cycleWeek: CycleWeekSchema,
   title: z.string(),
   durationMinutes: z.number().min(0).optional(),
@@ -149,6 +155,51 @@ export const RecoveryCheckLogSchema = z.object({
   checkedItemIds: z.array(z.string()),
   note: z.string().optional(),
 }) satisfies z.ZodType<RecoveryCheckLog>;
+
+export const PtBodyPartSchema = z.enum([
+  'back',
+  'shoulders',
+  'chest',
+  'arms',
+  'legs',
+  'core',
+]) satisfies z.ZodType<PtBodyPart>;
+
+export const PtSessionLogSchema = z.object({
+  id: z.string(),
+  dateISO: IsoDateSchema,
+  dayKey: DayKeySchema,
+  parts: z.array(PtBodyPartSchema),
+  note: z.string().optional(),
+}) satisfies z.ZodType<PtSessionLog>;
+
+export const SlotKindSchema = z.enum([
+  'lift',
+  'pt',
+  'hiit',
+  'rest',
+]) satisfies z.ZodType<SlotKind>;
+
+export const WeekLayoutSchema = z.object({
+  mon: SlotKindSchema,
+  tue: SlotKindSchema,
+  wed: SlotKindSchema,
+  thu: SlotKindSchema,
+  fri: SlotKindSchema,
+  sat: SlotKindSchema,
+  sun: SlotKindSchema,
+}) satisfies z.ZodType<WeekLayout>;
+
+export const DietMealStateSchema = z.object({
+  done: z.boolean(),
+  picks: z.record(z.string(), z.string()),
+});
+
+export const DietDayLogSchema = z.object({
+  dateISO: IsoDateSchema,
+  planId: z.string(),
+  meals: z.record(z.string(), DietMealStateSchema),
+});
 
 export const AppSettingsSchema = z.object({
   soundEnabled: z.boolean(),
@@ -205,6 +256,7 @@ export const ActiveWorkoutSessionSchema = z
   .object({
     id: z.string(),
     dayKey: DayKeySchema,
+    templateId: z.string().optional(),
     dateISO: IsoDateSchema,
     title: z.string(),
     startedAtMs: z.number(),
@@ -271,6 +323,14 @@ export const PersistedAppStateSchema = z.object({
   activeSession: ActiveWorkoutSessionSchema.nullable(),
   lastCompletedSummary: LastCompletedSummarySchema.nullable(),
   settings: AppSettingsSchema,
+  // Added after the first release. Older saved data and backups lack these,
+  // so each has a default and schemaVersion stays 1.
+  programId: z.string().default(DEFAULT_PROGRAM_ID),
+  customDefaultWeeks: z.record(z.string(), WeekLayoutSchema).default({}),
+  weekLayoutOverrides: z.record(IsoDateSchema, WeekLayoutSchema).default({}),
+  liftChoices: z.record(IsoDateSchema, z.string()).default({}),
+  ptLogs: z.array(PtSessionLogSchema).default([]),
+  dietLogs: z.array(DietDayLogSchema).default([]),
 });
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;

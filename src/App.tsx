@@ -1,8 +1,15 @@
-import { BarChart3, Dumbbell, Smartphone, Sparkles } from 'lucide-react';
+import {
+  BarChart3,
+  Dumbbell,
+  Smartphone,
+  Sparkles,
+  UtensilsCrossed,
+} from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Toast } from './components/ui';
 import { CoachView } from './features/coach';
 import { DashboardView } from './features/dashboard';
+import { DietView } from './features/diet';
 import { SettingsDrawer } from './features/settings';
 import {
   SessionCompleteView,
@@ -11,7 +18,7 @@ import {
 } from './features/today';
 import { useWorkoutStore } from './store/workout-store';
 
-type AppTab = 'today' | 'dashboard' | 'coach';
+type AppTab = 'today' | 'diet' | 'dashboard' | 'coach';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -27,6 +34,7 @@ const NAV_ITEMS: readonly {
   Icon: typeof Dumbbell;
 }[] = [
   { id: 'today', label: '오늘', Icon: Dumbbell },
+  { id: 'diet', label: '식단', Icon: UtensilsCrossed },
   { id: 'dashboard', label: '대시보드', Icon: BarChart3 },
   { id: 'coach', label: '코치', Icon: Sparkles },
 ];
@@ -104,6 +112,8 @@ export default function App() {
               />
             ) : activeTab === 'today' ? (
               <TodayView onOpenSettings={handleOpenSettings} />
+            ) : activeTab === 'diet' ? (
+              <DietView onOpenSettings={handleOpenSettings} />
             ) : activeTab === 'dashboard' ? (
               <DashboardView onOpenSettings={handleOpenSettings} />
             ) : (
@@ -171,7 +181,7 @@ export default function App() {
             aria-label="주요 메뉴"
             className="fixed inset-x-0 bottom-0 z-30 border-t border-[#E5E8EB]/80 bg-white/95 backdrop-blur-sm pb-[env(safe-area-inset-bottom,0px)]"
           >
-            <div className="mx-auto grid max-w-md grid-cols-3 gap-1 px-2 py-1.5">
+            <div className="mx-auto grid max-w-md grid-cols-4 gap-1 px-2 py-1.5">
               {NAV_ITEMS.map(({ id, label, Icon }) => {
                 const isActive = activeTab === id;
                 return (

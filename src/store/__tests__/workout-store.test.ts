@@ -113,7 +113,7 @@ describe('workout-store & hooks', () => {
       setIndex: 0,
     });
 
-    // Fresh Friday session with RIR 0 on 125kg -> 110 - 2.5 = 107.5kg
+    // Fresh Friday session with RIR 0 on 125kg -> 110 - 5 = 105kg
     store.getState().discardActiveWorkout();
     store.getState().startWorkout('fri', { dateISO: '2026-11-27' });
     store.getState().updateSetDraft(0, 0, { weightKg: 125 });
@@ -121,11 +121,11 @@ describe('workout-store & hooks', () => {
     store.getState().confirmCurrentSetRir(0);
 
     const backoffAfterRir0 = store.getState().activeSession?.exercises[1];
-    expect(backoffAfterRir0?.progressionBadge).toBe('피로 조절 -2.5kg');
+    expect(backoffAfterRir0?.progressionBadge).toBe('피로 조절 -5kg');
     expect(backoffAfterRir0?.sets.map((s) => s.weightKg)).toEqual([
-      107.5,
-      107.5,
-      107.5,
+      105,
+      105,
+      105,
     ]);
   });
 
