@@ -11,6 +11,9 @@ import {
   calculateCnsFatigue,
   getMondayIsoDate,
 } from '../../domain/fatigue-engine';
+import { countPtSessionsInWeek, resolveWeekLayout } from '../../domain/day-plan';
+import { getProgram } from '../../domain/program';
+import { DAY_ORDER } from '../../domain/routine-model-a';
 import type { ForecastSeriesKey } from '../../domain/types';
 import { calculateWeeklyMuscleVolume } from '../../domain/volume-engine';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
@@ -44,6 +47,10 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
   const f45Logs = useWorkoutStore((s) => s.f45Logs);
   const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
   const resetToLiveCleanState = useWorkoutStore((s) => s.resetToLiveCleanState);
+  const programId = useWorkoutStore((s) => s.programId);
+  const customDefaultWeeks = useWorkoutStore((s) => s.customDefaultWeeks);
+  const weekLayoutOverrides = useWorkoutStore((s) => s.weekLayoutOverrides);
+  const ptLogs = useWorkoutStore((s) => s.ptLogs);
 
   const { triggerTapHaptic } = useSoundHaptics();
   const [selectedSeries, setSelectedSeries] =
@@ -52,6 +59,20 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
 
   const todayISO = getLocalTodayIso();
   const mondayISO = getMondayIsoDate(todayISO);
+
+  const program = getProgram(programId);
+  const weekLayout = resolveWeekLayout(program, mondayISO, {
+    customDefaultWeeks,
+    weekLayoutOverrides,
+  });
+  const plannedPt = DAY_ORDER.filter((day) => weekLayout[day] === 'pt').length;
+  const ptSummary =
+    program.ptSessionsPerWeek !== undefined
+      ? {
+          done: countPtSessionsInWeek(ptLogs, mondayISO),
+          planned: plannedPt > 0 ? plannedPt : program.ptSessionsPerWeek,
+        }
+      : undefined;
 
   const forecast = build12WeekForecast({
     weightLogs,
@@ -166,6 +187,7 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
       <MuscleVolumeCard
         summaries={weeklyVolume}
         isDeloadWeek={currentCycleWeek === 6}
+        {...(ptSummary ? { ptSummary } : {})}
       />
 
       <MesocycleTimeline

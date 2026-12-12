@@ -7,14 +7,30 @@ import {
   getDayKeyFromIsoDate,
   getMondayIsoDate,
 } from '../../domain/fatigue-engine';
+import {
+  PT_BODY_PART_LABELS,
+  isClassicProgram,
+  resolveDayPlan,
+  resolveWeekLayout,
+  type DayPlan,
+} from '../../domain/day-plan';
+import { getProgram } from '../../domain/program';
 import { applyHighCnsTrim, prescribeSession } from '../../domain/progression-engine';
-import { DAY_ORDER, getRoutineDay } from '../../domain/routine-model-a';
-import type { CnsStatus, PrescribedExercise } from '../../domain/types';
+import { DAY_ORDER, ROUTINE_DAYS } from '../../domain/routine-model-a';
+import type {
+  CnsStatus,
+  PrescribedExercise,
+  PrescribedSession,
+  TrainingProgram,
+} from '../../domain/types';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { DayStrip } from './DayStrip';
 import { F45CheckinSheet } from './F45CheckinSheet';
+import { LiftTemplateSheet } from './LiftTemplateSheet';
+import { PtLogSheet } from './PtLogSheet';
 import { RecoveryCheckSheet } from './RecoveryCheckSheet';
+import { WeekPlanSheet } from './WeekPlanSheet';
 
 export interface TodayViewProps {
   onOpenSettings: () => void;
@@ -96,6 +112,64 @@ function formatRoutinePreviewRow(exercise: PrescribedExercise): {
   };
 }
 
+type DayKind = 'weight' | 'f45' | 'pt' | 'rest';
+
+interface DayInfo {
+  kind: DayKind;
+  title: string;
+  subtitle: string;
+  f45DefaultFocus?: string;
+}
+
+/** Heading text for a day. The classic routine keeps its original names. */
+function describeDay(plan: DayPlan, program: TrainingProgram): DayInfo {
+  const routineDay = ROUTINE_DAYS[plan.dayKey];
+  const classic = isClassicProgram(program);
+  switch (plan.slot) {
+    case 'lift':
+      return {
+        kind: 'weight',
+        title: plan.template?.title ?? '웨이트',
+        subtitle: plan.template?.subtitle ?? '',
+      };
+    case 'hiit':
+      if (classic) {
+        return routineDay.type === 'f45'
+          ? {
+              kind: 'f45',
+              title: routineDay.title,
+              subtitle: routineDay.subtitle,
+              ...(routineDay.f45DefaultFocus
+                ? { f45DefaultFocus: routineDay.f45DefaultFocus }
+                : {}),
+            }
+          : {
+              kind: 'f45',
+              title: 'F45 하이브리드',
+              subtitle: ROUTINE_DAYS.mon.subtitle,
+            };
+      }
+      return {
+        kind: 'f45',
+        title: 'HIIT',
+        subtitle: '강도와 하체 부담을 기록하면 다음 웨이트 추천에 반영돼요',
+      };
+    case 'pt':
+      return {
+        kind: 'pt',
+        title: 'PT',
+        subtitle: '등, 어깨는 트레이너와 해요',
+      };
+    case 'rest':
+    default:
+      return {
+        kind: 'rest',
+        title: ROUTINE_DAYS.thu.title,
+        subtitle: ROUTINE_DAYS.thu.subtitle,
+      };
+  }
+}
+
 export function TodayView({ onOpenSettings }: TodayViewProps) {
   const isDemoMode = useWorkoutStore((s) => s.isDemoMode);
   const currentCycleWeek = useWorkoutStore((s) => s.currentCycleWeek);
@@ -107,6 +181,12 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
   const activeSession = useWorkoutStore((s) => s.activeSession);
   const settings = useWorkoutStore((s) => s.settings);
+  const programId = useWorkoutStore((s) => s.programId);
+  const customDefaultWeeks = useWorkoutStore((s) => s.customDefaultWeeks);
+  const weekLayoutOverrides = useWorkoutStore((s) => s.weekLayoutOverrides);
+  const liftChoices = useWorkoutStore((s) => s.liftChoices);
+  const ptLogs = useWorkoutStore((s) => s.ptLogs);
+  const chooseLiftTemplate = useWorkoutStore((s) => s.chooseLiftTemplate);
 
   const selectDay = useWorkoutStore((s) => s.selectDay);
   const togglePendingCnsTrim = useWorkoutStore((s) => s.togglePendingCnsTrim);
@@ -127,6 +207,9 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const [isF45SheetOpen, setIsF45SheetOpen] = useState(false);
   const [isRecoverySheetOpen, setIsRecoverySheetOpen] = useState(false);
   const [isDemoResetSheetOpen, setIsDemoResetSheetOpen] = useState(false);
+  const [isPtSheetOpen, setIsPtSheetOpen] = useState(false);
+  const [isTemplateSheetOpen, setIsTemplateSheetOpen] = useState(false);
+  const [isWeekSheetOpen, setIsWeekSheetOpen] = useState(false);
 
   const todayISO = getLocalTodayIso();
   const actualTodayKey = getDayKeyFromIsoDate(todayISO);
@@ -136,7 +219,19 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const selectedDateISO = addIsoDays(mondayISO, selectedDayOffset);
   const isPreviewingOtherDay = selectedDayKey !== actualTodayKey;
 
-  const dayDef = getRoutineDay(selectedDayKey);
+  const program = getProgram(programId);
+  const layoutState = { customDefaultWeeks, weekLayoutOverrides };
+  const weekLayout = resolveWeekLayout(program, mondayISO, layoutState);
+  const plan = resolveDayPlan({
+    program,
+    dateISO: selectedDateISO,
+    ...layoutState,
+    liftChoices,
+    weightLogs,
+    f45Logs,
+  });
+  const dayLabel = ROUTINE_DAYS[selectedDayKey].fullLabel;
+  const dayDef = describeDay(plan, program);
 
   const cns = calculateCnsFatigue({
     referenceDateISO: todayISO,
@@ -146,16 +241,27 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     recoveryLogs,
   });
 
-  const basePrescribed = prescribeSession({
-    dayKey: selectedDayKey,
-    cycleWeek: currentCycleWeek,
-    weightLogs,
-    baseOneRm: userProfile.baseOneRm,
-    preferAlternatives: settings.preferAlternatives,
-  });
+  const basePrescribed: PrescribedSession = plan.template
+    ? prescribeSession({
+        dayKey: selectedDayKey,
+        template: plan.template,
+        cycleWeek: currentCycleWeek,
+        weightLogs,
+        baseOneRm: userProfile.baseOneRm,
+        preferAlternatives: settings.preferAlternatives,
+      })
+    : {
+        dayKey: selectedDayKey,
+        title: dayDef.title,
+        subtitle: dayDef.subtitle,
+        cycleWeek: currentCycleWeek,
+        isDeloadWeek: currentCycleWeek === 6,
+        cnsTrimApplied: false,
+        exercises: [],
+      };
 
   const isCnsTrimApplied =
-    dayDef.type === 'weight' &&
+    dayDef.kind === 'weight' &&
     cns.shouldSuggestBackoffTrim &&
     currentCycleWeek !== 6 &&
     pendingCnsTrimForDay === selectedDayKey;
@@ -173,6 +279,11 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const existingRecoveryLog = recoveryLogs.find(
     (log) => log.dateISO === selectedDateISO,
   );
+  const existingPtLog = ptLogs.find((log) => log.dateISO === selectedDateISO);
+  const recommendation = plan.recommendation;
+  const recommendedTemplate = recommendation
+    ? program.templates.find((t) => t.id === recommendation.templateId)
+    : undefined;
 
   const primaryExercise =
     prescribed.exercises.find((ex) => ex.definition.role === 'top') ??
@@ -183,17 +294,19 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     0,
   );
   const estimatedMinutes =
-    dayDef.type === 'weight'
+    dayDef.kind === 'weight'
       ? Math.max(30, Math.round((totalPlannedSets * 4) / 5) * 5)
-      : dayDef.type === 'f45'
+      : dayDef.kind === 'f45'
         ? 45
-        : 0;
+        : dayDef.kind === 'pt'
+          ? 60
+          : 0;
 
   let missionText = `${dayDef.title} 루틴을 진행해요`;
   let statusPillLabel = '준비 완료';
   let statusPillClass = 'bg-[#E8F3FF] text-[#1B64DA]';
 
-  if (dayDef.type === 'weight' && primaryExercise) {
+  if (dayDef.kind === 'weight' && primaryExercise) {
     missionText = buildWeightMissionLine(primaryExercise);
     if (existingWeightLog) {
       statusPillLabel = '오늘 기록 완료';
@@ -208,8 +321,10 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         statusPillClass = 'bg-[#E8F3FF] text-[#1B64DA]';
       }
     }
-  } else if (dayDef.type === 'f45') {
-    missionText = `${dayDef.title} 출석과 강도를 기록해요`;
+  } else if (dayDef.kind === 'f45') {
+    missionText = isClassicProgram(program)
+      ? `${dayDef.title} 출석과 강도를 기록해요`
+      : 'HIIT 강도와 하체 부담을 기록해요';
     if (existingF45Log) {
       statusPillLabel = `출석 완료 (RPE ${existingF45Log.rpe})`;
       statusPillClass = 'bg-[#E8FAF0] text-[#027A48]';
@@ -217,7 +332,15 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
       statusPillLabel = '컨디셔닝';
       statusPillClass = 'bg-[#E8F3FF] text-[#1B64DA]';
     }
-  } else if (dayDef.type === 'rest') {
+  } else if (dayDef.kind === 'pt') {
+    missionText = existingPtLog
+      ? `${existingPtLog.parts.map((p) => PT_BODY_PART_LABELS[p]).join(', ')} PT를 받았어요`
+      : 'PT를 받고 한 부위를 기록해요';
+    statusPillLabel = existingPtLog ? 'PT 완료' : 'PT';
+    statusPillClass = existingPtLog
+      ? 'bg-[#E8FAF0] text-[#027A48]'
+      : 'bg-[#E8F3FF] text-[#1B64DA]';
+  } else if (dayDef.kind === 'rest') {
     const checkedCount = existingRecoveryLog?.checkedItemIds.length ?? 0;
     missionText = '4가지 회복 루틴을 체크해요';
     statusPillLabel =
@@ -249,6 +372,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     startWorkout(selectedDayKey, {
       applyCnsTrim: isCnsTrimApplied,
       dateISO: todayISO,
+      ...(plan.template ? { templateId: plan.template.id } : {}),
     });
   };
 
@@ -293,10 +417,16 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         todayISO={todayISO}
         actualTodayKey={actualTodayKey}
         selectedDayKey={selectedDayKey}
+        weekLayout={weekLayout}
         weightLogs={weightLogs}
         f45Logs={f45Logs}
         recoveryLogs={recoveryLogs}
+        ptLogs={ptLogs}
         onSelectDay={selectDay}
+        onOpenWeekPlan={() => {
+          triggerTapHaptic();
+          setIsWeekSheetOpen(true);
+        }}
       />
 
       {currentCycleWeek === 6 ? (
@@ -325,7 +455,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h1 className="text-[22px] font-bold tracking-tight text-[#191F28]">
-              {dayDef.fullLabel} {dayDef.title}
+              {dayLabel} {dayDef.title}
             </h1>
             {isPreviewingOtherDay ? (
               <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#4E5968]">
@@ -334,9 +464,38 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
             ) : null}
           </div>
           <p className="text-[14px] leading-relaxed text-[#4E5968]">
-            {dayDef.type === 'weight' ? prescribed.subtitle : dayDef.subtitle}
+            {dayDef.kind === 'weight' ? prescribed.subtitle : dayDef.subtitle}
           </p>
         </div>
+
+        {dayDef.kind === 'weight' &&
+        recommendation &&
+        plan.templateSource !== 'fixed' ? (
+          <div className="space-y-2">
+            {plan.templateSource === 'recommended' ? (
+              <ul aria-label="추천 이유" className="flex flex-wrap gap-1.5">
+                {recommendation.reasons.map((reason) => (
+                  <li
+                    key={reason}
+                    className="rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#4E5968]"
+                  >
+                    {reason}
+                  </li>
+                ))}
+              </ul>
+            ) : recommendedTemplate &&
+              recommendedTemplate.id !== plan.template?.id ? (
+              <p className="text-[13px] font-medium text-[#4E5968]">
+                직접 골랐어요. 추천은 {recommendedTemplate.title}예요
+              </p>
+            ) : null}
+            {plan.templateSource === 'recommended' && recommendation.warning ? (
+              <p className="rounded-[14px] bg-[#FFF5E6] px-3 py-2 text-[13px] font-semibold leading-relaxed text-[#B45309]">
+                {recommendation.warning}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="space-y-2.5 border-t border-[#F2F4F6] pt-4">
           <p className="text-[17px] font-bold leading-snug text-[#191F28] tabular-nums">
@@ -353,7 +512,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F4F6] pt-4">
           <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684] tabular-nums">
-            {dayDef.type === 'rest'
+            {dayDef.kind === 'rest'
               ? '수면 및 영양 관리'
               : `예상 시간 약 ${estimatedMinutes}분`}
           </span>
@@ -372,7 +531,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </div>
       </section>
 
-      {dayDef.type === 'weight' &&
+      {dayDef.kind === 'weight' &&
       cns.shouldSuggestBackoffTrim &&
       currentCycleWeek !== 6 ? (
         <section className="rounded-[20px] bg-[#FFF5E6] p-5 space-y-3">
@@ -399,7 +558,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </section>
       ) : null}
 
-      {dayDef.type === 'weight' && prescribed.exercises.length > 0 ? (
+      {dayDef.kind === 'weight' && prescribed.exercises.length > 0 ? (
         <section className="rounded-[20px] bg-white px-5 py-1 shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
           <button
             type="button"
@@ -446,6 +605,33 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </section>
       ) : null}
 
+      {dayDef.kind === 'weight' && !activeSession && !existingWeightLog ? (
+        <div className="flex flex-wrap justify-end gap-2">
+          {plan.templateSource === 'chosen' ? (
+            <button
+              type="button"
+              onClick={() => {
+                triggerTapHaptic();
+                chooseLiftTemplate(selectedDateISO, null);
+              }}
+              className="inline-flex min-h-12 cursor-pointer items-center whitespace-nowrap rounded-[12px] px-3 text-[14px] font-semibold text-[#4E5968] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              {plan.recommendation ? '추천대로 하기' : '원래 루틴으로'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              triggerTapHaptic();
+              setIsTemplateSheetOpen(true);
+            }}
+            className="inline-flex min-h-12 cursor-pointer items-center whitespace-nowrap rounded-[12px] px-3 text-[14px] font-semibold text-[#1B64DA] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            다른 루틴 고르기
+          </button>
+        </div>
+      ) : null}
+
       <div className="space-y-2 pt-1">
         {activeSession ? (
           <>
@@ -468,17 +654,17 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
               진행 중인 기록 비우기
             </button>
           </>
-        ) : dayDef.type === 'weight' ? (
+        ) : dayDef.kind === 'weight' ? (
           <button
             type="button"
             onClick={handleStartWeight}
             className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
           >
             {isPreviewingOtherDay
-              ? `${dayDef.fullLabel} ${dayDef.title} 당겨서 시작하기`
+              ? `${dayLabel} ${dayDef.title} 당겨서 시작하기`
               : '오늘 운동 시작하기'}
           </button>
-        ) : dayDef.type === 'f45' ? (
+        ) : dayDef.kind === 'f45' ? (
           <button
             type="button"
             onClick={() => {
@@ -487,7 +673,24 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
             }}
             className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
           >
-            {existingF45Log ? 'F45 기록 수정하기' : '오늘 F45 출석 기록하기'}
+            {isClassicProgram(program)
+              ? existingF45Log
+                ? 'F45 기록 수정하기'
+                : '오늘 F45 출석 기록하기'
+              : existingF45Log
+                ? 'HIIT 기록 수정하기'
+                : 'HIIT 기록하기'}
+          </button>
+        ) : dayDef.kind === 'pt' ? (
+          <button
+            type="button"
+            onClick={() => {
+              triggerTapHaptic();
+              setIsPtSheetOpen(true);
+            }}
+            className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            {existingPtLog ? 'PT 기록 수정하기' : 'PT 기록하기'}
           </button>
         ) : (
           <button
@@ -510,6 +713,39 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         dayKey={selectedDayKey}
         defaultFocus={dayDef.f45DefaultFocus}
         existingLog={existingF45Log}
+        label={isClassicProgram(program) ? 'F45' : 'HIIT'}
+      />
+
+      <PtLogSheet
+        open={isPtSheetOpen}
+        onClose={() => setIsPtSheetOpen(false)}
+        dateISO={selectedDateISO}
+        existingLog={existingPtLog}
+      />
+
+      <LiftTemplateSheet
+        open={isTemplateSheetOpen}
+        onClose={() => setIsTemplateSheetOpen(false)}
+        templates={program.templates}
+        currentTemplateId={plan.template?.id}
+        recommendedTemplateId={recommendation?.templateId}
+        doneTemplateIds={recommendation?.doneTemplateIds ?? []}
+        onPick={(templateId) => {
+          const backToDefault =
+            plan.templateSource === 'fixed'
+              ? templateId === plan.template?.id
+              : templateId === recommendation?.templateId;
+          chooseLiftTemplate(selectedDateISO, backToDefault ? null : templateId);
+          setIsTemplateSheetOpen(false);
+        }}
+      />
+
+      <WeekPlanSheet
+        open={isWeekSheetOpen}
+        onClose={() => setIsWeekSheetOpen(false)}
+        mondayISO={mondayISO}
+        weekLayout={weekLayout}
+        hasWeekChanges={Boolean(weekLayoutOverrides[mondayISO])}
       />
 
       <RecoveryCheckSheet

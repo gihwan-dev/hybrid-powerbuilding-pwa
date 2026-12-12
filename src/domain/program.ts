@@ -78,7 +78,7 @@ export const CLASSIC_PROGRAM: TrainingProgram = {
  */
 export const PT_PROGRAM: TrainingProgram = {
   id: 'pt_hybrid',
-  name: 'PT 병행 (등·어깨는 PT)',
+  name: 'PT 병행 (등, 어깨는 PT)',
   description: 'PT 2회 + HIIT 2회 + 웨이트 3회, 오늘 할 루틴을 추천해요',
   templates: [
     {
@@ -97,7 +97,7 @@ export const PT_PROGRAM: TrainingProgram = {
     {
       id: 'pt_chest_arms',
       title: '가슴 + 팔',
-      subtitle: '벤치 탑세트와 가슴·팔 볼륨',
+      subtitle: '벤치 탑세트와 가슴, 팔 볼륨',
       legs: false,
       exercises: pickExercises([
         'bench_top',

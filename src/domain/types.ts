@@ -318,3 +318,14 @@ export interface TrainingProgram {
   ptCoveredMuscles?: MuscleGroupId[];
   ptSessionsPerWeek?: number;
 }
+
+export type PtBodyPart = 'back' | 'shoulders' | 'chest' | 'arms' | 'legs' | 'core';
+
+/** A PT session: only that it happened and which parts the trainer worked. */
+export interface PtSessionLog {
+  id: string;
+  dateISO: string;
+  dayKey: DayKey;
+  parts: PtBodyPart[];
+  note?: string;
+}

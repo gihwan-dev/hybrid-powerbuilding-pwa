@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createWorkoutStore } from '../workout-store';
+import {
+  CORRUPTED_BACKUP_KEY,
+  STORAGE_KEY,
+  createWorkoutStore,
+} from '../workout-store';
 
 export function createMemoryStorage(initial?: Record<string, string>): Storage {
   const map = new Map<string, string>(initial ? Object.entries(initial) : []);
@@ -77,5 +81,133 @@ describe('workout sessions chosen by template', () => {
     const session = store.getState().activeSession;
     expect(session?.title).toBe('상체 A');
     expect(session?.templateId).toBe('upper_a');
+  });
+});
+
+describe('program, week layout and PT state', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 12, 10, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('loads data saved before programs existed and keeps every log', () => {
+    const seeded = createWorkoutStore(createMemoryStorage());
+    const full = JSON.parse(seeded.getState().exportBackupJson()) as Record<
+      string,
+      unknown
+    >;
+    for (const key of [
+      'programId',
+      'customDefaultWeeks',
+      'weekLayoutOverrides',
+      'liftChoices',
+      'ptLogs',
+    ]) {
+      delete full[key];
+    }
+    const oldRaw = JSON.stringify(full);
+    const storage = createMemoryStorage({ [STORAGE_KEY]: oldRaw });
+
+    const store = createWorkoutStore(storage);
+    const state = store.getState();
+    expect(state.isDemoMode).toBe(true);
+    expect(state.weightLogs).toEqual(full.weightLogs);
+    expect(state.f45Logs).toEqual(full.f45Logs);
+    expect(state.programId).toBe('classic_powerbuilding');
+    expect(state.ptLogs).toEqual([]);
+    expect(state.weekLayoutOverrides).toEqual({});
+    expect(storage.getItem(CORRUPTED_BACKUP_KEY)).toBeNull();
+
+    // The same old shape is accepted as a backup file too.
+    const other = createWorkoutStore(createMemoryStorage());
+    expect(other.getState().importBackupJson(oldRaw)).toEqual({ ok: true });
+    expect(other.getState().programId).toBe('classic_powerbuilding');
+  });
+
+  it('changes one week, saves it as the default and resets a week', () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().setProgram('pt_hybrid');
+    store.getState().setWeekSlot('2026-12-07', 'mon', 'lift');
+    store.getState().setWeekSlot('2026-12-07', 'tue', 'pt');
+    expect(store.getState().weekLayoutOverrides['2026-12-07']).toEqual({
+      mon: 'lift',
+      tue: 'pt',
+      wed: 'hiit',
+      thu: 'pt',
+      fri: 'lift',
+      sat: 'hiit',
+      sun: 'lift',
+    });
+
+    store.getState().saveWeekAsDefault('2026-12-07');
+    expect(store.getState().weekLayoutOverrides).toEqual({});
+    expect(store.getState().customDefaultWeeks.pt_hybrid?.mon).toBe('lift');
+
+    store.getState().setWeekSlot('2026-12-14', 'sun', 'rest');
+    expect(store.getState().weekLayoutOverrides['2026-12-14']?.mon).toBe('lift');
+    store.getState().resetWeekLayout('2026-12-14');
+    expect(store.getState().weekLayoutOverrides).toEqual({});
+
+    const persisted = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}') as {
+      programId?: string;
+      customDefaultWeeks?: Record<string, unknown>;
+    };
+    expect(persisted.programId).toBe('pt_hybrid');
+    expect(persisted.customDefaultWeeks?.pt_hybrid).toBeDefined();
+  });
+
+  it('switching programs drops picks and this-week changes made for the old one', () => {
+    const store = createWorkoutStore(createMemoryStorage());
+    store.getState().setProgram('pt_hybrid');
+    store.getState().chooseLiftTemplate('2026-12-12', 'pt_chest_arms');
+    store.getState().chooseLiftTemplate('2026-12-13', 'upper_a');
+    expect(store.getState().liftChoices).toEqual({ '2026-12-12': 'pt_chest_arms' });
+    store.getState().setWeekSlot('2026-12-07', 'sat', 'lift');
+
+    store.getState().setProgram('classic_powerbuilding');
+    expect(store.getState().liftChoices).toEqual({});
+    expect(store.getState().weekLayoutOverrides).toEqual({});
+
+    store.getState().setProgram('pt_hybrid');
+    store.getState().chooseLiftTemplate('2026-12-12', 'pt_lower_a');
+    store.getState().chooseLiftTemplate('2026-12-12', null);
+    expect(store.getState().liftChoices).toEqual({});
+  });
+
+  it('logs PT with the parts done, back and shoulders when none are picked', () => {
+    const store = createWorkoutStore(createMemoryStorage());
+    store.getState().logPtSession({ dateISO: '2026-12-07', parts: [] });
+    expect(store.getState().ptLogs[0]).toMatchObject({
+      dateISO: '2026-12-07',
+      dayKey: 'mon',
+      parts: ['back', 'shoulders'],
+    });
+
+    store.getState().logPtSession({
+      dateISO: '2026-12-07',
+      parts: ['chest', 'arms', 'chest'],
+      note: '  가볍게  ',
+    });
+    expect(store.getState().ptLogs).toHaveLength(1);
+    expect(store.getState().ptLogs[0]).toMatchObject({
+      parts: ['chest', 'arms'],
+      note: '가볍게',
+    });
+
+    store.getState().removePtSession('2026-12-07');
+    expect(store.getState().ptLogs).toEqual([]);
+  });
+
+  it('keeps the chosen program when demo data is cleared', () => {
+    const store = createWorkoutStore(createMemoryStorage());
+    store.getState().setProgram('pt_hybrid');
+    store.getState().resetToLiveCleanState();
+    expect(store.getState().programId).toBe('pt_hybrid');
+    expect(store.getState().weightLogs).toEqual([]);
   });
 });
