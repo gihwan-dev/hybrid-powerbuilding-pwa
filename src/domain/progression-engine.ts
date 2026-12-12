@@ -1,4 +1,10 @@
-import { clamp, roundTo2_5 } from './math';
+import {
+  BARBELL_INCREMENT_KG,
+  clamp,
+  getLoadIncrementKg,
+  roundTo5,
+  roundToGymIncrement,
+} from './math';
 import { getClassicTemplateForDay } from './program';
 import { getRoutineDay, scaleInitialWeightForOneRm } from './routine-model-a';
 import type {
@@ -24,7 +30,7 @@ export function calculateBackoffWeight(topWeightKg: number, ratio: number): numb
   ) {
     return 0;
   }
-  return roundTo2_5(topWeightKg * ratio);
+  return roundTo5(topWeightKg * ratio);
 }
 
 export interface RecalculateLiveBackoffInput {
@@ -43,13 +49,13 @@ export function recalculateLiveBackoff(
     topWeightKg > 0 ? calculateBackoffWeight(topWeightKg, ratio) : defaultWeightKg;
 
   if (actualTopRir !== null && actualTopRir === 0) {
-    const adjusted = Math.max(0, roundTo2_5(baseBackoff - 2.5));
+    const adjusted = Math.max(0, roundTo5(baseBackoff - BARBELL_INCREMENT_KG));
     return {
       prescribedWeightKg: adjusted,
       ratio,
       fatigueAdjusted: true,
-      badge: '피로 조절 -2.5kg',
-      reason: '탑세트 RIR이 0이라 피로 관리를 위해 백오프 중량을 2.5kg 낮췄어요',
+      badge: `피로 조절 -${BARBELL_INCREMENT_KG}kg`,
+      reason: `탑세트 RIR이 0이라 피로 관리를 위해 백오프 중량을 ${BARBELL_INCREMENT_KG}kg 낮췄어요`,
     };
   }
 
@@ -117,6 +123,7 @@ function evaluateStandardProgression(
   baselineWeightKg: number,
   useAlternative: boolean,
   activeUnit: ExerciseDefinition['unit'],
+  stepKg: number,
 ): {
   prescribedWeightKg: number;
   badge: string;
@@ -175,10 +182,10 @@ function evaluateStandardProgression(
 
   if (minRir === 0 && minReps < definition.repsMin) {
     return {
-      prescribedWeightKg: Math.max(0, Number((lastWeight - 2.5).toFixed(2))),
-      badge: '피로 관리 -2.5kg',
+      prescribedWeightKg: Math.max(0, Number((lastWeight - stepKg).toFixed(2))),
+      badge: `피로 관리 -${stepKg}kg`,
       tone: 'decrease',
-      reason: `직전 세션에서 RIR 0 및 목표 하한(${definition.repsMin}회) 미달로 중량을 2.5kg 낮췄어요`,
+      reason: `직전 세션에서 RIR 0 및 목표 하한(${definition.repsMin}회) 미달로 중량을 ${stepKg}kg 낮췄어요`,
       lastSessionSummary,
     };
   }
@@ -203,10 +210,10 @@ function evaluateStandardProgression(
     minRir >= 2
   ) {
     return {
-      prescribedWeightKg: Number((lastWeight + 2.5).toFixed(2)),
-      badge: '증량 추천 +2.5kg',
+      prescribedWeightKg: Number((lastWeight + stepKg).toFixed(2)),
+      badge: `증량 추천 +${stepKg}kg`,
       tone: 'increase',
-      reason: `직전 세션에서 목표 상한(${definition.repsMax}회)과 RIR 2 이상을 달성해 2.5kg 증량했어요`,
+      reason: `직전 세션에서 목표 상한(${definition.repsMax}회)과 RIR 2 이상을 달성해 ${stepKg}kg 증량했어요`,
       lastSessionSummary,
     };
   }
@@ -343,6 +350,7 @@ export function prescribeSession(
         baselineWeightKg,
         useAlt,
         activeUnit,
+        getLoadIncrementKg(activeEquipment, activeUnit),
       );
       prescribedWeightKg = evaluated.prescribedWeightKg;
       badge = evaluated.badge;
@@ -357,7 +365,7 @@ export function prescribeSession(
     let isDeloadAdjusted = false;
 
     if (isDeloadWeek) {
-      // Keep working weight as-is (do not apply Week 1-5 +2.5kg jumps during deload)
+      // Keep working weight as-is (do not apply Week 1-5 load jumps during deload)
       const lastCompletedWeight = latest?.exercise.sets.find(
         (s) => s.completed && s.actualReps > 0,
       )?.weightKg;
@@ -387,6 +395,13 @@ export function prescribeSession(
         reason = '디로드 주간으로 세트 수를 절반(최대 2세트)으로 줄여 회복에 집중해요';
       }
     }
+
+    // Plate-loaded lifts can only move in 5kg steps at this gym
+    prescribedWeightKg = roundToGymIncrement(
+      prescribedWeightKg,
+      activeEquipment,
+      activeUnit,
+    );
 
     const prescribed: PrescribedExercise = {
       definition: def,

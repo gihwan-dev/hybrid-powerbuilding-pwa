@@ -1,4 +1,4 @@
-import { roundTo2_5 } from './math';
+import { roundTo5 } from './math';
 import { calculatePlateBreakdown, DEFAULT_BAR_WEIGHT_KG } from './plate-calculator';
 import type { WarmupSet } from './types';
 
@@ -38,7 +38,7 @@ export function buildWarmupSets(
   });
 
   for (const step of DEFAULT_RAMP_STEPS) {
-    const candidate = roundTo2_5(workingWeightKg * step.ratio);
+    const candidate = roundTo5(workingWeightKg * step.ratio);
     if (candidate <= prevWeight || candidate >= workingWeightKg) {
       continue;
     }

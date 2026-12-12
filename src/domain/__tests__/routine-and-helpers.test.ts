@@ -74,14 +74,19 @@ describe('plate-calculator & warmup-builder', () => {
       { weightKg: 10, pairs: 1 },
     ]);
 
-    const p142_5 = calculatePlateBreakdown(142.5);
-    expect(p142_5.isExact).toBe(true);
-    expect(p142_5.perSideWeightKg).toBe(61.25);
-    expect(p142_5.platesPerSide).toEqual([
+    const p145 = calculatePlateBreakdown(145);
+    expect(p145.isExact).toBe(true);
+    expect(p145.perSideWeightKg).toBe(62.5);
+    expect(p145.platesPerSide).toEqual([
       { weightKg: 25, pairs: 2 },
       { weightKg: 10, pairs: 1 },
-      { weightKg: 1.25, pairs: 1 },
+      { weightKg: 2.5, pairs: 1 },
     ]);
+
+    // The gym has no 1.25kg plates, so 142.5kg can't be loaded exactly.
+    const p142_5 = calculatePlateBreakdown(142.5);
+    expect(p142_5.isExact).toBe(false);
+    expect(p142_5.achievableTotalKg).toBe(140);
 
     const pNonExact = calculatePlateBreakdown(61);
     expect(pNonExact.isExact).toBe(false);

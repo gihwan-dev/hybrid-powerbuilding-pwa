@@ -1,6 +1,7 @@
 import { ArrowLeftRight, Disc } from 'lucide-react';
 import { NumberStepper } from '../../components/ui';
 import { calculatePlateBreakdown } from '../../domain/plate-calculator';
+import { getLoadIncrementKg } from '../../domain/math';
 import { findExerciseById } from '../../domain/routine-model-a';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import type { ActiveExerciseState } from '../../store/schemas';
@@ -200,7 +201,10 @@ export function SetCard() {
           <NumberStepper
             label="중량"
             value={currentSet.weightKg}
-            step={2.5}
+            step={getLoadIncrementKg(
+              exercise.activeEquipment,
+              exercise.activeUnit,
+            )}
             min={0}
             max={400}
             allowDecimal

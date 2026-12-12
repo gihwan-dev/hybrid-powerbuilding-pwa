@@ -1,4 +1,4 @@
-import legacy from './fixtures/legacy-prescriptions.json';
+import recorded from './fixtures/weekday-prescriptions.json';
 import { buildDemoSeedState } from '../demo-seed';
 import { prescribeSession } from '../progression-engine';
 import {
@@ -53,8 +53,8 @@ const SCENARIOS: {
 const CYCLE_WEEKS: CycleWeek[] = [1, 2, 3, 4, 5, 6];
 
 describe('Routines detached from weekdays', () => {
-  it('prescribes exactly what the weekday routine prescribed before (snapshot of the old engine)', () => {
-    const expected = legacy as Record<string, unknown>;
+  it('prescribes exactly what the weekday routine prescribes (recorded snapshot)', () => {
+    const expected = recorded as Record<string, unknown>;
     let compared = 0;
     for (const sc of SCENARIOS) {
       for (const dayKey of DAY_ORDER) {

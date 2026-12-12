@@ -60,7 +60,7 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
       screen.getByRole('heading', { name: '금요일 하체 A' }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText('백 스쿼트 122.5kg 3~5회에 도전해요'),
+      screen.getByText('백 스쿼트 125kg 3~5회에 도전해요'),
     ).toBeInTheDocument();
     expect(screen.getByText(/신경계 피로도/)).toBeInTheDocument();
     expect(
@@ -88,18 +88,18 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('탑세트')).toBeInTheDocument();
     expect(
-      screen.getByText('한쪽 원판 25×2 + 1.25kg'),
+      screen.getByText('한쪽 원판 25×2 + 2.5kg'),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: /워밍업 4세트 보기/ }),
     ).toBeInTheDocument();
 
-    // Step top set weight from 122.5kg to 125kg (+2.5kg)
-    fireEvent.click(screen.getByRole('button', { name: '중량 2.5kg 증가' }));
+    // Step top set weight from 125kg to 130kg (+5kg, the gym's smallest barbell step)
+    fireEvent.click(screen.getByRole('button', { name: '중량 5kg 증가' }));
     expect(
-      screen.getByRole('button', { name: '중량 125kg, 직접 입력 열기' }),
+      screen.getByRole('button', { name: '중량 130kg, 직접 입력 열기' }),
     ).toBeInTheDocument();
-    expect(screen.getByText('한쪽 원판 25×2 + 2.5kg')).toBeInTheDocument();
+    expect(screen.getByText('한쪽 원판 25×2 + 5kg')).toBeInTheDocument();
 
     assertNoAiSlop(container);
 
@@ -110,7 +110,7 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
     });
     expect(rirDialog).toBeInTheDocument();
 
-    // Tap RIR 2 -> opens RestTimerOverlay with recalculated 88% backoff (125 * 0.88 = 110kg)
+    // Tap RIR 2 -> opens RestTimerOverlay with recalculated 88% backoff (130 * 0.88 = 114.4 -> 115kg)
     fireEvent.click(within(rirDialog).getByRole('button', { name: /RIR 2/ }));
 
     expect(
@@ -120,7 +120,7 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
       screen.getByRole('region', { name: '휴식 타이머' }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText('다음 세트: 백 스쿼트 (백오프) 1세트 (110kg × 6회)'),
+      screen.getByText('다음 세트: 백 스쿼트 (백오프) 1세트 (115kg × 6회)'),
     ).toBeInTheDocument();
 
     const skipButton = screen.getByRole('button', { name: '휴식 건너뛰기' });
@@ -128,7 +128,7 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
 
     assertNoAiSlop(container);
 
-    // Skip rest -> advances directly to backoff set 1/3 at 110kg
+    // Skip rest -> advances directly to backoff set 1/3 at 115kg
     fireEvent.click(skipButton);
 
     expect(
@@ -136,7 +136,7 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('백오프 1/3')).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: '중량 110kg, 직접 입력 열기' }),
+      screen.getByRole('button', { name: '중량 115kg, 직접 입력 열기' }),
     ).toBeInTheDocument();
 
     assertNoAiSlop(container);
@@ -148,7 +148,7 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
     fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
 
     const centerWeightButton = screen.getByRole('button', {
-      name: '중량 122.5kg, 직접 입력 열기',
+      name: '중량 125kg, 직접 입력 열기',
     });
     fireEvent.click(centerWeightButton);
 
@@ -258,9 +258,9 @@ describe('TodayView & One-Funnel Workout Flow (Slice 3)', () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
 
-    // Open weight pad on 122.5kg -> .5 단위 keeps 122.5 (integer base 122)
+    // Open weight pad on 125kg, type 120 and add .5 -> 120.5 (manual entry stays free)
     fireEvent.click(
-      screen.getByRole('button', { name: '중량 122.5kg, 직접 입력 열기' }),
+      screen.getByRole('button', { name: '중량 125kg, 직접 입력 열기' }),
     );
     let pad = screen.getByRole('dialog', { name: '백 스쿼트 (탑세트) 중량 입력' });
     fireEvent.click(within(pad).getByRole('button', { name: '1' }));
