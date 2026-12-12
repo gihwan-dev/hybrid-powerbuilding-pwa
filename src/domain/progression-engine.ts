@@ -1,4 +1,5 @@
 import { clamp, roundTo2_5 } from './math';
+import { getClassicTemplateForDay } from './program';
 import { getRoutineDay, scaleInitialWeightForOneRm } from './routine-model-a';
 import type {
   BackoffRecalculationResult,
@@ -9,6 +10,7 @@ import type {
   PrescribedExercise,
   PrescribedSession,
   ProgressionTone,
+  SessionTemplate,
   WeightExerciseLog,
   WeightSessionLog,
 } from './types';
@@ -225,6 +227,11 @@ export interface LiveTopSetOverride {
 
 export interface PrescribeSessionInput {
   dayKey: DayKey;
+  /**
+   * The session to prescribe. When omitted, the classic weekday routine for
+   * dayKey is used, which is how sessions were chosen before programs.
+   */
+  template?: SessionTemplate;
   cycleWeek: CycleWeek;
   weightLogs: WeightSessionLog[];
   baseOneRm: OneRmMap;
@@ -244,10 +251,11 @@ export function prescribeSession(
     preferAlternatives,
   } = input;
 
-  const day = getRoutineDay(dayKey);
   const isDeloadWeek = cycleWeek === 6;
+  const template = input.template ?? getClassicTemplateForDay(dayKey);
 
-  if (day.type !== 'weight') {
+  if (!template) {
+    const day = getRoutineDay(dayKey);
     return {
       dayKey,
       cycleWeek,
@@ -262,7 +270,7 @@ export function prescribeSession(
   const prescribedMap = new Map<string, PrescribedExercise>();
   const exercises: PrescribedExercise[] = [];
 
-  for (const def of day.exercises) {
+  for (const def of template.exercises) {
     if (isDeloadWeek && def.role === 'backoff') {
       continue;
     }
@@ -406,12 +414,13 @@ export function prescribeSession(
 
   return {
     dayKey,
+    templateId: template.id,
     cycleWeek,
     isDeloadWeek,
-    title: day.title,
+    title: template.title,
     subtitle: isDeloadWeek
       ? '6주차 디로드: 중량은 유지하고 볼륨과 강도를 낮춰 회복해요'
-      : day.subtitle,
+      : template.subtitle,
     cnsTrimApplied: false,
     exercises,
   };

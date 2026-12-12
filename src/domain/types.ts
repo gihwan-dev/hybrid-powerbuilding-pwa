@@ -128,6 +128,7 @@ export interface WeightSessionLog {
   id: string;
   dateISO: string;
   dayKey: DayKey;
+  templateId?: string;
   cycleWeek: CycleWeek;
   title: string;
   durationMinutes?: number;
@@ -176,6 +177,7 @@ export interface PrescribedExercise {
 
 export interface PrescribedSession {
   dayKey: DayKey;
+  templateId?: string;
   cycleWeek: CycleWeek;
   isDeloadWeek: boolean;
   title: string;
@@ -290,3 +292,29 @@ export type AiFocusTopic =
   | 'strength_plateau'
   | 'f45_fatigue'
   | 'deload_strategy';
+
+export type SlotKind = 'lift' | 'pt' | 'hiit' | 'rest';
+
+export type WeekLayout = Record<DayKey, SlotKind>;
+
+export interface SessionTemplate {
+  id: string;
+  title: string;
+  subtitle: string;
+  /** Loads the legs heavily, so it is kept away from the day after HIIT or legs. */
+  legs: boolean;
+  exercises: ExerciseDefinition[];
+}
+
+export interface TrainingProgram {
+  id: string;
+  name: string;
+  description: string;
+  templates: SessionTemplate[];
+  defaultWeek: WeekLayout;
+  /** Programs bound to weekdays always use the same template on a given day. */
+  fixedTemplateByDay?: Partial<Record<DayKey, string>>;
+  /** Muscle groups another coach (PT) covers, shown instead of counted. */
+  ptCoveredMuscles?: MuscleGroupId[];
+  ptSessionsPerWeek?: number;
+}

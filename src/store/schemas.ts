@@ -124,6 +124,7 @@ export const WeightSessionLogSchema = z.object({
   id: z.string(),
   dateISO: IsoDateSchema,
   dayKey: DayKeySchema,
+  templateId: z.string().optional(),
   cycleWeek: CycleWeekSchema,
   title: z.string(),
   durationMinutes: z.number().min(0).optional(),
@@ -205,6 +206,7 @@ export const ActiveWorkoutSessionSchema = z
   .object({
     id: z.string(),
     dayKey: DayKeySchema,
+    templateId: z.string().optional(),
     dateISO: IsoDateSchema,
     title: z.string(),
     startedAtMs: z.number(),

@@ -8,6 +8,7 @@ import {
   prescribeSession,
   recalculateLiveBackoff,
 } from '../domain/progression-engine';
+import { findTemplateById } from '../domain/program';
 import {
   DEFAULT_USER_PROFILE,
   findExerciseById,
@@ -465,6 +466,9 @@ function buildFinalizedSessionPatch(
     id: activeSession.id,
     dateISO: activeSession.dateISO,
     dayKey: activeSession.dayKey,
+    ...(activeSession.templateId !== undefined
+      ? { templateId: activeSession.templateId }
+      : {}),
     cycleWeek: activeSession.cycleWeek,
     title: activeSession.title,
     durationMinutes,
@@ -613,6 +617,8 @@ function commitSetWithRir(
 export interface StartWorkoutOptions {
   applyCnsTrim?: boolean;
   dateISO?: string;
+  /** Which session to run; defaults to the classic routine for dayKey. */
+  templateId?: string;
 }
 
 export interface SetDraftPatch {
@@ -719,8 +725,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
       startWorkout: (dayKey, options) => {
         commitPersisted((state) => {
+          const template = findTemplateById(options?.templateId);
           const prescribed = prescribeSession({
             dayKey,
+            ...(template ? { template } : {}),
             cycleWeek: state.currentCycleWeek,
             weightLogs: state.weightLogs,
             baseOneRm: state.userProfile.baseOneRm,
@@ -749,6 +757,9 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           const activeSession: ActiveWorkoutSession = {
             id: createSessionId('session'),
             dayKey,
+            ...(finalPrescribed.templateId !== undefined
+              ? { templateId: finalPrescribed.templateId }
+              : {}),
             dateISO,
             title: finalPrescribed.title,
             startedAtMs: Date.now(),
@@ -1102,8 +1113,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             [targetExercise.exerciseId]: nextUseAlt,
           };
 
+          const sessionTemplate = findTemplateById(session.templateId);
           let prescribed = prescribeSession({
             dayKey: session.dayKey,
+            ...(sessionTemplate ? { template: sessionTemplate } : {}),
             cycleWeek: session.cycleWeek,
             weightLogs: state.weightLogs,
             baseOneRm: state.userProfile.baseOneRm,
