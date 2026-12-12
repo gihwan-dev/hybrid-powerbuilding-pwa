@@ -106,6 +106,7 @@ describe('program, week layout and PT state', () => {
       'weekLayoutOverrides',
       'liftChoices',
       'ptLogs',
+      'dietLogs',
     ]) {
       delete full[key];
     }
@@ -119,6 +120,7 @@ describe('program, week layout and PT state', () => {
     expect(state.f45Logs).toEqual(full.f45Logs);
     expect(state.programId).toBe('classic_powerbuilding');
     expect(state.ptLogs).toEqual([]);
+    expect(state.dietLogs).toEqual([]);
     expect(state.weekLayoutOverrides).toEqual({});
     expect(storage.getItem(CORRUPTED_BACKUP_KEY)).toBeNull();
 
@@ -209,5 +211,49 @@ describe('program, week layout and PT state', () => {
     store.getState().resetToLiveCleanState();
     expect(store.getState().programId).toBe('pt_hybrid');
     expect(store.getState().weightLogs).toEqual([]);
+  });
+});
+
+describe('diet log', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 12, 10, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('marks meals eaten and swaps foods, saving only what changed', () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().toggleMealDone('2026-12-12', 'm1');
+    store.getState().swapMealFood('2026-12-12', 'm4', 'carb', 'rice_150');
+    store.getState().swapMealFood('2026-12-12', 'm4', 'protein', 'chicken_100');
+    expect(store.getState().dietLogs).toEqual([
+      {
+        dateISO: '2026-12-12',
+        planId: 'trainer_2026_12',
+        meals: {
+          m1: { done: true, picks: {} },
+          m4: { done: false, picks: { carb: 'rice_150', protein: 'chicken_100' } },
+        },
+      },
+    ]);
+
+    // Back to the default food clears the swap; a food from another group is ignored.
+    store.getState().swapMealFood('2026-12-12', 'm4', 'carb', 'sweet_potato_150');
+    store.getState().swapMealFood('2026-12-12', 'm4', 'protein', 'rice_150');
+    store.getState().swapMealFood('2026-12-12', 'm9', 'carb', 'rice_150');
+    store.getState().toggleMealDone('2026-12-12', 'm1');
+    expect(store.getState().dietLogs[0]?.meals).toEqual({
+      m1: { done: false, picks: {} },
+      m4: { done: false, picks: { protein: 'chicken_100' } },
+    });
+
+    const persisted = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}') as {
+      dietLogs?: unknown[];
+    };
+    expect(persisted.dietLogs).toHaveLength(1);
   });
 });

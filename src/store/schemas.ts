@@ -190,6 +190,17 @@ export const WeekLayoutSchema = z.object({
   sun: SlotKindSchema,
 }) satisfies z.ZodType<WeekLayout>;
 
+export const DietMealStateSchema = z.object({
+  done: z.boolean(),
+  picks: z.record(z.string(), z.string()),
+});
+
+export const DietDayLogSchema = z.object({
+  dateISO: IsoDateSchema,
+  planId: z.string(),
+  meals: z.record(z.string(), DietMealStateSchema),
+});
+
 export const AppSettingsSchema = z.object({
   soundEnabled: z.boolean(),
   vibrationEnabled: z.boolean(),
@@ -319,6 +330,7 @@ export const PersistedAppStateSchema = z.object({
   weekLayoutOverrides: z.record(IsoDateSchema, WeekLayoutSchema).default({}),
   liftChoices: z.record(IsoDateSchema, z.string()).default({}),
   ptLogs: z.array(PtSessionLogSchema).default([]),
+  dietLogs: z.array(DietDayLogSchema).default([]),
 });
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;

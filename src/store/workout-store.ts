@@ -10,6 +10,12 @@ import {
 } from '../domain/progression-engine';
 import { DEFAULT_PT_PARTS } from '../domain/day-plan';
 import {
+  getMealPlanById,
+  getMealPlanForDate,
+  resolveLineFood,
+  type DietDayLog,
+} from '../domain/diet';
+import {
   DEFAULT_PROGRAM_ID,
   findTemplateById,
   getProgram,
@@ -120,6 +126,7 @@ function buildDefaultDemoPersistedState(
     weekLayoutOverrides: {},
     liftChoices: {},
     ptLogs: [],
+    dietLogs: [],
   };
 }
 
@@ -142,6 +149,7 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     weekLayoutOverrides: {},
     liftChoices: {},
     ptLogs: [],
+    dietLogs: [],
   };
 }
 
@@ -188,6 +196,7 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     weekLayoutOverrides: state.weekLayoutOverrides,
     liftChoices: state.liftChoices,
     ptLogs: state.ptLogs,
+    dietLogs: state.dietLogs,
   };
 }
 
@@ -231,6 +240,28 @@ function loadInitialPersistedState(
   const fallback = buildDefaultDemoPersistedState(todayISO);
   persistState(storage, fallback);
   return fallback;
+}
+
+function getDietDraft(
+  dietLogs: DietDayLog[],
+  dateISO: string,
+): DietDayLog | null {
+  const validDate = IsoDateSchema.safeParse(dateISO);
+  if (!validDate.success) return null;
+  const existing = dietLogs.find((log) => log.dateISO === validDate.data);
+  if (existing && getMealPlanById(existing.planId)) return existing;
+  return {
+    dateISO: validDate.data,
+    planId: getMealPlanForDate(validDate.data).id,
+    meals: {},
+  };
+}
+
+function upsertDietLog(dietLogs: DietDayLog[], next: DietDayLog): DietDayLog[] {
+  const exists = dietLogs.some((log) => log.dateISO === next.dateISO);
+  return exists
+    ? dietLogs.map((log) => (log.dateISO === next.dateISO ? next : log))
+    : [...dietLogs, next];
 }
 
 function createSessionId(prefix: string): string {
@@ -705,6 +736,14 @@ export interface WorkoutStoreActions {
   chooseLiftTemplate: (dateISO: string, templateId: string | null) => void;
   logPtSession: (input: LogPtInput) => void;
   removePtSession: (dateISO: string) => void;
+  toggleMealDone: (dateISO: string, mealId: string) => void;
+  /** Swap one line of a meal; picking the line's default food clears the swap. */
+  swapMealFood: (
+    dateISO: string,
+    mealId: string,
+    lineId: string,
+    foodId: string,
+  ) => void;
   loadDemoData: () => void;
   resetToLiveCleanState: () => void;
   updateUserProfile: (patch: Partial<Omit<UserProfile, 'baseOneRm'>>) => void;
@@ -1450,6 +1489,52 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           if (!state.ptLogs.some((log) => log.dateISO === dateISO)) return null;
           return {
             ptLogs: state.ptLogs.filter((log) => log.dateISO !== dateISO),
+          };
+        });
+      },
+
+      toggleMealDone: (dateISO, mealId) => {
+        commitPersisted((state) => {
+          const draft = getDietDraft(state.dietLogs, dateISO);
+          if (!draft) return null;
+          const plan = getMealPlanById(draft.planId);
+          if (!plan?.meals.some((meal) => meal.id === mealId)) return null;
+          const current = draft.meals[mealId] ?? { done: false, picks: {} };
+          return {
+            dietLogs: upsertDietLog(state.dietLogs, {
+              ...draft,
+              meals: {
+                ...draft.meals,
+                [mealId]: { ...current, done: !current.done },
+              },
+            }),
+          };
+        });
+      },
+
+      swapMealFood: (dateISO, mealId, lineId, foodId) => {
+        commitPersisted((state) => {
+          const draft = getDietDraft(state.dietLogs, dateISO);
+          if (!draft) return null;
+          const meal = getMealPlanById(draft.planId)?.meals.find(
+            (m) => m.id === mealId,
+          );
+          const line = meal?.lines.find((l) => l.id === lineId);
+          if (!line) return null;
+          const resolved = resolveLineFood(line, { [lineId]: foodId });
+          if (resolved.id !== foodId) return null;
+
+          const current = draft.meals[mealId] ?? { done: false, picks: {} };
+          const { [lineId]: _old, ...otherPicks } = current.picks;
+          const picks =
+            foodId === line.defaultFoodId
+              ? otherPicks
+              : { ...otherPicks, [lineId]: foodId };
+          return {
+            dietLogs: upsertDietLog(state.dietLogs, {
+              ...draft,
+              meals: { ...draft.meals, [mealId]: { ...current, picks } },
+            }),
           };
         });
       },
