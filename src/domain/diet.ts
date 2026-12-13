@@ -108,10 +108,20 @@ export const MEAL_PLANS: readonly MealPlan[] = [
   },
 ];
 
+/** Something eaten instead of a whole planned meal, with the user's own numbers. */
+export interface CustomMeal extends Macros {
+  name: string;
+}
+
 export interface DietMealState {
   done: boolean;
   /** lineId to foodId, only for lines swapped away from the default. */
   picks: Record<string, string>;
+  /**
+   * Replaces the whole meal when set. Picks are kept so going back to the
+   * plan restores the swaps made before.
+   */
+  custom?: CustomMeal;
 }
 
 export interface DietDayLog {
@@ -182,9 +192,69 @@ export function sumMeal(meal: Meal, picks: Record<string, string>): Macros {
   );
 }
 
+/** A meal's total for the day: the custom meal if there is one, otherwise the plan with swaps. */
+export function mealTotal(meal: Meal, state: DietMealState | undefined): Macros {
+  if (state?.custom) {
+    const { name: _name, ...macros } = state.custom;
+    return macros;
+  }
+  return sumMeal(meal, state?.picks ?? {});
+}
+
+export const CUSTOM_MEAL_NAME_MAX = 30;
+export const CUSTOM_MEAL_LIMITS: Macros = {
+  kcal: 5000,
+  proteinG: 500,
+  fatG: 500,
+  carbG: 1000,
+};
+
+/** What the user typed, before it's checked. Numbers come in as text from inputs. */
+export type CustomMealInput = Record<keyof CustomMeal, string>;
+
+export type CustomMealField = keyof CustomMeal;
+
+export type CustomMealValidation =
+  | { ok: true; value: CustomMeal }
+  | { ok: false; errors: Partial<Record<CustomMealField, string>> };
+
+const MACRO_FIELDS: readonly (keyof Macros)[] = ['kcal', 'carbG', 'proteinG', 'fatG'];
+
+/** Checks a custom meal. Every number is required; 0 is fine, negatives are not. */
+export function validateCustomMeal(input: CustomMealInput): CustomMealValidation {
+  const errors: Partial<Record<CustomMealField, string>> = {};
+  const name = input.name.trim();
+  if (!name) errors.name = '음식 이름을 입력해 주세요';
+  else if (name.length > CUSTOM_MEAL_NAME_MAX) {
+    errors.name = `이름은 ${CUSTOM_MEAL_NAME_MAX}자까지 쓸 수 있어요`;
+  }
+
+  const macros: Macros = { ...ZERO_MACROS };
+  for (const field of MACRO_FIELDS) {
+    const raw = input[field].trim().replace(',', '.');
+    if (!raw) {
+      errors[field] = '값을 입력해 주세요';
+      continue;
+    }
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      errors[field] = '숫자만 입력해 주세요';
+    } else if (value < 0) {
+      errors[field] = '0 이상으로 입력해 주세요';
+    } else if (value > CUSTOM_MEAL_LIMITS[field]) {
+      errors[field] = `${CUSTOM_MEAL_LIMITS[field]} 이하로 입력해 주세요`;
+    } else {
+      macros[field] = Math.round(value * 10) / 10;
+    }
+  }
+
+  if (Object.keys(errors).length > 0) return { ok: false, errors };
+  return { ok: true, value: { name, ...macros } };
+}
+
 export interface DietDaySummary {
   plan: MealPlan;
-  /** Everything in the plan with today's swaps. */
+  /** Everything in the plan with today's swaps and custom meals. */
   planned: Macros;
   /** Only meals marked as eaten. */
   eaten: Macros;
@@ -201,7 +271,7 @@ export function summarizeDietDay(
   let doneMealCount = 0;
   for (const meal of plan.meals) {
     const state = log?.meals[meal.id];
-    const total = sumMeal(meal, state?.picks ?? {});
+    const total = mealTotal(meal, state);
     planned = addMacros(planned, total);
     if (state?.done) {
       eaten = addMacros(eaten, total);

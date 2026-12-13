@@ -76,4 +76,71 @@ describe('Diet tab', () => {
       protein: 'protein_shake',
     });
   });
+
+  it('replaces a meal with typed-in food and goes back to the plan', () => {
+    render(<App />);
+    fireEvent.click(
+      within(screen.getByRole('navigation', { name: '주요 메뉴' })).getByRole(
+        'button',
+        { name: '식단' },
+      ),
+    );
+
+    const meal2 = screen.getByRole('region', { name: '2끼' });
+    fireEvent.click(within(meal2).getByRole('button', { name: '2끼 다른 음식 직접 입력' }));
+    const sheet = screen.getByRole('dialog', { name: '2끼 직접 입력' });
+
+    // Empty and negative values are refused and nothing is saved.
+    fireEvent.change(within(sheet).getByLabelText('탄수화물 (g)'), {
+      target: { value: '-3' },
+    });
+    fireEvent.click(within(sheet).getByRole('button', { name: '저장' }));
+    expect(within(sheet).getByText('음식 이름을 입력해 주세요')).toBeInTheDocument();
+    expect(within(sheet).getByText('0 이상으로 입력해 주세요')).toBeInTheDocument();
+    expect(useWorkoutStore.getState().dietLogs).toEqual([]);
+
+    fireEvent.change(within(sheet).getByLabelText('음식 이름'), {
+      target: { value: '제육덮밥' },
+    });
+    fireEvent.change(within(sheet).getByLabelText('칼로리 (kcal)'), {
+      target: { value: '800' },
+    });
+    fireEvent.change(within(sheet).getByLabelText('탄수화물 (g)'), {
+      target: { value: '100' },
+    });
+    fireEvent.change(within(sheet).getByLabelText('단백질 (g)'), {
+      target: { value: '35' },
+    });
+    fireEvent.change(within(sheet).getByLabelText('지방 (g)'), {
+      target: { value: '28' },
+    });
+    expect(within(sheet).getByText('탄단지로 계산하면 약 792kcal이에요')).toBeInTheDocument();
+    fireEvent.click(within(sheet).getByRole('button', { name: '저장' }));
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(within(meal2).getByText('제육덮밥')).toBeInTheDocument();
+    expect(within(meal2).getByText('단백질 35g, 800kcal')).toBeInTheDocument();
+    expect(within(meal2).queryByText('햇반 210g')).not.toBeInTheDocument();
+
+    fireEvent.click(within(meal2).getByRole('button', { name: '2끼 먹음' }));
+    expect(screen.getByRole('progressbar', { name: '단백질' })).toHaveAttribute(
+      'aria-valuenow',
+      '35',
+    );
+
+    // Editing starts from the saved values.
+    fireEvent.click(within(meal2).getByRole('button', { name: '2끼 직접 입력 수정' }));
+    expect(
+      within(screen.getByRole('dialog', { name: '2끼 직접 입력' })).getByLabelText('음식 이름'),
+    ).toHaveValue('제육덮밥');
+    fireEvent.click(screen.getByRole('button', { name: '닫기' }));
+
+    fireEvent.click(within(meal2).getByRole('button', { name: '2끼 원래 식단으로' }));
+    expect(within(meal2).getByText('햇반 210g')).toBeInTheDocument();
+    // 2끼 as planned: 5 + 23 + 3.2 = 31.2g -> 31g
+    expect(screen.getByRole('progressbar', { name: '단백질' })).toHaveAttribute(
+      'aria-valuenow',
+      '31',
+    );
+  });
 });

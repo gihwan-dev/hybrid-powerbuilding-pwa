@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  CUSTOM_MEAL_LIMITS,
+  CUSTOM_MEAL_NAME_MAX,
+  type CustomMeal,
+} from '../domain/diet';
 import { DEFAULT_PROGRAM_ID } from '../domain/program';
 import type {
   CycleWeek,
@@ -190,9 +195,19 @@ export const WeekLayoutSchema = z.object({
   sun: SlotKindSchema,
 }) satisfies z.ZodType<WeekLayout>;
 
+export const CustomMealSchema = z.object({
+  name: z.string().trim().min(1).max(CUSTOM_MEAL_NAME_MAX),
+  kcal: z.number().finite().min(0).max(CUSTOM_MEAL_LIMITS.kcal),
+  proteinG: z.number().finite().min(0).max(CUSTOM_MEAL_LIMITS.proteinG),
+  fatG: z.number().finite().min(0).max(CUSTOM_MEAL_LIMITS.fatG),
+  carbG: z.number().finite().min(0).max(CUSTOM_MEAL_LIMITS.carbG),
+}) satisfies z.ZodType<CustomMeal>;
+
 export const DietMealStateSchema = z.object({
   done: z.boolean(),
   picks: z.record(z.string(), z.string()),
+  // Added after the diet tab shipped; older saved meals have none.
+  custom: CustomMealSchema.optional(),
 });
 
 export const DietDayLogSchema = z.object({

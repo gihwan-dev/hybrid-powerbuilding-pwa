@@ -13,6 +13,9 @@ import {
   getMealPlanById,
   getMealPlanForDate,
   resolveLineFood,
+  validateCustomMeal,
+  type CustomMealInput,
+  type CustomMealValidation,
   type DietDayLog,
 } from '../domain/diet';
 import {
@@ -744,6 +747,17 @@ export interface WorkoutStoreActions {
     lineId: string,
     foodId: string,
   ) => void;
+  /**
+   * Replace a whole meal with something the user ate instead. Invalid input
+   * changes nothing and comes back with the errors.
+   */
+  setCustomMeal: (
+    dateISO: string,
+    mealId: string,
+    input: CustomMealInput,
+  ) => CustomMealValidation;
+  /** Go back to the planned meal, with any earlier swaps. */
+  clearCustomMeal: (dateISO: string, mealId: string) => void;
   loadDemoData: () => void;
   resetToLiveCleanState: () => void;
   updateUserProfile: (patch: Partial<Omit<UserProfile, 'baseOneRm'>>) => void;
@@ -1534,6 +1548,43 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             dietLogs: upsertDietLog(state.dietLogs, {
               ...draft,
               meals: { ...draft.meals, [mealId]: { ...current, picks } },
+            }),
+          };
+        });
+      },
+
+      setCustomMeal: (dateISO, mealId, input) => {
+        const result = validateCustomMeal(input);
+        if (!result.ok) return result;
+        commitPersisted((state) => {
+          const draft = getDietDraft(state.dietLogs, dateISO);
+          if (!draft) return null;
+          const plan = getMealPlanById(draft.planId);
+          if (!plan?.meals.some((meal) => meal.id === mealId)) return null;
+          const current = draft.meals[mealId] ?? { done: false, picks: {} };
+          return {
+            dietLogs: upsertDietLog(state.dietLogs, {
+              ...draft,
+              meals: {
+                ...draft.meals,
+                [mealId]: { ...current, custom: result.value },
+              },
+            }),
+          };
+        });
+        return result;
+      },
+
+      clearCustomMeal: (dateISO, mealId) => {
+        commitPersisted((state) => {
+          const draft = getDietDraft(state.dietLogs, dateISO);
+          const current = draft?.meals[mealId];
+          if (!draft || !current?.custom) return null;
+          const { custom: _custom, ...rest } = current;
+          return {
+            dietLogs: upsertDietLog(state.dietLogs, {
+              ...draft,
+              meals: { ...draft.meals, [mealId]: rest },
             }),
           };
         });
