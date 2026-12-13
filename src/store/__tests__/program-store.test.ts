@@ -256,4 +256,54 @@ describe('diet log', () => {
     };
     expect(persisted.dietLogs).toHaveLength(1);
   });
+
+  it('replaces a meal with a custom one and goes back to the plan', () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().swapMealFood('2026-12-12', 'm3', 'protein', 'protein_shake');
+
+    const invalid = store.getState().setCustomMeal('2026-12-12', 'm3', {
+      name: '',
+      kcal: '-5',
+      carbG: '10',
+      proteinG: '10',
+      fatG: '10',
+    });
+    expect(invalid.ok).toBe(false);
+    expect(store.getState().dietLogs[0]?.meals.m3?.custom).toBeUndefined();
+
+    const input = { name: '돈까스', kcal: '900', carbG: '90', proteinG: '35', fatG: '40' };
+    expect(store.getState().setCustomMeal('2026-12-12', 'm3', input).ok).toBe(true);
+    // An unknown meal is ignored.
+    store.getState().setCustomMeal('2026-12-12', 'm9', input);
+    expect(store.getState().dietLogs[0]?.meals).toEqual({
+      m3: {
+        done: false,
+        picks: { protein: 'protein_shake' },
+        custom: { name: '돈까스', kcal: 900, carbG: 90, proteinG: 35, fatG: 40 },
+      },
+    });
+
+    // It survives a reload from storage.
+    const reloaded = createWorkoutStore(storage);
+    expect(reloaded.getState().dietLogs[0]?.meals.m3?.custom?.name).toBe('돈까스');
+
+    store.getState().clearCustomMeal('2026-12-12', 'm3');
+    expect(store.getState().dietLogs[0]?.meals.m3).toEqual({
+      done: false,
+      picks: { protein: 'protein_shake' },
+    });
+  });
+
+  it('loads saved diet logs from before custom meals existed', () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().toggleMealDone('2026-12-12', 'm1');
+    const raw = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}') as {
+      dietLogs: { meals: Record<string, unknown> }[];
+    };
+    expect(raw.dietLogs[0]?.meals.m1).toEqual({ done: true, picks: {} });
+    const reloaded = createWorkoutStore(storage);
+    expect(reloaded.getState().dietLogs[0]?.meals.m1).toEqual({ done: true, picks: {} });
+  });
 });

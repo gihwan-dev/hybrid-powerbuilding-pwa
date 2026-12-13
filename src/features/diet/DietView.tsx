@@ -1,12 +1,12 @@
-import { Check, Settings } from 'lucide-react';
+import { Check, PencilLine, Settings } from 'lucide-react';
 import { useState } from 'react';
 import { BottomSheet } from '../../components/ui';
 import {
   diffFoods,
   getSwapOptions,
+  mealTotal,
   resolveLineFood,
   roundMacros,
-  sumMeal,
   summarizeDietDay,
   type FoodItem,
   type Macros,
@@ -15,6 +15,7 @@ import {
 } from '../../domain/diet';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
+import { CustomMealSheet } from './CustomMealSheet';
 
 export interface DietViewProps {
   onOpenSettings: () => void;
@@ -77,13 +78,17 @@ export function DietView({ onOpenSettings }: DietViewProps) {
   const dietLogs = useWorkoutStore((s) => s.dietLogs);
   const toggleMealDone = useWorkoutStore((s) => s.toggleMealDone);
   const swapMealFood = useWorkoutStore((s) => s.swapMealFood);
+  const setCustomMeal = useWorkoutStore((s) => s.setCustomMeal);
+  const clearCustomMeal = useWorkoutStore((s) => s.clearCustomMeal);
   const { triggerTapHaptic } = useSoundHaptics();
   const [swapTarget, setSwapTarget] = useState<SwapTarget | null>(null);
+  const [customTarget, setCustomTarget] = useState<Meal | null>(null);
 
   const todayISO = getLocalTodayIso();
   const log = dietLogs.find((item) => item.dateISO === todayISO);
   const summary = summarizeDietDay(todayISO, log);
   const { plan, eaten, planned } = summary;
+  const hasCustomMeal = plan.meals.some((meal) => log?.meals[meal.id]?.custom);
 
   const proteinPct = Math.min(100, (eaten.proteinG / plan.targets.proteinG) * 100);
   const proteinLeft = Math.max(0, plan.targets.proteinG - eaten.proteinG);
@@ -148,7 +153,8 @@ export function DietView({ onOpenSettings }: DietViewProps) {
         </div>
 
         <p className="text-[12px] leading-relaxed text-[#6B7684] tabular-nums">
-          {plan.name}을 다 먹으면 {planned.kcal}kcal, 단백질 {planned.proteinG}g,
+          {hasCustomMeal ? '직접 입력한 끼니까지 합쳐' : plan.name + '을'} 다 먹으면{' '}
+          {planned.kcal}kcal, 단백질 {planned.proteinG}g,
           탄수화물 {planned.carbG}g이에요. 영양 성분은 추정치예요.
         </p>
       </section>
@@ -157,7 +163,8 @@ export function DietView({ onOpenSettings }: DietViewProps) {
         const state = log?.meals[meal.id];
         const picks = state?.picks ?? {};
         const isDone = state?.done ?? false;
-        const total = roundMacros(sumMeal(meal, picks));
+        const custom = state?.custom;
+        const total = roundMacros(mealTotal(meal, state));
         return (
           <section
             key={meal.id}
@@ -178,6 +185,34 @@ export function DietView({ onOpenSettings }: DietViewProps) {
               </span>
             </div>
 
+            {custom ? (
+              <div className="flex min-h-12 items-start justify-between gap-3 rounded-[16px] bg-[#F9FAFB] px-4 py-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="break-all text-[15px] font-semibold text-[#191F28]">
+                      {custom.name}
+                    </span>
+                    <span className="whitespace-nowrap rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[12px] font-semibold text-[#1B64DA]">
+                      직접 입력
+                    </span>
+                  </div>
+                  <p className="text-[13px] font-medium text-[#4E5968] tabular-nums">
+                    탄수 {total.carbG}g, 단백질 {total.proteinG}g, 지방 {total.fatG}g
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label={`${meal.title} 직접 입력 수정`}
+                  onClick={() => {
+                    triggerTapHaptic();
+                    setCustomTarget(meal);
+                  }}
+                  className="inline-flex min-h-12 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-[12px] px-3 text-[14px] font-semibold text-[#1B64DA] hover:bg-[#F2F4F6] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  수정
+                </button>
+              </div>
+            ) : (
             <ul className="divide-y divide-[#F2F4F6]">
               {meal.lines.map((line) => {
                 const food = resolveLineFood(line, picks);
@@ -207,6 +242,34 @@ export function DietView({ onOpenSettings }: DietViewProps) {
                 );
               })}
             </ul>
+            )}
+
+            {custom ? (
+              <button
+                type="button"
+                aria-label={`${meal.title} 원래 식단으로`}
+                onClick={() => {
+                  triggerTapHaptic();
+                  clearCustomMeal(todayISO, meal.id);
+                }}
+                className="flex min-h-12 w-full cursor-pointer items-center justify-center rounded-[14px] bg-[#F2F4F6] px-4 text-[15px] font-semibold text-[#4E5968] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              >
+                원래 식단으로
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-label={`${meal.title} 다른 음식 직접 입력`}
+                onClick={() => {
+                  triggerTapHaptic();
+                  setCustomTarget(meal);
+                }}
+                className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#F2F4F6] px-4 text-[15px] font-semibold text-[#4E5968] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              >
+                <PencilLine className="h-4 w-4" aria-hidden="true" />
+                다른 음식 직접 입력
+              </button>
+            )}
 
             <button
               type="button"
@@ -280,6 +343,17 @@ export function DietView({ onOpenSettings }: DietViewProps) {
           </div>
         ) : null}
       </BottomSheet>
+
+      {customTarget ? (
+        <CustomMealSheet
+          key={customTarget.id}
+          open
+          mealTitle={customTarget.title}
+          initial={log?.meals[customTarget.id]?.custom}
+          onClose={() => setCustomTarget(null)}
+          onSubmit={(input) => setCustomMeal(todayISO, customTarget.id, input)}
+        />
+      ) : null}
     </main>
   );
 }
