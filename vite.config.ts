@@ -16,6 +16,9 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
+      // Registered from src/main.tsx on the web only: inside the Android app
+      // the service worker kept serving the previous bundle after an update.
+      injectRegister: false,
       manifest: {
         name: '리프트로그: 하이브리드 파워빌딩',
         short_name: '리프트로그',
