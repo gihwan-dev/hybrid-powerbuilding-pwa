@@ -86,16 +86,16 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" > /dev/null
 
-      - name: Read app version from package.json
+      # Every push to main gets its own version: <package.json version>.<run number>.
+      # versionCode = 100 + run number, so it always goes up (v1.1.0 used 3).
+      # Renaming this workflow file resets run_number; raise the offset if you do.
+      - name: Compute build version
         id: version
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          GRADLE_VERSION=$(sed -n 's/^ *versionName "\(.*\)"/\1/p' android/app/build.gradle)
-          if [ "$VERSION" != "$GRADLE_VERSION" ]; then
-            echo "package.json version ($VERSION) and android versionName ($GRADLE_VERSION) differ" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          BASE=$(node -p "require('./package.json').version")
+          RUN=${{ github.run_number }}
+          echo "version=$BASE.$RUN" >> "$GITHUB_OUTPUT"
+          echo "code=$((100 + RUN))" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies and build web bundle
         run: npm ci && npm run build && npx cap sync android
@@ -116,10 +116,12 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.version }}
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon -PappVersionCode="$APP_VERSION_CODE" -PappVersionName="$APP_VERSION_NAME"
 
       - name: Verify APK signature and stage release binary
         run: |
@@ -130,6 +132,13 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --verbose power-hybrid-release.apk
+          AAPT2=$(ls -1 "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          BADGING=$("$AAPT2" dump badging power-hybrid-release.apk | head -n 1)
+          echo "$BADGING"
+          case "$BADGING" in
+            *"versionCode='${{ steps.version.outputs.code }}'"*"versionName='${{ steps.version.outputs.version }}'"*) ;;
+            *) echo "APK version does not match ${{ steps.version.outputs.version }} (${{ steps.version.outputs.code }})" >&2; exit 1 ;;
+          esac
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
@@ -145,6 +154,7 @@ jobs:
           name: 리프트로그 v${{ steps.version.outputs.version }}
           body: 리프트로그 v${{ steps.version.outputs.version }} 서명 완료 설치 파일(APK)이에요.
           generate_release_notes: true
+          make_latest: true
           draft: false
           prerelease: false
           fail_on_unmatched_files: true

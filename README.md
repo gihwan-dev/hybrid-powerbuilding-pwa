@@ -9,6 +9,11 @@ F45 컨디셔닝과 주 4회 고중량 파워빌딩(8회 이하)을 6주 주기�
   - Android (Chrome): 메뉴 -> 앱 설치 또는 홈 화면에 추가
 - **Android 설치 파일 (서명된 APK)**: https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/latest/download/power-hybrid-release.apk
 
+## 업데이트
+
+- main에 푸시할 때마다 `v<package.json 버전>.<빌드 번호>` 릴리스와 APK가 자동으로 만들어져요. 버전을 손으로 올릴 필요는 없고, 큰 변경 때만 `package.json` 버전을 올리면 돼요.
+- 폰에서는 Obtainium에 이 저장소를 등록해 두면 새 릴리스 알림을 받고 탭 한 번으로 설치할 수 있어요.
+
 ## 주요 기능
 
 - **오늘 탭 & 원-퍼넬 세트 기록**: 7일 주간 스트립, 자동 원판 계산(20kg 바 기준), 4단계 워밍업, `+`/`-` 스테퍼와 커스텀 숫자 키패드, RIR 입력, 백그라운드 시간차 기준 휴식 타이머와 차임벨·진동 알림을 제공해요.
