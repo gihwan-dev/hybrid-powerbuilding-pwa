@@ -9,3 +9,4 @@ export * from './routine-model-a';
 export * from './types';
 export * from './volume-engine';
 export * from './warmup-builder';
+export * from './hiit-builder';

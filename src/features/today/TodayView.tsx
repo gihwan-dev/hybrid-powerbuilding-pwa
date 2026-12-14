@@ -14,6 +14,11 @@ import {
   resolveWeekLayout,
   type DayPlan,
 } from '../../domain/day-plan';
+import {
+  findHiitProtections,
+  findRecentHiitMoves,
+  type HiitPlan,
+} from '../../domain/hiit-builder';
 import { getProgram } from '../../domain/program';
 import { applyHighCnsTrim, prescribeSession } from '../../domain/progression-engine';
 import { DAY_ORDER, ROUTINE_DAYS } from '../../domain/routine-model-a';
@@ -27,6 +32,8 @@ import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { DayStrip } from './DayStrip';
 import { F45CheckinSheet } from './F45CheckinSheet';
+import { HiitBuilderSheet } from './HiitBuilderSheet';
+import { HiitPlanView } from './HiitPlanView';
 import { LiftTemplateSheet } from './LiftTemplateSheet';
 import { PtLogSheet } from './PtLogSheet';
 import { RecoveryCheckSheet } from './RecoveryCheckSheet';
@@ -186,6 +193,8 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const weekLayoutOverrides = useWorkoutStore((s) => s.weekLayoutOverrides);
   const liftChoices = useWorkoutStore((s) => s.liftChoices);
   const ptLogs = useWorkoutStore((s) => s.ptLogs);
+  const hiitPlans = useWorkoutStore((s) => s.hiitPlans);
+  const setHiitPlan = useWorkoutStore((s) => s.setHiitPlan);
   const chooseLiftTemplate = useWorkoutStore((s) => s.chooseLiftTemplate);
 
   const selectDay = useWorkoutStore((s) => s.selectDay);
@@ -205,6 +214,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
 
   const [isRoutineOpen, setIsRoutineOpen] = useState(false);
   const [isF45SheetOpen, setIsF45SheetOpen] = useState(false);
+  const [isHiitBuilderOpen, setIsHiitBuilderOpen] = useState(false);
   const [isRecoverySheetOpen, setIsRecoverySheetOpen] = useState(false);
   const [isDemoResetSheetOpen, setIsDemoResetSheetOpen] = useState(false);
   const [isPtSheetOpen, setIsPtSheetOpen] = useState(false);
@@ -234,6 +244,25 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   });
   const dayLabel = ROUTINE_DAYS[selectedDayKey].fullLabel;
   const dayDef = describeDay(plan, program);
+  // F45 on the classic routine is a class with its own program.
+  const canBuildHiit = dayDef.kind === 'f45' && !isClassicProgram(program);
+  const hiitProtections = canBuildHiit
+    ? findHiitProtections({
+        program,
+        dateISO: selectedDateISO,
+        ...layoutState,
+        liftChoices,
+        weightLogs,
+        f45Logs,
+        ptLogs,
+      })
+    : [];
+  const recentHiitMoves = canBuildHiit
+    ? findRecentHiitMoves(f45Logs, selectedDateISO)
+    : [];
+  const savedHiitPlan: HiitPlan | undefined = canBuildHiit
+    ? hiitPlans[selectedDateISO]
+    : undefined;
 
   const cns = calculateCnsFatigue({
     referenceDateISO: todayISO,
@@ -326,7 +355,11 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   } else if (dayDef.kind === 'f45') {
     missionText = isClassicProgram(program)
       ? `${dayDef.title} 출석과 강도를 기록해요`
-      : 'HIIT 강도와 하체 부담을 기록해요';
+      : existingF45Log?.moves?.length
+        ? existingF45Log.moves.join(', ')
+        : savedHiitPlan
+          ? '구성대로 하고 끝나면 강도를 기록해요'
+          : '구성을 추천받고 강도와 하체 부담을 기록해요';
     if (existingF45Log) {
       statusPillLabel = `출석 완료 (RPE ${existingF45Log.rpe})`;
       statusPillClass = 'bg-[#E8FAF0] text-[#027A48]';
@@ -607,6 +640,10 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </section>
       ) : null}
 
+      {savedHiitPlan ? (
+        <HiitPlanView plan={savedHiitPlan} showReasons={false} />
+      ) : null}
+
       {dayDef.kind === 'weight' && !activeSession && !existingWeightLog ? (
         <div className="flex flex-wrap justify-end gap-2">
           {plan.templateSource === 'chosen' ? (
@@ -666,6 +703,45 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
               ? `${dayLabel} ${dayDef.title} 당겨서 시작하기`
               : '오늘 운동 시작하기'}
           </button>
+        ) : canBuildHiit ? (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                triggerTapHaptic();
+                if (savedHiitPlan || existingF45Log) {
+                  setIsF45SheetOpen(true);
+                } else {
+                  setIsHiitBuilderOpen(true);
+                }
+              }}
+              className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              {existingF45Log
+                ? 'HIIT 기록 수정하기'
+                : savedHiitPlan
+                  ? 'HIIT 끝내고 기록하기'
+                  : 'HIIT 구성 추천받기'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                triggerTapHaptic();
+                if (savedHiitPlan || existingF45Log) {
+                  setIsHiitBuilderOpen(true);
+                } else {
+                  setIsF45SheetOpen(true);
+                }
+              }}
+              className="min-h-12 w-full cursor-pointer rounded-[16px] px-4 text-[14px] font-semibold text-[#4E5968] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              {savedHiitPlan
+                ? '구성 다시 짜기'
+                : existingF45Log
+                  ? 'HIIT 구성 추천받기'
+                  : '추천 없이 바로 기록하기'}
+            </button>
+          </>
         ) : dayDef.kind === 'f45' ? (
           <button
             type="button"
@@ -716,7 +792,25 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         defaultFocus={dayDef.f45DefaultFocus}
         existingLog={existingF45Log}
         label={isClassicProgram(program) ? 'F45' : 'HIIT'}
+        {...(savedHiitPlan ? { plan: savedHiitPlan } : {})}
       />
+
+      {canBuildHiit ? (
+        <HiitBuilderSheet
+          key={`${selectedDateISO}:${savedHiitPlan?.moveNames.join() ?? ''}`}
+          open={isHiitBuilderOpen}
+          onClose={() => setIsHiitBuilderOpen(false)}
+          dateISO={selectedDateISO}
+          protections={hiitProtections}
+          recentMoveNames={recentHiitMoves}
+          {...(savedHiitPlan ? { initialPlan: savedHiitPlan } : {})}
+          onUsePlan={(picked) => {
+            setHiitPlan(selectedDateISO, picked);
+            setIsHiitBuilderOpen(false);
+            showToast('오늘 HIIT 구성을 정했어요');
+          }}
+        />
+      ) : null}
 
       <PtLogSheet
         open={isPtSheetOpen}
