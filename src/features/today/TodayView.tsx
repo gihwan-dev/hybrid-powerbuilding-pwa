@@ -229,6 +229,8 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     liftChoices,
     weightLogs,
     f45Logs,
+    ptLogs,
+    todayISO,
   });
   const dayLabel = ROUTINE_DAYS[selectedDayKey].fullLabel;
   const dayDef = describeDay(plan, program);

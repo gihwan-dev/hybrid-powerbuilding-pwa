@@ -224,3 +224,94 @@ describe('day plan', () => {
     expect(countPtSessionsInWeek(logs, '2026-12-07')).toBe(2);
   });
 });
+
+describe('week preview with PT and HIIT', () => {
+  // The user's week: PT Mon and Tue, HIIT Wed and Sat, weights Thu, Fri, Sun.
+  const USER_WEEK = {
+    mon: 'pt',
+    tue: 'pt',
+    wed: 'hiit',
+    thu: 'lift',
+    fri: 'lift',
+    sat: 'hiit',
+    sun: 'lift',
+  } as const;
+  const base = {
+    program: PT_PROGRAM,
+    customDefaultWeeks: { pt_hybrid: { ...USER_WEEK } },
+    weekLayoutOverrides: {},
+    liftChoices: {},
+    weightLogs: [] as WeightSessionLog[],
+    f45Logs: [] as F45SessionLog[],
+    todayISO: '2026-12-14',
+  };
+
+  it('spreads the three lift days over different templates instead of legs three times', () => {
+    const ids = ['2026-12-17', '2026-12-18', '2026-12-20'].map(
+      (dateISO) => resolveDayPlan({ ...base, dateISO }).template?.id,
+    );
+    expect(new Set(ids).size).toBe(3);
+    expect(ids).toContain('pt_chest_arms');
+    // Thu follows Wed HIIT, Fri comes before Sat HIIT.
+    expect(ids).toEqual(['pt_chest_arms', 'pt_lower_a', 'pt_lower_b_chest']);
+  });
+
+  it('uses what was actually logged and plans the rest of the week around it', () => {
+    const plan = (dateISO: string) =>
+      resolveDayPlan({
+        ...base,
+        todayISO: '2026-12-17',
+        dateISO,
+        weightLogs: [liftLog('2026-12-17', 'pt_lower_a', 'squat_top')],
+        f45Logs: [hiitLog('2026-12-16', 'low')],
+      }).template?.id;
+    expect(plan('2026-12-17')).toBe('pt_lower_a');
+    expect(plan('2026-12-18')).toBe('pt_chest_arms');
+    expect(plan('2026-12-20')).toBe('pt_lower_b_chest');
+  });
+
+  it('counts a template picked for an earlier day as planned', () => {
+    const plan = resolveDayPlan({
+      ...base,
+      dateISO: '2026-12-18',
+      liftChoices: { '2026-12-17': 'pt_lower_a' },
+    });
+    expect(plan.template?.id).not.toBe('pt_lower_a');
+  });
+
+  it('does not count a missed day in the past as done', () => {
+    const plan = resolveDayPlan({ ...base, todayISO: '2026-12-20', dateISO: '2026-12-20' });
+    expect(plan.recommendation?.doneTemplateIds).toEqual([]);
+  });
+
+  it('rests legs the day after PT worked legs', () => {
+    const rec = recommendLiftTemplate({
+      program: PT_PROGRAM,
+      dateISO: '2026-12-16',
+      weekLayout: { ...USER_WEEK, wed: 'lift' },
+      weightLogs: [],
+      f45Logs: [],
+      ptLogs: [{ id: 'p', dateISO: '2026-12-15', dayKey: 'tue', parts: ['legs'] }],
+    });
+    expect(rec?.templateId).toBe('pt_chest_arms');
+    expect(rec?.reasons).toContain('어제 PT에서 하체를 했어요, 하체는 쉬어요');
+  });
+});
+
+describe('preview reasons', () => {
+  it('says the HIIT is still ahead when it is only planned', () => {
+    const plan = resolveDayPlan({
+      program: PT_PROGRAM,
+      customDefaultWeeks: {
+        pt_hybrid: { mon: 'pt', tue: 'pt', wed: 'hiit', thu: 'lift', fri: 'lift', sat: 'hiit', sun: 'lift' },
+      },
+      weekLayoutOverrides: {},
+      liftChoices: {},
+      weightLogs: [],
+      f45Logs: [],
+      todayISO: '2026-12-14',
+      dateISO: '2026-12-17',
+    });
+    expect(plan.recommendation?.reasons).toContain('전날 HIIT가 있어요, 하체는 쉬어요');
+  });
+});
