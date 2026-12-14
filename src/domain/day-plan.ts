@@ -85,6 +85,13 @@ function isLegTemplateLog(log: WeightSessionLog, program: TrainingProgram): bool
   );
 }
 
+/** Logs made up for days that are planned but not done yet. */
+const PLANNED_LOG_PREFIX = 'planned_';
+
+function isPlannedLog(log: { id: string }): boolean {
+  return log.id.startsWith(PLANNED_LOG_PREFIX);
+}
+
 export interface LiftRecommendation {
   templateId: string;
   /** Short chips that say why, in plain words. */
@@ -101,12 +108,14 @@ export interface RecommendLiftInput {
   weekLayout: WeekLayout;
   weightLogs: WeightSessionLog[];
   f45Logs: F45SessionLog[];
+  ptLogs?: PtSessionLog[];
 }
 
 export function recommendLiftTemplate(
   input: RecommendLiftInput,
 ): LiftRecommendation | null {
   const { program, dateISO, weekLayout, weightLogs, f45Logs } = input;
+  const ptLogs = input.ptLogs ?? [];
   if (program.templates.length === 0) return null;
 
   const mondayISO = getMondayIsoDate(dateISO);
@@ -121,14 +130,23 @@ export function recommendLiftTemplate(
   }
 
   const yesterdayHiit = f45Logs.find((log) => log.dateISO === yesterdayISO);
-  const yesterdayLegsLift = weightLogs.some(
+  const yesterdayLegsLog = weightLogs.find(
     (log) => log.dateISO === yesterdayISO && isLegTemplateLog(log, program),
   );
-  const legsTiredReason = yesterdayLegsLift
-    ? '어제 하체를 했어요'
+  const yesterdayPtLegs = ptLogs.some(
+    (log) => log.dateISO === yesterdayISO && log.parts.includes('legs'),
+  );
+  const legsTiredReason = yesterdayLegsLog
+    ? isPlannedLog(yesterdayLegsLog)
+      ? '전날 하체 루틴이 잡혀 있어요'
+      : '어제 하체를 했어요'
     : yesterdayHiit && yesterdayHiit.lowerBodyImpact !== 'low'
-      ? '어제 HIIT로 하체가 지쳤어요'
-      : null;
+      ? isPlannedLog(yesterdayHiit)
+        ? '전날 HIIT가 있어요'
+        : '어제 HIIT로 하체가 지쳤어요'
+      : yesterdayPtLegs
+        ? '어제 PT에서 하체를 했어요'
+        : null;
 
   // Look ahead only inside this week's layout; a HIIT log can't exist yet.
   const tomorrowKey = getDayKeyFromIsoDate(tomorrowISO);
@@ -197,6 +215,72 @@ export interface ResolveDayPlanInput extends WeekLayoutState {
   liftChoices: Record<string, string>;
   weightLogs: WeightSessionLog[];
   f45Logs: F45SessionLog[];
+  ptLogs?: PtSessionLog[];
+  /**
+   * The real today. When the date is later in the same week, the days from
+   * today up to it count as done as planned, so a preview of Sunday sees
+   * what Thursday and Friday are going to be.
+   */
+  todayISO?: string;
+}
+
+/**
+ * Logs as they will look on dateISO if every day from today until then
+ * goes as planned. Days before today keep only what was really logged.
+ */
+function withPlannedDaysBefore(
+  input: ResolveDayPlanInput,
+  weekLayout: WeekLayout,
+): Pick<ResolveDayPlanInput, 'weightLogs' | 'f45Logs'> {
+  const { program, dateISO, todayISO } = input;
+  let weightLogs = input.weightLogs;
+  let f45Logs = input.f45Logs;
+  if (!todayISO || todayISO >= dateISO) return { weightLogs, f45Logs };
+
+  const mondayISO = getMondayIsoDate(dateISO);
+  let dayISO = todayISO > mondayISO ? todayISO : mondayISO;
+  for (; dayISO < dateISO; dayISO = addIsoDays(dayISO, 1)) {
+    const dayKey = getDayKeyFromIsoDate(dayISO);
+    const slot = weekLayout[dayKey];
+    if (slot === 'lift') {
+      if (weightLogs.some((log) => log.dateISO === dayISO)) continue;
+      const plan = resolveDayPlan({
+        ...input,
+        dateISO: dayISO,
+        todayISO: undefined,
+        weightLogs,
+        f45Logs,
+      });
+      if (!plan.template) continue;
+      weightLogs = [
+        ...weightLogs,
+        {
+          id: `${PLANNED_LOG_PREFIX}${dayISO}`,
+          dateISO: dayISO,
+          dayKey,
+          templateId: plan.template.id,
+          cycleWeek: 1,
+          title: plan.template.title,
+          exercises: [],
+        },
+      ];
+    } else if (slot === 'hiit') {
+      if (f45Logs.some((log) => log.dateISO === dayISO)) continue;
+      // Not logged yet, so assume the usual load on the legs.
+      f45Logs = [
+        ...f45Logs,
+        {
+          id: `${PLANNED_LOG_PREFIX}${dayISO}`,
+          dateISO: dayISO,
+          dayKey,
+          classTitle: 'HIIT',
+          rpe: 7,
+          lowerBodyImpact: 'medium',
+        },
+      ];
+    }
+  }
+  return { weightLogs, f45Logs };
 }
 
 export function resolveDayPlan(input: ResolveDayPlanInput): DayPlan {
@@ -208,13 +292,15 @@ export function resolveDayPlan(input: ResolveDayPlanInput): DayPlan {
   const base: DayPlan = { dayKey, dateISO, slot };
   if (slot !== 'lift') return base;
 
+  const planned = withPlannedDaysBefore(input, weekLayout);
   const recommendation =
     recommendLiftTemplate({
       program,
       dateISO,
       weekLayout,
-      weightLogs: input.weightLogs,
-      f45Logs: input.f45Logs,
+      weightLogs: planned.weightLogs,
+      f45Logs: planned.f45Logs,
+      ...(input.ptLogs ? { ptLogs: input.ptLogs } : {}),
     }) ?? undefined;
 
   const chosen = getTemplate(program, input.liftChoices[dateISO]);
