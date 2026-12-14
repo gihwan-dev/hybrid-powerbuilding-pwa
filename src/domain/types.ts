@@ -16,6 +16,10 @@ export type LiftKey = 'bench' | 'squat' | 'deadlift' | 'ohp';
 
 export type LowerBodyImpact = 'low' | 'medium' | 'high';
 
+export type HiitFormat = 'emom' | 'amrap' | 'tabata' | 'interval';
+
+export type HiitEquipment = 'dumbbell' | 'barbell' | 'bodyweight';
+
 export type RoutineDayType = 'weight' | 'f45' | 'rest';
 
 export type ExerciseUnit = 'kg' | 'kg_added' | 'kg_per_hand' | 'kg_meters';
@@ -145,6 +149,10 @@ export interface F45SessionLog {
   lowerBodyImpact: LowerBodyImpact;
   durationMinutes?: number;
   note?: string;
+  /** Set when the session came from a suggested HIIT plan. */
+  hiitFormat?: HiitFormat;
+  /** Move names of that plan, so the next suggestion can vary. */
+  moves?: string[];
 }
 
 export interface RecoveryCheckLog {

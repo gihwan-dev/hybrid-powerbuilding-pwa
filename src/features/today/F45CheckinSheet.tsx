@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { BottomSheet, showToast } from '../../components/ui';
+import type { HiitPlan } from '../../domain/hiit-builder';
 import type { DayKey, F45SessionLog, LowerBodyImpact } from '../../domain/types';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { useWorkoutStore } from '../../store/workout-store';
@@ -13,6 +14,8 @@ export interface F45CheckinSheetProps {
   existingLog?: F45SessionLog;
   /** What the class is called on this program: F45 on the classic routine, HIIT otherwise. */
   label?: 'F45' | 'HIIT';
+  /** A suggested HIIT plan this log is for. Fills the title and leg load. */
+  plan?: HiitPlan;
 }
 
 const FOCUS_PRESET_IDS = ['하이브리드', '카디오', '하체 집중', '상체 집중'] as const;
@@ -37,7 +40,9 @@ function resolveInitialTitle(
   label: string,
   existingLog?: F45SessionLog,
   defaultFocus?: string,
+  plan?: HiitPlan,
 ): string {
+  if (plan) return plan.title;
   if (existingLog?.classTitle) {
     return existingLog.classTitle;
   }
@@ -45,6 +50,15 @@ function resolveInitialTitle(
     return `${label} 카디오`;
   }
   return `${label} 하이브리드`;
+}
+
+function resolveInitialImpact(
+  dayKey: DayKey,
+  existingLog?: F45SessionLog,
+  plan?: HiitPlan,
+): LowerBodyImpact {
+  if (plan) return plan.lowerBodyImpact;
+  return existingLog?.lowerBodyImpact ?? (dayKey === 'wed' ? 'low' : 'medium');
 }
 
 export function F45CheckinSheet({
@@ -55,28 +69,27 @@ export function F45CheckinSheet({
   defaultFocus,
   existingLog,
   label = 'F45',
+  plan,
 }: F45CheckinSheetProps) {
   const focusPresets = buildFocusPresets(label);
   const logF45Session = useWorkoutStore((s) => s.logF45Session);
   const { triggerTapHaptic } = useSoundHaptics();
 
   const [classTitle, setClassTitle] = useState<string>(() =>
-    resolveInitialTitle(label, existingLog, defaultFocus),
+    resolveInitialTitle(label, existingLog, defaultFocus, plan),
   );
   const [rpe, setRpe] = useState<number>(existingLog?.rpe ?? 7);
   const [lowerBodyImpact, setLowerBodyImpact] = useState<LowerBodyImpact>(
-    existingLog?.lowerBodyImpact ?? (dayKey === 'wed' ? 'low' : 'medium'),
+    resolveInitialImpact(dayKey, existingLog, plan),
   );
 
   useEffect(() => {
     if (open) {
-      setClassTitle(resolveInitialTitle(label, existingLog, defaultFocus));
+      setClassTitle(resolveInitialTitle(label, existingLog, defaultFocus, plan));
       setRpe(existingLog?.rpe ?? 7);
-      setLowerBodyImpact(
-        existingLog?.lowerBodyImpact ?? (dayKey === 'wed' ? 'low' : 'medium'),
-      );
+      setLowerBodyImpact(resolveInitialImpact(dayKey, existingLog, plan));
     }
-  }, [open, existingLog, defaultFocus, dayKey, label]);
+  }, [open, existingLog, defaultFocus, dayKey, label, plan]);
 
   const handleSave = () => {
     triggerTapHaptic();
@@ -86,7 +99,8 @@ export function F45CheckinSheet({
       classTitle,
       rpe,
       lowerBodyImpact,
-      durationMinutes: 45,
+      durationMinutes: plan?.totalMinutes ?? existingLog?.durationMinutes ?? 45,
+      ...(plan ? { hiitFormat: plan.format, moves: plan.moveNames } : {}),
     });
     showToast(
       label === 'F45'
@@ -104,6 +118,14 @@ export function F45CheckinSheet({
       description="수업 유형과 체감 강도를 터치 한 번으로 기록해요"
     >
       <div className="space-y-5">
+        {plan ? (
+          <div className="rounded-[14px] bg-[#F9FAFB] px-4 py-3">
+            <p className="text-[14px] font-bold text-[#191F28]">{plan.title}</p>
+            <p className="mt-0.5 text-[12px] font-medium leading-relaxed text-[#4E5968]">
+              {plan.moveNames.join(', ')}
+            </p>
+          </div>
+        ) : null}
         <div className="space-y-2">
           <p className="text-[13px] font-semibold text-[#4E5968]">수업 유형</p>
           <div className="grid grid-cols-2 gap-2">

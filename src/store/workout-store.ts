@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { buildDemoSeedState } from '../domain/demo-seed';
 import { calculateE1rm, extractCurrentLiftE1rms } from '../domain/e1rm-engine';
-import { getDayKeyFromIsoDate } from '../domain/fatigue-engine';
+import { addIsoDays, getDayKeyFromIsoDate } from '../domain/fatigue-engine';
 import { clamp, roundToHalf } from '../domain/math';
 import {
   applyHighCnsTrim,
@@ -23,6 +23,7 @@ import {
   findTemplateById,
   getProgram,
 } from '../domain/program';
+import type { HiitPlan } from '../domain/hiit-builder';
 import {
   DEFAULT_USER_PROFILE,
   findExerciseById,
@@ -33,6 +34,7 @@ import type {
   CycleWeek,
   DayKey,
   F45SessionLog,
+  HiitFormat,
   LiftKey,
   LowerBodyImpact,
   OneRmMap,
@@ -130,6 +132,7 @@ function buildDefaultDemoPersistedState(
     liftChoices: {},
     ptLogs: [],
     dietLogs: [],
+    hiitPlans: {},
   };
 }
 
@@ -153,6 +156,7 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     liftChoices: {},
     ptLogs: [],
     dietLogs: [],
+    hiitPlans: {},
   };
 }
 
@@ -200,6 +204,7 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     liftChoices: state.liftChoices,
     ptLogs: state.ptLogs,
     dietLogs: state.dietLogs,
+    hiitPlans: state.hiitPlans,
   };
 }
 
@@ -693,6 +698,8 @@ export interface LogF45Input {
   lowerBodyImpact: LowerBodyImpact;
   durationMinutes?: number;
   note?: string;
+  hiitFormat?: HiitFormat;
+  moves?: string[];
 }
 
 export interface LogPtInput {
@@ -737,6 +744,8 @@ export interface WorkoutStoreActions {
   resetWeekLayout: (mondayISO: string) => void;
   /** Pick a lift template for a date; null goes back to the recommendation. */
   chooseLiftTemplate: (dateISO: string, templateId: string | null) => void;
+  /** Keep the HIIT plan picked for a day, or drop it with null. */
+  setHiitPlan: (dateISO: string, plan: HiitPlan | null) => void;
   logPtSession: (input: LogPtInput) => void;
   removePtSession: (dateISO: string) => void;
   toggleMealDone: (dateISO: string, mealId: string) => void;
@@ -1337,6 +1346,8 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             (item) => item.dateISO === validDate.data,
           );
 
+          const previous =
+            existingIndex >= 0 ? state.f45Logs[existingIndex] : undefined;
           const entry: F45SessionLog = {
             id:
               existingIndex >= 0
@@ -1353,6 +1364,17 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             ...(input.note !== undefined && input.note.trim() !== ''
               ? { note: input.note.trim() }
               : {}),
+            // Editing a log without a plan keeps the plan it was saved with.
+            ...(input.hiitFormat
+              ? { hiitFormat: input.hiitFormat }
+              : previous?.hiitFormat
+                ? { hiitFormat: previous.hiitFormat }
+                : {}),
+            ...(input.moves && input.moves.length > 0
+              ? { moves: [...input.moves] }
+              : previous?.moves
+                ? { moves: [...previous.moves] }
+                : {}),
           };
 
           const nextLogs =
@@ -1469,6 +1491,22 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           const program = getProgram(state.programId);
           if (!program.templates.some((t) => t.id === templateId)) return null;
           return { liftChoices: { ...rest, [dateISO]: templateId } };
+        });
+      },
+
+      setHiitPlan: (dateISO, plan) => {
+        commitPersisted((state) => {
+          if (!IsoDateSchema.safeParse(dateISO).success) return null;
+          const { [dateISO]: _previous, ...rest } = state.hiitPlans;
+          if (plan === null) {
+            return state.hiitPlans[dateISO] ? { hiitPlans: rest } : null;
+          }
+          // Old plans are only needed until the day passes; keep two weeks.
+          const cutoff = addIsoDays(getLocalTodayIso(), -14);
+          const kept = Object.fromEntries(
+            Object.entries(rest).filter(([date]) => date >= cutoff),
+          );
+          return { hiitPlans: { ...kept, [dateISO]: plan } };
         });
       },
 

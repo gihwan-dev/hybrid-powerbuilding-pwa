@@ -4,6 +4,7 @@ import {
   CUSTOM_MEAL_NAME_MAX,
   type CustomMeal,
 } from '../domain/diet';
+import type { HiitPlan } from '../domain/hiit-builder';
 import { DEFAULT_PROGRAM_ID } from '../domain/program';
 import type {
   CycleWeek,
@@ -151,7 +152,34 @@ export const F45SessionLogSchema = z.object({
   lowerBodyImpact: LowerBodyImpactSchema,
   durationMinutes: z.number().min(0).optional(),
   note: z.string().optional(),
+  hiitFormat: z.enum(['emom', 'amrap', 'tabata', 'interval']).optional(),
+  moves: z.array(z.string()).optional(),
 }) satisfies z.ZodType<F45SessionLog>;
+
+const HiitPlanMoveSchema = z.object({
+  moveId: z.string(),
+  name: z.string(),
+  equipment: z.enum(['dumbbell', 'barbell', 'bodyweight']),
+  target: z.string(),
+});
+
+export const HiitPlanSchema = z.object({
+  format: z.enum(['emom', 'amrap', 'tabata', 'interval']),
+  minutes: z.union([z.literal(20), z.literal(30), z.literal(40)]),
+  equipment: z.array(z.enum(['dumbbell', 'barbell', 'bodyweight'])),
+  title: z.string(),
+  totalMinutes: z.number().min(0),
+  blocks: z.array(
+    z.object({
+      title: z.string(),
+      detail: z.string(),
+      moves: z.array(HiitPlanMoveSchema),
+    }),
+  ),
+  reasons: z.array(z.string()),
+  lowerBodyImpact: LowerBodyImpactSchema,
+  moveNames: z.array(z.string()),
+}) satisfies z.ZodType<HiitPlan>;
 
 export const RecoveryCheckLogSchema = z.object({
   id: z.string(),
@@ -346,6 +374,7 @@ export const PersistedAppStateSchema = z.object({
   liftChoices: z.record(IsoDateSchema, z.string()).default({}),
   ptLogs: z.array(PtSessionLogSchema).default([]),
   dietLogs: z.array(DietDayLogSchema).default([]),
+  hiitPlans: z.record(IsoDateSchema, HiitPlanSchema).default({}),
 });
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
