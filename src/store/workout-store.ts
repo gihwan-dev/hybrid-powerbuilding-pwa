@@ -10,12 +10,15 @@ import {
 } from '../domain/progression-engine';
 import { DEFAULT_PT_PARTS } from '../domain/day-plan';
 import {
+  DEFAULT_DIET_CYCLE_CONFIG,
   getMealPlanById,
   getMealPlanForDate,
   resolveLineFood,
   validateCustomMeal,
+  type CarbCycleWeek,
   type CustomMealInput,
   type CustomMealValidation,
+  type DietCycleConfig,
   type DietDayLog,
 } from '../domain/diet';
 import {
@@ -132,6 +135,7 @@ function buildDefaultDemoPersistedState(
     liftChoices: {},
     ptLogs: [],
     dietLogs: [],
+    dietCycle: { ...DEFAULT_DIET_CYCLE_CONFIG },
     hiitPlans: {},
   };
 }
@@ -156,6 +160,7 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     liftChoices: {},
     ptLogs: [],
     dietLogs: [],
+    dietCycle: { ...DEFAULT_DIET_CYCLE_CONFIG },
     hiitPlans: {},
   };
 }
@@ -204,6 +209,7 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     liftChoices: state.liftChoices,
     ptLogs: state.ptLogs,
     dietLogs: state.dietLogs,
+    dietCycle: state.dietCycle,
     hiitPlans: state.hiitPlans,
   };
 }
@@ -253,6 +259,7 @@ function loadInitialPersistedState(
 function getDietDraft(
   dietLogs: DietDayLog[],
   dateISO: string,
+  dietCycle: DietCycleConfig,
 ): DietDayLog | null {
   const validDate = IsoDateSchema.safeParse(dateISO);
   if (!validDate.success) return null;
@@ -260,9 +267,44 @@ function getDietDraft(
   if (existing && getMealPlanById(existing.planId)) return existing;
   return {
     dateISO: validDate.data,
-    planId: getMealPlanForDate(validDate.data).id,
+    planId: getMealPlanForDate(validDate.data, dietCycle).id,
     meals: {},
   };
+}
+
+function rebindTodayDietLog(
+  dietLogs: DietDayLog[],
+  todayISO: string,
+  nextDietCycle: DietCycleConfig,
+): DietDayLog[] {
+  const nextPlan = getMealPlanForDate(todayISO, nextDietCycle);
+  return dietLogs.map((log) => {
+    if (log.dateISO !== todayISO || log.planId === nextPlan.id) return log;
+    const nextMeals: DietDayLog['meals'] = {};
+    for (const meal of nextPlan.meals) {
+      const prev = log.meals[meal.id];
+      if (!prev) continue;
+      const validPicks: Record<string, string> = {};
+      for (const line of meal.lines) {
+        const picked = prev.picks[line.id];
+        if (!picked) continue;
+        const resolved = resolveLineFood(line, { [line.id]: picked });
+        if (resolved.id === picked && picked !== line.defaultFoodId) {
+          validPicks[line.id] = picked;
+        }
+      }
+      nextMeals[meal.id] = {
+        done: prev.done,
+        picks: validPicks,
+        ...(prev.custom ? { custom: prev.custom } : {}),
+      };
+    }
+    return {
+      ...log,
+      planId: nextPlan.id,
+      meals: nextMeals,
+    };
+  });
 }
 
 function upsertDietLog(dietLogs: DietDayLog[], next: DietDayLog): DietDayLog[] {
@@ -767,6 +809,10 @@ export interface WorkoutStoreActions {
   ) => CustomMealValidation;
   /** Go back to the planned meal, with any earlier swaps. */
   clearCustomMeal: (dateISO: string, mealId: string) => void;
+  /** Set the 2-week carb cycling start date and return to automatic week tracking. */
+  setDietCycleStartDate: (startDateISO: string) => void;
+  /** Pin the active carb cycling week (1 or 2), or pass null for date-based automatic switching. */
+  setDietCycleWeekOverride: (week: CarbCycleWeek | null) => void;
   loadDemoData: () => void;
   resetToLiveCleanState: () => void;
   updateUserProfile: (patch: Partial<Omit<UserProfile, 'baseOneRm'>>) => void;
@@ -1547,7 +1593,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
       toggleMealDone: (dateISO, mealId) => {
         commitPersisted((state) => {
-          const draft = getDietDraft(state.dietLogs, dateISO);
+          const draft = getDietDraft(state.dietLogs, dateISO, state.dietCycle);
           if (!draft) return null;
           const plan = getMealPlanById(draft.planId);
           if (!plan?.meals.some((meal) => meal.id === mealId)) return null;
@@ -1566,7 +1612,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
       swapMealFood: (dateISO, mealId, lineId, foodId) => {
         commitPersisted((state) => {
-          const draft = getDietDraft(state.dietLogs, dateISO);
+          const draft = getDietDraft(state.dietLogs, dateISO, state.dietCycle);
           if (!draft) return null;
           const meal = getMealPlanById(draft.planId)?.meals.find(
             (m) => m.id === mealId,
@@ -1595,7 +1641,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         const result = validateCustomMeal(input);
         if (!result.ok) return result;
         commitPersisted((state) => {
-          const draft = getDietDraft(state.dietLogs, dateISO);
+          const draft = getDietDraft(state.dietLogs, dateISO, state.dietCycle);
           if (!draft) return null;
           const plan = getMealPlanById(draft.planId);
           if (!plan?.meals.some((meal) => meal.id === mealId)) return null;
@@ -1615,7 +1661,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
       clearCustomMeal: (dateISO, mealId) => {
         commitPersisted((state) => {
-          const draft = getDietDraft(state.dietLogs, dateISO);
+          const draft = getDietDraft(state.dietLogs, dateISO, state.dietCycle);
           const current = draft?.meals[mealId];
           if (!draft || !current?.custom) return null;
           const { custom: _custom, ...rest } = current;
@@ -1628,12 +1674,44 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         });
       },
 
+      setDietCycleStartDate: (startDateISO) => {
+        commitPersisted((state) => {
+          const validDate = IsoDateSchema.safeParse(startDateISO);
+          if (!validDate.success) return null;
+          const nextDietCycle: DietCycleConfig = {
+            startDateISO: validDate.data,
+            weekOverride: null,
+          };
+          const todayISO = getLocalTodayIso();
+          return {
+            dietCycle: nextDietCycle,
+            dietLogs: rebindTodayDietLog(state.dietLogs, todayISO, nextDietCycle),
+          };
+        });
+      },
+
+      setDietCycleWeekOverride: (week) => {
+        commitPersisted((state) => {
+          if (state.dietCycle.weekOverride === week) return null;
+          const nextDietCycle: DietCycleConfig = {
+            ...state.dietCycle,
+            weekOverride: week,
+          };
+          const todayISO = getLocalTodayIso();
+          return {
+            dietCycle: nextDietCycle,
+            dietLogs: rebindTodayDietLog(state.dietLogs, todayISO, nextDietCycle),
+          };
+        });
+      },
+
       loadDemoData: () => {
         commitPersisted((state) => ({
           ...buildDefaultDemoPersistedState(getLocalTodayIso(), state.settings),
-          // The chosen program and saved week are preferences, not records.
+          // The chosen program, saved week and diet cycle schedule are preferences, not records.
           programId: state.programId,
           customDefaultWeeks: state.customDefaultWeeks,
+          dietCycle: state.dietCycle,
           isWorkoutOverlayOpen: false,
         }));
       },
@@ -1641,9 +1719,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
       resetToLiveCleanState: () => {
         commitPersisted((state) => ({
           ...buildCleanPersistedState(state.settings),
-          // The chosen program and saved week are preferences, not records.
+          // The chosen program, saved week and diet cycle schedule are preferences, not records.
           programId: state.programId,
           customDefaultWeeks: state.customDefaultWeeks,
+          dietCycle: state.dietCycle,
           isWorkoutOverlayOpen: false,
         }));
       },

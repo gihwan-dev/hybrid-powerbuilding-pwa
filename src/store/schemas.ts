@@ -2,7 +2,9 @@ import { z } from 'zod';
 import {
   CUSTOM_MEAL_LIMITS,
   CUSTOM_MEAL_NAME_MAX,
+  DEFAULT_DIET_CYCLE_CONFIG,
   type CustomMeal,
+  type DietCycleConfig,
 } from '../domain/diet';
 import type { HiitPlan } from '../domain/hiit-builder';
 import { DEFAULT_PROGRAM_ID } from '../domain/program';
@@ -244,6 +246,11 @@ export const DietDayLogSchema = z.object({
   meals: z.record(z.string(), DietMealStateSchema),
 });
 
+export const DietCycleConfigSchema = z.object({
+  startDateISO: IsoDateSchema,
+  weekOverride: z.union([z.literal(1), z.literal(2)]).nullable(),
+}) satisfies z.ZodType<DietCycleConfig>;
+
 export const AppSettingsSchema = z.object({
   soundEnabled: z.boolean(),
   vibrationEnabled: z.boolean(),
@@ -374,6 +381,7 @@ export const PersistedAppStateSchema = z.object({
   liftChoices: z.record(IsoDateSchema, z.string()).default({}),
   ptLogs: z.array(PtSessionLogSchema).default([]),
   dietLogs: z.array(DietDayLogSchema).default([]),
+  dietCycle: DietCycleConfigSchema.default(DEFAULT_DIET_CYCLE_CONFIG),
   hiitPlans: z.record(IsoDateSchema, HiitPlanSchema).default({}),
 });
 
