@@ -306,4 +306,61 @@ describe('diet log', () => {
     const reloaded = createWorkoutStore(storage);
     expect(reloaded.getState().dietLogs[0]?.meals.m1).toEqual({ done: true, picks: {} });
   });
+
+  it('migrates saved state lacking dietCycle and persists start date and week overrides', () => {
+    const storage = createMemoryStorage();
+    const seeded = createWorkoutStore(storage);
+    seeded.getState().toggleMealDone('2026-12-12', 'm1');
+
+    const snapshot = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    delete snapshot.dietCycle;
+    storage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+
+    const migrated = createWorkoutStore(storage);
+    expect(migrated.getState().dietCycle).toEqual({
+      startDateISO: '2026-12-28',
+      weekOverride: null,
+    });
+    expect(migrated.getState().dietLogs[0]?.planId).toBe('trainer_2026_12');
+    expect(storage.getItem(CORRUPTED_BACKUP_KEY)).toBeNull();
+
+    // Advance to Week 1 Wednesday (2026-12-30) and toggle a meal, then switch to Week 2.
+    vi.setSystemTime(new Date(2026, 11, 30, 10, 0, 0));
+    migrated.getState().toggleMealDone('2026-12-30', 'm1');
+    migrated.getState().swapMealFood('2026-12-30', 'm2', 'fat', 'olive_oil_15');
+    expect(
+      migrated.getState().dietLogs.find((l) => l.dateISO === '2026-12-30')?.planId,
+    ).toBe('carb_cycle_high_6');
+
+    migrated.getState().setDietCycleWeekOverride(2);
+    const todayLog = migrated
+      .getState()
+      .dietLogs.find((l) => l.dateISO === '2026-12-30');
+    expect(todayLog?.planId).toBe('carb_cycle_med_2_small');
+    expect(todayLog?.meals.m1?.done).toBe(true);
+    expect(todayLog?.meals.m2?.picks).toEqual({ fat: 'olive_oil_15' });
+    // Past log keeps its original planId.
+    expect(
+      migrated.getState().dietLogs.find((l) => l.dateISO === '2026-12-12')?.planId,
+    ).toBe('trainer_2026_12');
+
+    // Setting a new start date resets weekOverride back to automatic tracking.
+    migrated.getState().setDietCycleStartDate('2027-01-04');
+    expect(migrated.getState().dietCycle).toEqual({
+      startDateISO: '2027-01-04',
+      weekOverride: null,
+    });
+    // Invalid start date is ignored.
+    migrated.getState().setDietCycleStartDate('2027-02-30');
+    expect(migrated.getState().dietCycle.startDateISO).toBe('2027-01-04');
+
+    const reloaded = createWorkoutStore(storage);
+    expect(reloaded.getState().dietCycle).toEqual({
+      startDateISO: '2027-01-04',
+      weekOverride: null,
+    });
+  });
 });
