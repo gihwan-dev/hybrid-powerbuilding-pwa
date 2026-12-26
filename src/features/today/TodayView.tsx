@@ -1,4 +1,4 @@
-import { ChevronDown, Settings } from 'lucide-react';
+import { ChevronDown, Scale, Settings, Target } from 'lucide-react';
 import { useState } from 'react';
 import { BottomSheet, showToast } from '../../components/ui';
 import {
@@ -7,6 +7,7 @@ import {
   isSessionLockedForAiOverride,
   resolveAiSuggestedTemplateId,
 } from '../../domain/ai-plan';
+import { TRAINING_GOAL_META } from '../../domain/body-metrics';
 import {
   addIsoDays,
   calculateCnsFatigue,
@@ -36,6 +37,7 @@ import type {
 } from '../../domain/types';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
+import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
 import { DayStrip } from './DayStrip';
 import { F45CheckinSheet } from './F45CheckinSheet';
 import { HiitBuilderSheet } from './HiitBuilderSheet';
@@ -200,6 +202,8 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const liftChoices = useWorkoutStore((s) => s.liftChoices);
   const ptLogs = useWorkoutStore((s) => s.ptLogs);
   const hiitPlans = useWorkoutStore((s) => s.hiitPlans);
+  const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
+  const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
   const aiPlan = useWorkoutStore((s) => s.aiPlan);
   const dismissedAiPlanRevisions = useWorkoutStore(
     (s) => s.dismissedAiPlanRevisions,
@@ -236,6 +240,8 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const [isPtSheetOpen, setIsPtSheetOpen] = useState(false);
   const [isTemplateSheetOpen, setIsTemplateSheetOpen] = useState(false);
   const [isWeekSheetOpen, setIsWeekSheetOpen] = useState(false);
+  const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
+  const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
 
   const todayISO = getLocalTodayIso();
   const actualTodayKey = getDayKeyFromIsoDate(todayISO);
@@ -532,6 +538,54 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
           setIsWeekSheetOpen(true);
         }}
       />
+
+      <section
+        aria-label="신체 체크인 및 목적 빠른 실행"
+        className="flex flex-wrap items-center gap-2"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            triggerTapHaptic();
+            setIsBodyCheckInOpen(true);
+          }}
+          className="inline-flex min-h-12 min-w-[168px] flex-1 cursor-pointer items-center justify-between gap-2 rounded-[16px] bg-white px-3.5 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Scale
+              className="h-4 w-4 shrink-0 text-[#1B64DA]"
+              aria-hidden="true"
+            />
+            <span className="truncate">신체 체크인</span>
+          </span>
+          <span
+            className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-bold ${
+              bodyCheckInLogs[todayISO]
+                ? 'bg-[#E8FAF0] text-[#027A48]'
+                : 'bg-[#E8F3FF] text-[#1B64DA]'
+            }`}
+          >
+            {bodyCheckInLogs[todayISO] ? '오늘 완료' : '기록하기'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            triggerTapHaptic();
+            setIsGoalSheetOpen(true);
+          }}
+          className="inline-flex min-h-12 max-w-full min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-[16px] bg-white px-3 text-[13px] font-bold text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+        >
+          <Target
+            className="h-4 w-4 shrink-0 text-[#1B64DA]"
+            aria-hidden="true"
+          />
+          <span className="truncate">
+            {TRAINING_GOAL_META[trainingGoal.primary].label}
+          </span>
+        </button>
+      </section>
 
       {currentCycleWeek === 6 ? (
         <section className="rounded-[20px] bg-[#E8F3FF] p-5 space-y-3">
@@ -1020,6 +1074,17 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         dateISO={selectedDateISO}
         checkedItemIds={existingRecoveryLog?.checkedItemIds ?? []}
         onToggleItem={toggleRecoveryCheckItem}
+      />
+
+      <BodyCheckInSheet
+        open={isBodyCheckInOpen}
+        onClose={() => setIsBodyCheckInOpen(false)}
+        dateISO={todayISO}
+      />
+
+      <TrainingGoalSheet
+        open={isGoalSheetOpen}
+        onClose={() => setIsGoalSheetOpen(false)}
       />
 
       <BottomSheet

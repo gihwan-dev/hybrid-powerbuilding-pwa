@@ -1,11 +1,12 @@
 import { Settings } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   BottomSheet,
   SegmentedTabs,
   showToast,
   type SegmentedTabOption,
 } from '../../components/ui';
+import { calculateBodyMetricsSummary } from '../../domain/body-metrics';
 import { build12WeekForecast } from '../../domain/e1rm-engine';
 import {
   calculateCnsFatigue,
@@ -18,6 +19,11 @@ import type { ForecastSeriesKey } from '../../domain/types';
 import { calculateWeeklyMuscleVolume } from '../../domain/volume-engine';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
+import {
+  BodyCheckInSheet,
+  BodyMetricsDashboardSection,
+  TrainingGoalSheet,
+} from '../body-metrics';
 import { CnsFatigueCard } from './CnsFatigueCard';
 import { E1rmForecastChart } from './E1rmForecastChart';
 import { MesocycleTimeline } from './MesocycleTimeline';
@@ -51,14 +57,30 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
   const customDefaultWeeks = useWorkoutStore((s) => s.customDefaultWeeks);
   const weekLayoutOverrides = useWorkoutStore((s) => s.weekLayoutOverrides);
   const ptLogs = useWorkoutStore((s) => s.ptLogs);
+  const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
+  const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
 
   const { triggerTapHaptic } = useSoundHaptics();
   const [selectedSeries, setSelectedSeries] =
     useState<ForecastSeriesKey>('total');
   const [isDemoResetSheetOpen, setIsDemoResetSheetOpen] = useState(false);
+  const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
+  const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
 
   const todayISO = getLocalTodayIso();
   const mondayISO = getMondayIsoDate(todayISO);
+
+  const bodyMetrics = useMemo(
+    () =>
+      calculateBodyMetricsSummary({
+        referenceDateISO: todayISO,
+        userProfile,
+        trainingGoal,
+        bodyCheckInLogs,
+        weightLogs,
+      }),
+    [todayISO, userProfile, trainingGoal, bodyCheckInLogs, weightLogs],
+  );
 
   const program = getProgram(programId);
   const weekLayout = resolveWeekLayout(program, mondayISO, {
@@ -78,7 +100,7 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
     weightLogs,
     baseOneRm: userProfile.baseOneRm,
     currentCycleWeek,
-    bodyweightKg: userProfile.weightKg,
+    bodyweightKg: bodyMetrics.weightTrend.effectiveBodyweightKg,
   });
 
   const cns = calculateCnsFatigue({
@@ -125,6 +147,19 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
           <Settings className="h-5 w-5" aria-hidden="true" />
         </button>
       </header>
+
+      <BodyMetricsDashboardSection
+        summary={bodyMetrics}
+        trainingGoal={trainingGoal}
+        onOpenCheckIn={() => {
+          triggerTapHaptic();
+          setIsBodyCheckInOpen(true);
+        }}
+        onOpenGoalSheet={() => {
+          triggerTapHaptic();
+          setIsGoalSheetOpen(true);
+        }}
+      />
 
       <section
         aria-label="12주 1RM 성장 전망"
@@ -192,8 +227,19 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
 
       <MesocycleTimeline
         currentCycleWeek={currentCycleWeek}
-        bodyweightKg={userProfile.weightKg}
+        bodyweightKg={bodyMetrics.weightTrend.effectiveBodyweightKg}
         forecast={forecast}
+      />
+
+      <BodyCheckInSheet
+        open={isBodyCheckInOpen}
+        onClose={() => setIsBodyCheckInOpen(false)}
+        dateISO={todayISO}
+      />
+
+      <TrainingGoalSheet
+        open={isGoalSheetOpen}
+        onClose={() => setIsGoalSheetOpen(false)}
       />
 
       <BottomSheet

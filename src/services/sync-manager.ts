@@ -100,7 +100,8 @@ function hasAnyLogForDate(state: WorkoutStore, dateISO: string): boolean {
     state.f45Logs.some((log) => log.dateISO === dateISO) ||
     state.ptLogs.some((log) => log.dateISO === dateISO) ||
     state.recoveryLogs.some((log) => log.dateISO === dateISO) ||
-    state.dietLogs.some((log) => log.dateISO === dateISO)
+    state.dietLogs.some((log) => log.dateISO === dateISO) ||
+    Boolean(state.bodyCheckInLogs[dateISO])
   );
 }
 
@@ -353,6 +354,7 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
             latestState,
             deviceId,
             nowIso,
+            todayISO,
           );
           const profilePath = buildProfileSnapshotPath(deviceId);
           await client.writeJsonFile(

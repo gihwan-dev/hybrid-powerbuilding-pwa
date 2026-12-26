@@ -8,6 +8,21 @@ import {
   type AiPlan,
   type SyncMeta,
 } from '../domain/ai-plan';
+import {
+  BODY_CHECKIN_LIMITS,
+  DEFAULT_TRAINING_GOAL_PROFILE,
+  JointPainAreaSchema,
+  PreferredBlockWeeksSchema,
+  TrainingGoalPrimarySchema,
+  BenchmarkSexSchema,
+  type BodyCheckInData,
+  type DailyBodyCheckInLog,
+  type FunctionalCheckData,
+  type JointPainEntry,
+  type ReadinessData,
+  type TrainingGoalProfile,
+} from '../domain/body-metrics';
+import { MUSCLE_GROUP_ORDER } from '../domain/volume-engine';
 import { buildDemoSeedState } from '../domain/demo-seed';
 import { calculateE1rm, extractCurrentLiftE1rms } from '../domain/e1rm-engine';
 import { addIsoDays, getDayKeyFromIsoDate } from '../domain/fatigue-engine';
@@ -134,6 +149,197 @@ function cloneSyncMeta(meta?: SyncMeta): SyncMeta {
   };
 }
 
+function cloneTrainingGoal(goal?: TrainingGoalProfile): TrainingGoalProfile {
+  const source = goal ?? DEFAULT_TRAINING_GOAL_PROFILE;
+  return {
+    primary: source.primary,
+    focusMuscles: [...source.focusMuscles],
+    sexForBenchmarks: source.sexForBenchmarks,
+    preferredBlockWeeks: source.preferredBlockWeeks,
+  };
+}
+
+function sanitizeOptionalNumber(
+  value: number | undefined,
+  min: number,
+  max: number,
+  decimals: number,
+  strictlyPositive = false,
+): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  if (strictlyPositive && value <= 0) return undefined;
+  if (value < min || value > max) return undefined;
+  return Number(value.toFixed(decimals));
+}
+
+function sanitizeRating1To5(
+  value: number | undefined,
+): 1 | 2 | 3 | 4 | 5 | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const rounded = Math.round(value);
+  if (rounded < 1 || rounded > 5) return undefined;
+  return rounded as 1 | 2 | 3 | 4 | 5;
+}
+
+function sanitizeBodyCheckInData(
+  input: BodyCheckInData | undefined,
+): BodyCheckInData | undefined {
+  if (!input) return undefined;
+  const weightKg = sanitizeOptionalNumber(
+    input.weightKg,
+    BODY_CHECKIN_LIMITS.weightKg.min,
+    BODY_CHECKIN_LIMITS.weightKg.max,
+    1,
+    false,
+  );
+  const waistCm = sanitizeOptionalNumber(
+    input.waistCm,
+    BODY_CHECKIN_LIMITS.waistCm.min,
+    BODY_CHECKIN_LIMITS.waistCm.max,
+    1,
+    false,
+  );
+  const bodyFatPct = sanitizeOptionalNumber(
+    input.bodyFatPct,
+    BODY_CHECKIN_LIMITS.bodyFatPct.min,
+    BODY_CHECKIN_LIMITS.bodyFatPct.max,
+    1,
+    false,
+  );
+  const skeletalMuscleKg = sanitizeOptionalNumber(
+    input.skeletalMuscleKg,
+    BODY_CHECKIN_LIMITS.skeletalMuscleKg.min,
+    BODY_CHECKIN_LIMITS.skeletalMuscleKg.max,
+    1,
+    false,
+  );
+  const restingHrBpm = sanitizeOptionalNumber(
+    input.restingHrBpm,
+    BODY_CHECKIN_LIMITS.restingHrBpm.min,
+    BODY_CHECKIN_LIMITS.restingHrBpm.max,
+    0,
+    false,
+  );
+  const measuredFasted =
+    typeof input.measuredFasted === 'boolean'
+      ? input.measuredFasted
+      : undefined;
+
+  const result: BodyCheckInData = {
+    ...(weightKg !== undefined ? { weightKg } : {}),
+    ...(waistCm !== undefined ? { waistCm } : {}),
+    ...(bodyFatPct !== undefined ? { bodyFatPct } : {}),
+    ...(skeletalMuscleKg !== undefined ? { skeletalMuscleKg } : {}),
+    ...(restingHrBpm !== undefined ? { restingHrBpm } : {}),
+    ...(measuredFasted !== undefined ? { measuredFasted } : {}),
+  };
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function sanitizeReadinessData(
+  input: ReadinessData | undefined,
+): ReadinessData | undefined {
+  if (!input) return undefined;
+  const sleepHours = sanitizeOptionalNumber(
+    input.sleepHours,
+    BODY_CHECKIN_LIMITS.sleepHours.min,
+    BODY_CHECKIN_LIMITS.sleepHours.max,
+    1,
+    false,
+  );
+  const energyScore = sanitizeRating1To5(input.energyScore);
+  const sorenessScore = sanitizeRating1To5(input.sorenessScore);
+
+  const result: ReadinessData = {
+    ...(sleepHours !== undefined ? { sleepHours } : {}),
+    ...(energyScore !== undefined ? { energyScore } : {}),
+    ...(sorenessScore !== undefined ? { sorenessScore } : {}),
+  };
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function sanitizeJointPainList(
+  entries: readonly JointPainEntry[] | undefined,
+): JointPainEntry[] {
+  if (!entries || entries.length === 0) return [];
+  const byArea = new Map<JointPainEntry['area'], JointPainEntry>();
+  for (const item of entries) {
+    const parsedArea = JointPainAreaSchema.safeParse(item.area);
+    if (!parsedArea.success) continue;
+    if (typeof item.score !== 'number' || !Number.isFinite(item.score)) continue;
+    const score = clamp(Math.round(item.score), 0, 10);
+    const trimmedNote = item.note?.trim().slice(0, 200);
+    byArea.set(parsedArea.data, {
+      area: parsedArea.data,
+      score,
+      ...(trimmedNote ? { note: trimmedNote } : {}),
+    });
+  }
+  return Array.from(byArea.values());
+}
+
+function sanitizeFunctionalCheckData(
+  input: FunctionalCheckData | undefined,
+): FunctionalCheckData | undefined {
+  if (!input) return undefined;
+  const sidePlankLeftSec = sanitizeOptionalNumber(
+    input.sidePlankLeftSec,
+    BODY_CHECKIN_LIMITS.sidePlankSec.min,
+    BODY_CHECKIN_LIMITS.sidePlankSec.max,
+    0,
+    false,
+  );
+  const sidePlankRightSec = sanitizeOptionalNumber(
+    input.sidePlankRightSec,
+    BODY_CHECKIN_LIMITS.sidePlankSec.min,
+    BODY_CHECKIN_LIMITS.sidePlankSec.max,
+    0,
+    false,
+  );
+  const conditioningScore = sanitizeOptionalNumber(
+    input.conditioningScore,
+    BODY_CHECKIN_LIMITS.conditioningScore.min,
+    BODY_CHECKIN_LIMITS.conditioningScore.max,
+    1,
+    false,
+  );
+  const conditioningLabel = input.conditioningLabel?.trim().slice(0, 80);
+  const deepSquatPass =
+    typeof input.deepSquatPass === 'boolean' ? input.deepSquatPass : undefined;
+  const straightLegRaisePass =
+    typeof input.straightLegRaisePass === 'boolean'
+      ? input.straightLegRaisePass
+      : undefined;
+
+  const result: FunctionalCheckData = {
+    ...(sidePlankLeftSec !== undefined ? { sidePlankLeftSec } : {}),
+    ...(sidePlankRightSec !== undefined ? { sidePlankRightSec } : {}),
+    ...(conditioningScore !== undefined ? { conditioningScore } : {}),
+    ...(conditioningLabel ? { conditioningLabel } : {}),
+    ...(deepSquatPass !== undefined ? { deepSquatPass } : {}),
+    ...(straightLegRaisePass !== undefined ? { straightLegRaisePass } : {}),
+  };
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function findLatestBodyMetricField(
+  logs: Record<string, DailyBodyCheckInLog>,
+  getter: (log: DailyBodyCheckInLog) => number | undefined,
+): { dateISO: string; value: number } | null {
+  let latest: { dateISO: string; value: number } | null = null;
+  for (const log of Object.values(logs)) {
+    const val = getter(log);
+    if (val === undefined) continue;
+    if (!latest || log.dateISO > latest.dateISO) {
+      latest = { dateISO: log.dateISO, value: val };
+    }
+  }
+  return latest;
+}
+
 function markLogDatePending(
   meta: SyncMeta,
   dateISO: string,
@@ -198,6 +404,8 @@ function buildDefaultDemoPersistedState(
     coachRequests: [],
     dismissedAiPlanRevisions: [],
     syncMeta: cloneSyncMeta(),
+    trainingGoal: cloneTrainingGoal(),
+    bodyCheckInLogs: {},
   };
 }
 
@@ -228,6 +436,8 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     coachRequests: [],
     dismissedAiPlanRevisions: [],
     syncMeta: cloneSyncMeta(),
+    trainingGoal: cloneTrainingGoal(),
+    bodyCheckInLogs: {},
   };
 }
 
@@ -282,6 +492,8 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     coachRequests: state.coachRequests,
     dismissedAiPlanRevisions: state.dismissedAiPlanRevisions,
     syncMeta: state.syncMeta,
+    trainingGoal: state.trainingGoal,
+    bodyCheckInLogs: state.bodyCheckInLogs,
   };
 }
 
@@ -830,6 +1042,16 @@ export interface AddCoachRequestInput {
   note: string;
 }
 
+export interface SaveBodyCheckInInput {
+  dateISO?: string;
+  /** When true, replaces the entire check-in for dateISO instead of merging with existing fields. */
+  replace?: boolean;
+  bodyCheckIn?: BodyCheckInData;
+  readiness?: ReadinessData;
+  jointPain?: JointPainEntry[];
+  functionalCheck?: FunctionalCheckData;
+}
+
 export interface WorkoutStoreActions {
   selectDay: (dayKey: DayKey | null) => void;
   togglePendingCnsTrim: (dayKey: DayKey) => void;
@@ -897,6 +1119,8 @@ export interface WorkoutStoreActions {
   resetToLiveCleanState: () => void;
   updateUserProfile: (patch: Partial<Omit<UserProfile, 'baseOneRm'>>) => void;
   updateBaseOneRm: (patch: Partial<OneRmMap>) => void;
+  saveBodyCheckIn: (input: SaveBodyCheckInInput) => DailyBodyCheckInLog | null;
+  updateTrainingGoal: (patch: Partial<TrainingGoalProfile>) => void;
   setCycleWeek: (week: CycleWeek) => void;
   advanceToNextCycle: () => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
@@ -1879,10 +2103,11 @@ export function createWorkoutStore(customStorage?: Storage | null) {
       loadDemoData: () => {
         commitPersisted((state) => ({
           ...buildDefaultDemoPersistedState(getLocalTodayIso(), state.settings),
-          // The chosen program, saved week and diet cycle schedule are preferences, not records.
+          // The chosen program, saved week, goal and diet cycle schedule are preferences, not records.
           programId: state.programId,
           customDefaultWeeks: state.customDefaultWeeks,
           dietCycle: state.dietCycle,
+          trainingGoal: cloneTrainingGoal(state.trainingGoal),
           isWorkoutOverlayOpen: false,
         }));
       },
@@ -1890,10 +2115,11 @@ export function createWorkoutStore(customStorage?: Storage | null) {
       resetToLiveCleanState: () => {
         commitPersisted((state) => ({
           ...buildCleanPersistedState(state.settings),
-          // The chosen program, saved week and diet cycle schedule are preferences, not records.
+          // The chosen program, saved week, goal and diet cycle schedule are preferences, not records.
           programId: state.programId,
           customDefaultWeeks: state.customDefaultWeeks,
           dietCycle: state.dietCycle,
+          trainingGoal: cloneTrainingGoal(state.trainingGoal),
           isWorkoutOverlayOpen: false,
         }));
       },
@@ -1948,6 +2174,208 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 ),
                 ohp: sanitizeRm(patch.ohp, state.userProfile.baseOneRm.ohp),
               },
+            },
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      saveBodyCheckIn: (input) => {
+        const validDate = input.dateISO
+          ? IsoDateSchema.safeParse(input.dateISO)
+          : null;
+        if (input.dateISO !== undefined && !validDate?.success) {
+          return null;
+        }
+        const dateISO = validDate?.success ? validDate.data : getLocalTodayIso();
+        const shouldReplace = Boolean(input.replace);
+
+        const incomingBodyCheckIn = sanitizeBodyCheckInData(input.bodyCheckIn);
+        const incomingReadiness = sanitizeReadinessData(input.readiness);
+        const incomingJointPain =
+          input.jointPain !== undefined
+            ? sanitizeJointPainList(input.jointPain)
+            : undefined;
+        const incomingFunctionalCheck = sanitizeFunctionalCheckData(
+          input.functionalCheck,
+        );
+
+        let committedLog: DailyBodyCheckInLog | null = null;
+
+        commitPersisted((state) => {
+          const existing = state.bodyCheckInLogs[dateISO];
+
+          const mergedBodyCheckIn = shouldReplace
+            ? incomingBodyCheckIn
+            : existing?.bodyCheckIn || incomingBodyCheckIn
+              ? {
+                  ...(existing?.bodyCheckIn ?? {}),
+                  ...(incomingBodyCheckIn ?? {}),
+                }
+              : undefined;
+
+          const mergedReadiness = shouldReplace
+            ? incomingReadiness
+            : existing?.readiness || incomingReadiness
+              ? {
+                  ...(existing?.readiness ?? {}),
+                  ...(incomingReadiness ?? {}),
+                }
+              : undefined;
+
+          let mergedJointPain: JointPainEntry[];
+          if (shouldReplace) {
+            mergedJointPain = incomingJointPain ?? [];
+          } else if (incomingJointPain !== undefined) {
+            const byArea = new Map<JointPainEntry['area'], JointPainEntry>();
+            for (const entry of existing?.jointPain ?? []) {
+              byArea.set(entry.area, entry);
+            }
+            for (const entry of incomingJointPain) {
+              byArea.set(entry.area, entry);
+            }
+            mergedJointPain = Array.from(byArea.values());
+          } else {
+            mergedJointPain = existing?.jointPain
+              ? [...existing.jointPain]
+              : [];
+          }
+
+          const mergedFunctionalCheck = shouldReplace
+            ? incomingFunctionalCheck
+            : existing?.functionalCheck || incomingFunctionalCheck
+              ? {
+                  ...(existing?.functionalCheck ?? {}),
+                  ...(incomingFunctionalCheck ?? {}),
+                }
+              : undefined;
+
+          const savedLog: DailyBodyCheckInLog = {
+            dateISO,
+            updatedAt: new Date().toISOString(),
+            ...(mergedBodyCheckIn && Object.keys(mergedBodyCheckIn).length > 0
+              ? { bodyCheckIn: mergedBodyCheckIn }
+              : {}),
+            ...(mergedReadiness && Object.keys(mergedReadiness).length > 0
+              ? { readiness: mergedReadiness }
+              : {}),
+            jointPain: mergedJointPain,
+            ...(mergedFunctionalCheck &&
+            Object.keys(mergedFunctionalCheck).length > 0
+              ? { functionalCheck: mergedFunctionalCheck }
+              : {}),
+          };
+          committedLog = savedLog;
+
+          const nextLogs: Record<string, DailyBodyCheckInLog> = {
+            ...state.bodyCheckInLogs,
+            [dateISO]: savedLog,
+          };
+
+          const todayISO = getLocalTodayIso();
+          const isCurrentOrFuture = dateISO >= todayISO;
+
+          const prevLatestWeight = findLatestBodyMetricField(
+            state.bodyCheckInLogs,
+            (entry) => entry.bodyCheckIn?.weightKg,
+          );
+          const nextLatestWeight = findLatestBodyMetricField(
+            nextLogs,
+            (entry) => entry.bodyCheckIn?.weightKg,
+          );
+          let nextWeightKg = state.userProfile.weightKg;
+          if (isCurrentOrFuture && nextLatestWeight?.dateISO === dateISO) {
+            nextWeightKg = nextLatestWeight.value;
+          } else if (
+            prevLatestWeight?.dateISO === dateISO &&
+            nextLatestWeight?.dateISO !== dateISO &&
+            nextLatestWeight !== null
+          ) {
+            nextWeightKg = nextLatestWeight.value;
+          }
+
+          const prevLatestBodyFat = findLatestBodyMetricField(
+            state.bodyCheckInLogs,
+            (entry) => entry.bodyCheckIn?.bodyFatPct,
+          );
+          const nextLatestBodyFat = findLatestBodyMetricField(
+            nextLogs,
+            (entry) => entry.bodyCheckIn?.bodyFatPct,
+          );
+          let nextBodyFatPct = state.userProfile.bodyFatPct;
+          if (isCurrentOrFuture && nextLatestBodyFat?.dateISO === dateISO) {
+            nextBodyFatPct = nextLatestBodyFat.value;
+          } else if (
+            prevLatestBodyFat?.dateISO === dateISO &&
+            nextLatestBodyFat?.dateISO !== dateISO &&
+            nextLatestBodyFat !== null
+          ) {
+            nextBodyFatPct = nextLatestBodyFat.value;
+          }
+
+          const profileChanged =
+            nextWeightKg !== state.userProfile.weightKg ||
+            nextBodyFatPct !== state.userProfile.bodyFatPct;
+
+          return {
+            bodyCheckInLogs: nextLogs,
+            ...(profileChanged
+              ? {
+                  userProfile: {
+                    ...state.userProfile,
+                    weightKg: nextWeightKg,
+                    bodyFatPct: nextBodyFatPct,
+                  },
+                }
+              : {}),
+            syncMeta: markLogDatePending(state.syncMeta, dateISO, true),
+          };
+        });
+
+        return committedLog;
+      },
+
+      updateTrainingGoal: (patch) => {
+        commitPersisted((state) => {
+          const parsedPrimary =
+            patch.primary !== undefined
+              ? TrainingGoalPrimarySchema.safeParse(patch.primary)
+              : null;
+          const nextPrimary = parsedPrimary?.success
+            ? parsedPrimary.data
+            : state.trainingGoal.primary;
+
+          const parsedSex =
+            patch.sexForBenchmarks !== undefined
+              ? BenchmarkSexSchema.safeParse(patch.sexForBenchmarks)
+              : null;
+          const nextSex = parsedSex?.success
+            ? parsedSex.data
+            : state.trainingGoal.sexForBenchmarks;
+
+          const parsedWeeks =
+            patch.preferredBlockWeeks !== undefined
+              ? PreferredBlockWeeksSchema.safeParse(patch.preferredBlockWeeks)
+              : null;
+          const nextWeeks = parsedWeeks?.success
+            ? parsedWeeks.data
+            : state.trainingGoal.preferredBlockWeeks;
+
+          let nextFocusMuscles = state.trainingGoal.focusMuscles;
+          if (patch.focusMuscles !== undefined) {
+            const validSet = new Set<string>(MUSCLE_GROUP_ORDER);
+            const deduped = Array.from(
+              new Set(patch.focusMuscles.filter((m) => validSet.has(m))),
+            );
+            nextFocusMuscles = deduped.slice(0, 2);
+          }
+
+          return {
+            trainingGoal: {
+              primary: nextPrimary,
+              focusMuscles: nextFocusMuscles,
+              sexForBenchmarks: nextSex,
+              preferredBlockWeeks: nextWeeks,
             },
             syncMeta: markProfileDirty(state.syncMeta),
           };

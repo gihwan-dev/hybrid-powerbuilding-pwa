@@ -2,8 +2,10 @@ import {
   Check,
   MessageSquare,
   RefreshCw,
+  Scale,
   Send,
   Settings,
+  Target,
   Trash2,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
@@ -12,6 +14,7 @@ import {
   COACH_CONDITION_TAGS,
   type CoachRequest,
 } from '../../domain/ai-coach';
+import { TRAINING_GOAL_META } from '../../domain/body-metrics';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import {
   isGitHubSyncConfigured,
@@ -19,6 +22,7 @@ import {
 } from '../../services/github-sync-storage';
 import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
+import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
 
 export interface CoachViewProps {
   onOpenSettings: () => void;
@@ -53,6 +57,8 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
   const aiCoachReport = useWorkoutStore((s) => s.aiCoachReport);
   const coachRequests = useWorkoutStore((s) => s.coachRequests);
   const syncMeta = useWorkoutStore((s) => s.syncMeta);
+  const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
+  const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
   const addCoachRequest = useWorkoutStore((s) => s.addCoachRequest);
   const removeCoachRequest = useWorkoutStore((s) => s.removeCoachRequest);
 
@@ -64,10 +70,13 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [noteDraft, setNoteDraft] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
+  const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
   const [submitFeedback, setSubmitFeedback] = useState<{
     tone: 'success' | 'pending';
     text: string;
   } | null>(null);
+  const todayISO = getLocalTodayIso();
 
   const isSyncConfigured = useMemo(() => {
     void configVersion;
@@ -220,6 +229,54 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
           </button>
         </div>
       </header>
+
+      <section
+        aria-label="코치 참고용 신체 체크인 및 목적"
+        className="flex flex-wrap items-center gap-2"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            triggerTapHaptic();
+            setIsBodyCheckInOpen(true);
+          }}
+          className="inline-flex min-h-12 min-w-[168px] flex-1 cursor-pointer items-center justify-between gap-2 rounded-[16px] bg-white px-3.5 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Scale
+              className="h-4 w-4 shrink-0 text-[#1B64DA]"
+              aria-hidden="true"
+            />
+            <span className="truncate">신체 체크인</span>
+          </span>
+          <span
+            className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-bold ${
+              bodyCheckInLogs[todayISO]
+                ? 'bg-[#E8FAF0] text-[#027A48]'
+                : 'bg-[#E8F3FF] text-[#1B64DA]'
+            }`}
+          >
+            {bodyCheckInLogs[todayISO] ? '오늘 완료' : '기록하기'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            triggerTapHaptic();
+            setIsGoalSheetOpen(true);
+          }}
+          className="inline-flex min-h-12 max-w-full min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-[16px] bg-white px-3 text-[13px] font-bold text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+        >
+          <Target
+            className="h-4 w-4 shrink-0 text-[#1B64DA]"
+            aria-hidden="true"
+          />
+          <span className="truncate">
+            {TRAINING_GOAL_META[trainingGoal.primary].label}
+          </span>
+        </button>
+      </section>
 
       <section
         aria-label="최신 AI 코칭 리포트"
@@ -558,6 +615,17 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
           )}
         </div>
       </section>
+
+      <BodyCheckInSheet
+        open={isBodyCheckInOpen}
+        onClose={() => setIsBodyCheckInOpen(false)}
+        dateISO={todayISO}
+      />
+
+      <TrainingGoalSheet
+        open={isGoalSheetOpen}
+        onClose={() => setIsGoalSheetOpen(false)}
+      />
     </main>
   );
 }

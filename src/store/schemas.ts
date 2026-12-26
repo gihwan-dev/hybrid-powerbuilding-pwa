@@ -9,6 +9,11 @@ import {
   SyncMetaSchema,
 } from '../domain/ai-plan';
 import {
+  DEFAULT_TRAINING_GOAL_PROFILE,
+  DailyBodyCheckInLogSchema,
+  TrainingGoalProfileSchema,
+} from '../domain/body-metrics';
+import {
   CUSTOM_MEAL_LIMITS,
   CUSTOM_MEAL_NAME_MAX,
   DEFAULT_DIET_CYCLE_CONFIG,
@@ -396,7 +401,29 @@ export const PersistedAppStateSchema = z.object({
   coachRequests: z.array(CoachRequestSchema).default([]),
   dismissedAiPlanRevisions: z.array(z.string()).default([]),
   syncMeta: SyncMetaSchema.default(DEFAULT_SYNC_META),
+  trainingGoal: TrainingGoalProfileSchema.default(DEFAULT_TRAINING_GOAL_PROFILE),
+  bodyCheckInLogs: z.record(IsoDateSchema, DailyBodyCheckInLogSchema).default({}),
 });
+
+export {
+  BodyCheckInDataSchema,
+  DEFAULT_TRAINING_GOAL_PROFILE,
+  DailyBodyCheckInLogSchema,
+  FunctionalCheckDataSchema,
+  JointPainAreaSchema,
+  JointPainEntrySchema,
+  ReadinessDataSchema,
+  TrainingGoalProfileSchema,
+} from '../domain/body-metrics';
+export type {
+  BodyCheckInData,
+  DailyBodyCheckInLog,
+  FunctionalCheckData,
+  JointPainArea,
+  JointPainEntry,
+  ReadinessData,
+  TrainingGoalProfile,
+} from '../domain/body-metrics';
 
 export {
   AiCoachReportSchema,
