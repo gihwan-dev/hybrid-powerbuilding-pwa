@@ -73,6 +73,7 @@ export function SettingsDrawer({
   const weightLogs = useWorkoutStore((s) => s.weightLogs);
   const f45Logs = useWorkoutStore((s) => s.f45Logs);
   const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
+  const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
   const settings = useWorkoutStore((s) => s.settings);
   const aiPlan = useWorkoutStore((s) => s.aiPlan);
   const aiCoachReport = useWorkoutStore((s) => s.aiCoachReport);
@@ -125,7 +126,10 @@ export function SettingsDrawer({
 
   const hasLiveLogs =
     !isDemoMode &&
-    (weightLogs.length > 0 || f45Logs.length > 0 || recoveryLogs.length > 0);
+    (weightLogs.length > 0 ||
+      f45Logs.length > 0 ||
+      recoveryLogs.length > 0 ||
+      Object.keys(bodyCheckInLogs).length > 0);
 
   const handleLoadDemo = () => {
     triggerTapHaptic();

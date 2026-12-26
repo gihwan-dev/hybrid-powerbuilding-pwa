@@ -1,5 +1,14 @@
 import { z } from 'zod';
 import { CoachRequestSchema } from '../domain/ai-coach';
+import {
+  BodyCheckInDataSchema,
+  FunctionalCheckDataSchema,
+  JointPainAreaSchema,
+  JointPainEntrySchema,
+  ReadinessDataSchema,
+  TrainingGoalProfileSchema,
+  calculateBodyMetricsSummary,
+} from '../domain/body-metrics';
 import { getDefaultWeekFor } from '../domain/day-plan';
 import { summarizeDietDay } from '../domain/diet';
 import { extractCurrentLiftE1rms } from '../domain/e1rm-engine';
@@ -86,6 +95,52 @@ export const DailySyncLogFileSchema = z.object({
     f45Rpe: z.number().nullable(),
     f45LowerBodyImpact: LowerBodyImpactSchema.nullable(),
   }),
+  bodyCheckIn: BodyCheckInDataSchema.optional(),
+  readiness: ReadinessDataSchema.optional(),
+  jointPain: z.array(JointPainEntrySchema).optional(),
+  functionalCheck: FunctionalCheckDataSchema.optional(),
+});
+
+export const ProfileBodyMetricsSummarySchema = z.object({
+  asOfDateISO: IsoDateSchema,
+  latestWeightKg: z.number(),
+  sevenDayAvgWeightKg: z.number(),
+  weeklyWeightChangePct: z.number().nullable(),
+  hasWeightTrendData: z.boolean(),
+  leanMassKg: z.number(),
+  ffmi: z.number().nullable(),
+  normalizedFfmi: z.number().nullable(),
+  waistCm: z.number().nullable(),
+  whtr: z.number().nullable(),
+  whtrStatus: z.enum(['optimal', 'caution', 'cut_signal']).nullable(),
+  pullToPushRatio: z.number().nullable(),
+  restingHrLatestBpm: z.number().nullable(),
+  restingHrAvg14dBpm: z.number().nullable(),
+  restingHrElevated: z.boolean(),
+  jointPain14d: z.object({
+    maxScore: z.number().int().min(0).max(10),
+    overallSafetyLevel: z.enum(['none', 'mild', 'modify', 'stop']),
+    areas: z.array(
+      z.object({
+        area: JointPainAreaSchema,
+        maxScore: z.number().int().min(0).max(10),
+        loggedDays: z.number().int().min(1),
+        safetyLevel: z.enum(['mild', 'modify', 'stop']),
+      }),
+    ),
+  }),
+  functionalCheck: z
+    .object({
+      dateISO: IsoDateSchema,
+      sidePlankLeftSec: z.number().nullable(),
+      sidePlankRightSec: z.number().nullable(),
+      sidePlankAsymmetryPct: z.number().nullable(),
+      conditioningScore: z.number().nullable(),
+      conditioningLabel: z.string().nullable(),
+      deepSquatPass: z.boolean().nullable(),
+      straightLegRaisePass: z.boolean().nullable(),
+    })
+    .nullable(),
 });
 
 export const ProfileSnapshotFileSchema = z.object({
@@ -96,6 +151,8 @@ export const ProfileSnapshotFileSchema = z.object({
   programId: z.string().min(1),
   currentCycleWeek: CycleWeekSchema,
   userProfile: UserProfileSchema,
+  trainingGoal: TrainingGoalProfileSchema,
+  latestBodyMetricsSummary: ProfileBodyMetricsSummarySchema,
   currentEstimatedOneRm: OneRmMapSchema,
   defaultWeekLayout: WeekLayoutSchema,
   weekLayoutOverrides: z.record(IsoDateSchema, WeekLayoutSchema),
@@ -160,6 +217,8 @@ export function buildDailySyncLogPayload(
     recoveryLogs: state.recoveryLogs,
   });
 
+  const bodyCheckInLog = state.bodyCheckInLogs[dateISO];
+
   return {
     schemaVersion: 1,
     dateISO,
@@ -185,6 +244,24 @@ export function buildDailySyncLogPayload(
       f45Rpe: f45Session?.rpe ?? null,
       f45LowerBodyImpact: f45Session?.lowerBodyImpact ?? null,
     },
+    ...(bodyCheckInLog?.bodyCheckIn
+      ? { bodyCheckIn: { ...bodyCheckInLog.bodyCheckIn } }
+      : {}),
+    ...(bodyCheckInLog?.readiness
+      ? { readiness: { ...bodyCheckInLog.readiness } }
+      : {}),
+    ...(bodyCheckInLog
+      ? {
+          jointPain: bodyCheckInLog.jointPain.map((item) => ({
+            area: item.area,
+            score: item.score,
+            ...(item.note ? { note: item.note } : {}),
+          })),
+        }
+      : {}),
+    ...(bodyCheckInLog?.functionalCheck
+      ? { functionalCheck: { ...bodyCheckInLog.functionalCheck } }
+      : {}),
   };
 }
 
@@ -205,6 +282,18 @@ export function buildProfileSnapshotPayload(
     state.weightLogs,
     state.userProfile.baseOneRm,
   );
+  const candidateDate = nowIso.slice(0, 10);
+  const referenceDateISO = IsoDateSchema.safeParse(candidateDate).success
+    ? candidateDate
+    : new Date().toISOString().slice(0, 10);
+
+  const summary = calculateBodyMetricsSummary({
+    referenceDateISO,
+    userProfile: state.userProfile,
+    trainingGoal: state.trainingGoal,
+    bodyCheckInLogs: state.bodyCheckInLogs,
+    weightLogs: state.weightLogs,
+  });
 
   return {
     schemaVersion: 1,
@@ -218,6 +307,52 @@ export function buildProfileSnapshotPayload(
       weightKg: state.userProfile.weightKg,
       bodyFatPct: state.userProfile.bodyFatPct,
       baseOneRm: { ...state.userProfile.baseOneRm },
+    },
+    trainingGoal: {
+      primary: state.trainingGoal.primary,
+      focusMuscles: [...state.trainingGoal.focusMuscles],
+      sexForBenchmarks: state.trainingGoal.sexForBenchmarks,
+      preferredBlockWeeks: state.trainingGoal.preferredBlockWeeks,
+    },
+    latestBodyMetricsSummary: {
+      asOfDateISO: summary.asOfDateISO,
+      latestWeightKg: summary.weightTrend.latestWeightKg,
+      sevenDayAvgWeightKg: summary.weightTrend.sevenDayAvgKg,
+      weeklyWeightChangePct: summary.weightTrend.weeklyChangePct,
+      hasWeightTrendData: summary.weightTrend.hasTrendData,
+      leanMassKg: summary.bodyComposition.leanMassKg,
+      ffmi: summary.bodyComposition.ffmi,
+      normalizedFfmi: summary.bodyComposition.normalizedFfmi,
+      waistCm: summary.whtr.waistCm,
+      whtr: summary.whtr.ratio,
+      whtrStatus: summary.whtr.status,
+      pullToPushRatio: summary.pushPullBalance.pullToPushRatio,
+      restingHrLatestBpm: summary.restingHr.latestBpm,
+      restingHrAvg14dBpm: summary.restingHr.avg14dBpm,
+      restingHrElevated: summary.restingHr.isElevated,
+      jointPain14d: {
+        maxScore: summary.jointPain14d.maxScore,
+        overallSafetyLevel: summary.jointPain14d.overallSafetyLevel,
+        areas: summary.jointPain14d.areas.map((item) => ({
+          area: item.area,
+          maxScore: item.maxScore,
+          loggedDays: item.loggedDays,
+          safetyLevel: item.safetyLevel,
+        })),
+      },
+      functionalCheck: summary.functionalCheck.dateISO
+        ? {
+            dateISO: summary.functionalCheck.dateISO,
+            sidePlankLeftSec: summary.functionalCheck.sidePlankLeftSec,
+            sidePlankRightSec: summary.functionalCheck.sidePlankRightSec,
+            sidePlankAsymmetryPct:
+              summary.functionalCheck.sidePlankAsymmetryPct,
+            conditioningScore: summary.functionalCheck.conditioningScore,
+            conditioningLabel: summary.functionalCheck.conditioningLabel,
+            deepSquatPass: summary.functionalCheck.deepSquatPass,
+            straightLegRaisePass: summary.functionalCheck.straightLegRaisePass,
+          }
+        : null,
     },
     currentEstimatedOneRm,
     defaultWeekLayout,
