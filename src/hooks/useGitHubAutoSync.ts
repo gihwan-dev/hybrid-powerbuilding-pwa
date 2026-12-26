@@ -23,7 +23,11 @@ export function useGitHubAutoSync(): void {
 
     const handleOnline = () => {
       const meta = useWorkoutStore.getState().syncMeta;
-      if (meta.pendingLogDates.length > 0 || meta.profileDirty) {
+      if (
+        meta.pendingLogDates.length > 0 ||
+        meta.pendingRequestDates.length > 0 ||
+        meta.profileDirty
+      ) {
         void syncManager.pushPendingChanges();
       }
       void syncManager.pullAiPlan({ force: false });

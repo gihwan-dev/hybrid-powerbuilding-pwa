@@ -75,6 +75,7 @@ export function SettingsDrawer({
   const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
   const settings = useWorkoutStore((s) => s.settings);
   const aiPlan = useWorkoutStore((s) => s.aiPlan);
+  const aiCoachReport = useWorkoutStore((s) => s.aiCoachReport);
   const syncMeta = useWorkoutStore((s) => s.syncMeta);
 
   const loadDemoData = useWorkoutStore((s) => s.loadDemoData);
@@ -90,11 +91,11 @@ export function SettingsDrawer({
   const isSyncing = useSyncUiStore((s) => s.isSyncing);
   const isTesting = useSyncUiStore((s) => s.isTesting);
   const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
+  const bumpConfigVersion = useSyncUiStore((s) => s.bumpConfigVersion);
 
   const { triggerTapHaptic } = useSoundHaptics();
 
   const [confirmLiveReset, setConfirmLiveReset] = useState(false);
-  const [apiKeyDraft, setApiKeyDraft] = useState(settings.geminiApiKey);
   const [syncDraft, setSyncDraft] = useState<GitHubSyncConfig>(() =>
     loadGitHubSyncConfig(),
   );
@@ -121,12 +122,6 @@ export function SettingsDrawer({
       setIsSyncSaved(isGitHubSyncConfigured(loaded));
     }
   }, [open]);
-
-  useEffect(() => {
-    if (open) {
-      setApiKeyDraft(settings.geminiApiKey);
-    }
-  }, [open, settings.geminiApiKey]);
 
   const hasLiveLogs =
     !isDemoMode &&
@@ -157,21 +152,10 @@ export function SettingsDrawer({
     showToast('실전 기록을 비우고 1주차부터 새로 시작해요');
   };
 
-  const handleSaveApiKey = () => {
-    triggerTapHaptic();
-    updateSettings({ geminiApiKey: apiKeyDraft.trim() });
-    showToast('Gemini API 키를 저장했어요');
-  };
-
-  const handleDeleteApiKey = () => {
-    triggerTapHaptic();
-    setApiKeyDraft('');
-    updateSettings({ geminiApiKey: '' });
-    showToast('Gemini API 키를 삭제했어요');
-  };
-
   const pendingUploadCount =
-    syncMeta.pendingLogDates.length + (syncMeta.profileDirty ? 1 : 0);
+    syncMeta.pendingLogDates.length +
+    syncMeta.pendingRequestDates.length +
+    (syncMeta.profileDirty ? 1 : 0);
 
   const lastSyncIso = (() => {
     if (syncMeta.lastPushAt && syncMeta.lastPullAt) {
@@ -198,6 +182,22 @@ export function SettingsDrawer({
     return '아직 확인하지 않았어요';
   })();
 
+  const aiCoachStatusLabel = (() => {
+    if (aiCoachReport && syncMeta.lastAiCoachStatus === 'loaded') {
+      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiCoachAppliedAt)})`;
+    }
+    if (syncMeta.lastAiCoachStatus === 'not_found') {
+      return '아직 코칭 리포트 없음';
+    }
+    if (syncMeta.lastAiCoachStatus === 'error') {
+      return '불러오기 오류';
+    }
+    if (aiCoachReport) {
+      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiCoachAppliedAt)})`;
+    }
+    return '아직 확인하지 않았어요';
+  })();
+
   const handleTestGitHubConnection = async () => {
     triggerTapHaptic();
     const cleaned = sanitizeGitHubSyncConfig(syncDraft);
@@ -217,6 +217,7 @@ export function SettingsDrawer({
       const result = await syncManager.testConnection(cleaned);
       if (result.ok) {
         saveGitHubSyncConfig(cleaned);
+        bumpConfigVersion();
         setIsSyncSaved(true);
         clearSyncError();
         setSyncFeedback({
@@ -251,15 +252,20 @@ export function SettingsDrawer({
     }
 
     saveGitHubSyncConfig(cleaned);
+    bumpConfigVersion();
     setIsSyncSaved(true);
     setSyncFeedback(null);
 
     const result = await syncManager.syncNow();
     if (result.ok) {
       const aiText =
-        result.pull.status === 'loaded'
-          ? 'AI 조정안을 반영했어요.'
-          : '아직 AI 조정안이 없어 기록만 동기화했어요.';
+        result.pull.status === 'loaded' && result.pull.coachStatus === 'loaded'
+          ? 'AI 조정안과 코칭 리포트를 반영했어요.'
+          : result.pull.status === 'loaded'
+            ? 'AI 조정안을 반영했어요.'
+            : result.pull.coachStatus === 'loaded'
+              ? 'AI 코칭 리포트를 반영했어요.'
+              : '아직 AI 조정안이 없어 기록만 동기화했어요.';
       setSyncFeedback({
         tone: 'success',
         text: `동기화를 마쳤어요. ${aiText}`,
@@ -276,6 +282,7 @@ export function SettingsDrawer({
   const handleDisconnectGitHub = () => {
     triggerTapHaptic();
     clearGitHubSyncConfig();
+    bumpConfigVersion();
     syncManager.resetPullCooldown();
     setSyncDraft({ owner: '', repo: '', branch: 'main', token: '' });
     setIsSyncSaved(false);
@@ -516,9 +523,7 @@ export function SettingsDrawer({
         </section>
 
         <section className="space-y-4 py-5">
-          <h3 className="text-[16px] font-bold text-[#191F28]">
-            알림 및 개인 API 키
-          </h3>
+          <h3 className="text-[16px] font-bold text-[#191F28]">알림</h3>
 
           <div className="space-y-2">
             <button
@@ -574,43 +579,6 @@ export function SettingsDrawer({
               </span>
             </button>
           </div>
-
-          <div className="space-y-2">
-            <label
-              htmlFor="gemini-api-key"
-              className="block text-[14px] font-semibold text-[#191F28]"
-            >
-              개인 Gemini API 키
-            </label>
-            <input
-              id="gemini-api-key"
-              type="password"
-              value={apiKeyDraft}
-              onChange={(event) => setApiKeyDraft(event.target.value)}
-              placeholder="AIza로 시작하는 키를 입력해요"
-              autoComplete="off"
-              className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={handleSaveApiKey}
-                className="min-h-12 cursor-pointer rounded-[14px] bg-[#1B64DA] px-4 text-[14px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-              >
-                저장
-              </button>
-              <button
-                type="button"
-                onClick={handleDeleteApiKey}
-                className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#4E5968] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-              >
-                삭제
-              </button>
-            </div>
-            <p className="text-[12px] leading-relaxed text-[#6B7684]">
-              입력한 API 키는 외부 서버에 저장되지 않고 현재 브라우저 저장소에만 보관돼요.
-            </p>
-          </div>
         </section>
 
         <section className="space-y-4 py-5" aria-label="GitHub 동기화 설정">
@@ -648,6 +616,12 @@ export function SettingsDrawer({
               <span className="text-[#4E5968]">AI 조정안</span>
               <span className="font-semibold text-[#191F28] tabular-nums">
                 {aiPlanStatusLabel}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#4E5968]">AI 코칭 리포트</span>
+              <span className="font-semibold text-[#191F28] tabular-nums">
+                {aiCoachStatusLabel}
               </span>
             </div>
             {syncMeta.lastError ? (
