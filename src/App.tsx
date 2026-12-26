@@ -16,6 +16,7 @@ import {
   TodayView,
   WorkoutSessionOverlay,
 } from './features/today';
+import { useGitHubAutoSync } from './hooks/useGitHubAutoSync';
 import { useWorkoutStore } from './store/workout-store';
 
 type AppTab = 'today' | 'diet' | 'dashboard' | 'coach';
@@ -50,6 +51,8 @@ export default function App() {
   const dismissCompletedSummary = useWorkoutStore(
     (s) => s.dismissCompletedSummary,
   );
+
+  useGitHubAutoSync();
 
   useEffect(() => {
     const handleBeforeInstallPrompt = (event: Event) => {

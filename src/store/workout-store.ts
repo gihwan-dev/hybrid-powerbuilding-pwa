@@ -1,4 +1,12 @@
 import { create } from 'zustand';
+import {
+  DEFAULT_SYNC_META,
+  applyAiSessionOverride,
+  findMatchingAiSessionOverride,
+  isSessionLockedForAiOverride,
+  type AiPlan,
+  type SyncMeta,
+} from '../domain/ai-plan';
 import { buildDemoSeedState } from '../domain/demo-seed';
 import { calculateE1rm, extractCurrentLiftE1rms } from '../domain/e1rm-engine';
 import { addIsoDays, getDayKeyFromIsoDate } from '../domain/fatigue-engine';
@@ -111,6 +119,43 @@ function cloneSettings(settings?: AppSettings): AppSettings {
   };
 }
 
+function cloneSyncMeta(meta?: SyncMeta): SyncMeta {
+  const source = meta ?? DEFAULT_SYNC_META;
+  return {
+    pendingLogDates: [...source.pendingLogDates],
+    profileDirty: source.profileDirty,
+    lastPushAt: source.lastPushAt,
+    lastPullAt: source.lastPullAt,
+    lastAiPlanAppliedAt: source.lastAiPlanAppliedAt,
+    lastAiPlanStatus: source.lastAiPlanStatus,
+    lastError: source.lastError,
+  };
+}
+
+function markLogDatePending(
+  meta: SyncMeta,
+  dateISO: string,
+  alsoProfileDirty: boolean = false,
+): SyncMeta {
+  const hasDate = meta.pendingLogDates.includes(dateISO);
+  const pendingLogDates = hasDate
+    ? meta.pendingLogDates
+    : [...meta.pendingLogDates, dateISO].sort();
+  return {
+    ...meta,
+    pendingLogDates,
+    profileDirty: meta.profileDirty || alsoProfileDirty,
+  };
+}
+
+function markProfileDirty(meta: SyncMeta): SyncMeta {
+  if (meta.profileDirty) return meta;
+  return {
+    ...meta,
+    profileDirty: true,
+  };
+}
+
 function buildDefaultDemoPersistedState(
   todayISO: string,
   settings?: AppSettings,
@@ -137,6 +182,9 @@ function buildDefaultDemoPersistedState(
     dietLogs: [],
     dietCycle: { ...DEFAULT_DIET_CYCLE_CONFIG },
     hiitPlans: {},
+    aiPlan: null,
+    dismissedAiPlanRevisions: [],
+    syncMeta: cloneSyncMeta(),
   };
 }
 
@@ -162,6 +210,9 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     dietLogs: [],
     dietCycle: { ...DEFAULT_DIET_CYCLE_CONFIG },
     hiitPlans: {},
+    aiPlan: null,
+    dismissedAiPlanRevisions: [],
+    syncMeta: cloneSyncMeta(),
   };
 }
 
@@ -211,6 +262,9 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     dietLogs: state.dietLogs,
     dietCycle: state.dietCycle,
     hiitPlans: state.hiitPlans,
+    aiPlan: state.aiPlan,
+    dismissedAiPlanRevisions: state.dismissedAiPlanRevisions,
+    syncMeta: state.syncMeta,
   };
 }
 
@@ -623,6 +677,7 @@ function buildFinalizedSessionPatch(
     activeSession: null,
     pendingCnsTrimForDay: null,
     lastCompletedSummary: summary,
+    syncMeta: markLogDatePending(state.syncMeta, sessionLog.dateISO, true),
     isWorkoutOverlayOpen: false,
   };
 }
@@ -724,6 +779,8 @@ export interface StartWorkoutOptions {
   dateISO?: string;
   /** Which session to run; defaults to the classic routine for dayKey. */
   templateId?: string;
+  /** Original scheduled templateId before an AI suggestedTemplateId swap. */
+  baseTemplateId?: string;
 }
 
 export interface SetDraftPatch {
@@ -820,6 +877,18 @@ export interface WorkoutStoreActions {
   setCycleWeek: (week: CycleWeek) => void;
   advanceToNextCycle: () => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
+  dismissAiPlanRevision: (revision: string) => void;
+  restoreAiPlanRevision: (revision: string) => void;
+  applyPulledAiPlan: (
+    plan: AiPlan | null,
+    status: 'loaded' | 'not_found',
+    nowIso?: string,
+  ) => void;
+  markLogDateSynced: (dateISO: string) => void;
+  markProfileSynced: () => void;
+  recordSyncPushSuccess: (nowIso?: string) => void;
+  recordSyncError: (message: string, aiPlanFailed?: boolean) => void;
+  clearSyncError: () => void;
   exportBackupJson: () => string;
   importBackupJson: (
     rawJson: string,
@@ -874,6 +943,13 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
       startWorkout: (dayKey, options) => {
         commitPersisted((state) => {
+          const validDate = options?.dateISO
+            ? IsoDateSchema.safeParse(options.dateISO)
+            : null;
+          const dateISO = validDate?.success
+            ? validDate.data
+            : getLocalTodayIso();
+
           const template = findTemplateById(options?.templateId);
           const prescribed = prescribeSession({
             dayKey,
@@ -890,18 +966,54 @@ export function createWorkoutStore(customStorage?: Storage | null) {
 
           const shouldTrim =
             options?.applyCnsTrim ?? state.pendingCnsTrimForDay === dayKey;
-          const finalPrescribed = shouldTrim
+          let finalPrescribed = shouldTrim
             ? applyHighCnsTrim(prescribed)
             : prescribed;
+
+          const lookupTemplateId =
+            options?.baseTemplateId ?? finalPrescribed.templateId;
+          const isLocked = isSessionLockedForAiOverride({
+            dateISO,
+            dayKey,
+            ...(lookupTemplateId !== undefined
+              ? { templateId: lookupTemplateId }
+              : {}),
+            weightLogs: state.weightLogs,
+            activeSession: state.activeSession,
+          });
+          const isDismissed = Boolean(
+            state.aiPlan &&
+              state.dismissedAiPlanRevisions.includes(state.aiPlan.revision),
+          );
+          if (!isLocked && !isDismissed && state.aiPlan) {
+            const matchedOverride =
+              findMatchingAiSessionOverride(state.aiPlan, {
+                dateISO,
+                dayKey,
+                ...(lookupTemplateId !== undefined
+                  ? { templateId: lookupTemplateId }
+                  : {}),
+              }) ??
+              (finalPrescribed.templateId &&
+              finalPrescribed.templateId !== lookupTemplateId
+                ? findMatchingAiSessionOverride(state.aiPlan, {
+                    dateISO,
+                    dayKey,
+                    templateId: finalPrescribed.templateId,
+                  })
+                : null);
+
+            if (matchedOverride) {
+              finalPrescribed = applyAiSessionOverride(
+                finalPrescribed,
+                matchedOverride,
+              ).session;
+            }
+          }
 
           const activeExercises = finalPrescribed.exercises.map(
             buildActiveExerciseFromPrescribed,
           );
-
-          const validDate = options?.dateISO
-            ? IsoDateSchema.safeParse(options.dateISO)
-            : null;
-          const dateISO = validDate?.success ? validDate.data : getLocalTodayIso();
 
           const activeSession: ActiveWorkoutSession = {
             id: createSessionId('session'),
@@ -1313,6 +1425,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               ...state.settings,
               preferAlternatives: nextPreferAlternatives,
             },
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1430,7 +1543,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 )
               : [...state.f45Logs, entry];
 
-          return { f45Logs: nextLogs };
+          return {
+            f45Logs: nextLogs,
+            syncMeta: markLogDatePending(state.syncMeta, validDate.data),
+          };
         });
       },
 
@@ -1450,7 +1566,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               dayKey: getDayKeyFromIsoDate(validDate.data),
               checkedItemIds: [itemId],
             };
-            return { recoveryLogs: [...state.recoveryLogs, created] };
+            return {
+              recoveryLogs: [...state.recoveryLogs, created],
+              syncMeta: markLogDatePending(state.syncMeta, validDate.data),
+            };
           }
 
           const existing = state.recoveryLogs[existingIndex];
@@ -1467,7 +1586,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               : item,
           );
 
-          return { recoveryLogs: nextLogs };
+          return {
+            recoveryLogs: nextLogs,
+            syncMeta: markLogDatePending(state.syncMeta, validDate.data),
+          };
         });
       },
 
@@ -1480,6 +1602,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             programId: program.id,
             weekLayoutOverrides: {},
             liftChoices: {},
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1497,6 +1620,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               ...state.weekLayoutOverrides,
               [mondayISO]: { ...current, [dayKey]: slot },
             },
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1514,6 +1638,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               [program.id]: { ...layout },
             },
             weekLayoutOverrides: restOverrides,
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1523,7 +1648,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           if (!state.weekLayoutOverrides[mondayISO]) return null;
           const { [mondayISO]: _dropped, ...restOverrides } =
             state.weekLayoutOverrides;
-          return { weekLayoutOverrides: restOverrides };
+          return {
+            weekLayoutOverrides: restOverrides,
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
         });
       },
 
@@ -1578,6 +1706,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             ptLogs: existing
               ? state.ptLogs.map((log) => (log === existing ? entry : log))
               : [...state.ptLogs, entry],
+            syncMeta: markLogDatePending(state.syncMeta, validDate.data),
           };
         });
       },
@@ -1587,6 +1716,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           if (!state.ptLogs.some((log) => log.dateISO === dateISO)) return null;
           return {
             ptLogs: state.ptLogs.filter((log) => log.dateISO !== dateISO),
+            syncMeta: markLogDatePending(state.syncMeta, dateISO),
           };
         });
       },
@@ -1606,6 +1736,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 [mealId]: { ...current, done: !current.done },
               },
             }),
+            syncMeta: markLogDatePending(state.syncMeta, draft.dateISO),
           };
         });
       },
@@ -1633,6 +1764,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               ...draft,
               meals: { ...draft.meals, [mealId]: { ...current, picks } },
             }),
+            syncMeta: markLogDatePending(state.syncMeta, draft.dateISO),
           };
         });
       },
@@ -1654,6 +1786,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 [mealId]: { ...current, custom: result.value },
               },
             }),
+            syncMeta: markLogDatePending(state.syncMeta, draft.dateISO),
           };
         });
         return result;
@@ -1670,6 +1803,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               ...draft,
               meals: { ...draft.meals, [mealId]: rest },
             }),
+            syncMeta: markLogDatePending(state.syncMeta, draft.dateISO),
           };
         });
       },
@@ -1686,6 +1820,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           return {
             dietCycle: nextDietCycle,
             dietLogs: rebindTodayDietLog(state.dietLogs, todayISO, nextDietCycle),
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1701,6 +1836,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           return {
             dietCycle: nextDietCycle,
             dietLogs: rebindTodayDietLog(state.dietLogs, todayISO, nextDietCycle),
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1753,6 +1889,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               weightKg: nextWeight,
               bodyFatPct: nextBodyFat,
             },
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
@@ -1777,17 +1914,22 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 ohp: sanitizeRm(patch.ohp, state.userProfile.baseOneRm.ohp),
               },
             },
+            syncMeta: markProfileDirty(state.syncMeta),
           };
         });
       },
 
       setCycleWeek: (week) => {
-        commitPersisted(() => ({ currentCycleWeek: week }));
+        commitPersisted((state) => ({
+          currentCycleWeek: week,
+          syncMeta: markProfileDirty(state.syncMeta),
+        }));
       },
 
       advanceToNextCycle: () => {
         commitPersisted((state) => ({
           currentCycleWeek: ((state.currentCycleWeek % 6) + 1) as CycleWeek,
+          syncMeta: markProfileDirty(state.syncMeta),
         }));
       },
 
@@ -1801,6 +1943,123 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               : state.settings.preferAlternatives,
           },
         }));
+      },
+
+      dismissAiPlanRevision: (revision) => {
+        commitPersisted((state) => {
+          if (!revision || state.dismissedAiPlanRevisions.includes(revision)) {
+            return null;
+          }
+          return {
+            dismissedAiPlanRevisions: [
+              ...state.dismissedAiPlanRevisions,
+              revision,
+            ],
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      restoreAiPlanRevision: (revision) => {
+        commitPersisted((state) => {
+          if (!state.dismissedAiPlanRevisions.includes(revision)) {
+            return null;
+          }
+          return {
+            dismissedAiPlanRevisions: state.dismissedAiPlanRevisions.filter(
+              (item) => item !== revision,
+            ),
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      applyPulledAiPlan: (plan, status, nowIso = new Date().toISOString()) => {
+        commitPersisted((state) => {
+          if (status === 'not_found' || !plan) {
+            return {
+              syncMeta: {
+                ...state.syncMeta,
+                lastPullAt: nowIso,
+                lastAiPlanStatus: 'not_found',
+                lastError: null,
+              },
+            };
+          }
+
+          const isNewRevision = state.aiPlan?.revision !== plan.revision;
+          return {
+            aiPlan: plan,
+            syncMeta: {
+              ...state.syncMeta,
+              lastPullAt: nowIso,
+              lastAiPlanStatus: 'loaded',
+              lastAiPlanAppliedAt:
+                isNewRevision || !state.syncMeta.lastAiPlanAppliedAt
+                  ? nowIso
+                  : state.syncMeta.lastAiPlanAppliedAt,
+              lastError: null,
+            },
+          };
+        });
+      },
+
+      markLogDateSynced: (dateISO) => {
+        commitPersisted((state) => {
+          if (!state.syncMeta.pendingLogDates.includes(dateISO)) return null;
+          return {
+            syncMeta: {
+              ...state.syncMeta,
+              pendingLogDates: state.syncMeta.pendingLogDates.filter(
+                (item) => item !== dateISO,
+              ),
+            },
+          };
+        });
+      },
+
+      markProfileSynced: () => {
+        commitPersisted((state) => {
+          if (!state.syncMeta.profileDirty) return null;
+          return {
+            syncMeta: {
+              ...state.syncMeta,
+              profileDirty: false,
+            },
+          };
+        });
+      },
+
+      recordSyncPushSuccess: (nowIso = new Date().toISOString()) => {
+        commitPersisted((state) => ({
+          syncMeta: {
+            ...state.syncMeta,
+            lastPushAt: nowIso,
+            lastError: null,
+          },
+        }));
+      },
+
+      recordSyncError: (message, aiPlanFailed = false) => {
+        commitPersisted((state) => ({
+          syncMeta: {
+            ...state.syncMeta,
+            lastError: message,
+            ...(aiPlanFailed ? { lastAiPlanStatus: 'error' as const } : {}),
+          },
+        }));
+      },
+
+      clearSyncError: () => {
+        commitPersisted((state) => {
+          if (!state.syncMeta.lastError) return null;
+          return {
+            syncMeta: {
+              ...state.syncMeta,
+              lastError: null,
+            },
+          };
+        });
       },
 
       exportBackupJson: () => {

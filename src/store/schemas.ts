@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import {
+  AiPlanSchema,
+  DEFAULT_SYNC_META,
+  SyncMetaSchema,
+} from '../domain/ai-plan';
+import {
   CUSTOM_MEAL_LIMITS,
   CUSTOM_MEAL_NAME_MAX,
   DEFAULT_DIET_CYCLE_CONFIG,
@@ -383,7 +388,25 @@ export const PersistedAppStateSchema = z.object({
   dietLogs: z.array(DietDayLogSchema).default([]),
   dietCycle: DietCycleConfigSchema.default(DEFAULT_DIET_CYCLE_CONFIG),
   hiitPlans: z.record(IsoDateSchema, HiitPlanSchema).default({}),
+  aiPlan: AiPlanSchema.nullable().default(null),
+  dismissedAiPlanRevisions: z.array(z.string()).default([]),
+  syncMeta: SyncMetaSchema.default(DEFAULT_SYNC_META),
 });
+
+export {
+  AiExerciseOverrideSchema,
+  AiPlanSchema,
+  AiSessionOverrideSchema,
+  DEFAULT_SYNC_META,
+  SyncMetaSchema,
+} from '../domain/ai-plan';
+export type {
+  AiExerciseOverride,
+  AiPlan,
+  AiPlanFetchStatus,
+  AiSessionOverride,
+  SyncMeta,
+} from '../domain/ai-plan';
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 export type ActiveSetDraft = z.infer<typeof ActiveSetDraftSchema>;

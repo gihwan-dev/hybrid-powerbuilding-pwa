@@ -1,8 +1,17 @@
-import { Download, Smartphone, Upload } from 'lucide-react';
+import { Download, RefreshCw, Smartphone, Upload } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { BottomSheet, NumberStepper, showToast } from '../../components/ui';
 import type { CycleWeek } from '../../domain/types';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
+import {
+  clearGitHubSyncConfig,
+  isGitHubSyncConfigured,
+  loadGitHubSyncConfig,
+  sanitizeGitHubSyncConfig,
+  saveGitHubSyncConfig,
+  type GitHubSyncConfig,
+} from '../../services/github-sync-storage';
+import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 
 export interface SettingsDrawerProps {
@@ -40,6 +49,18 @@ async function readFileAsText(file: File): Promise<string> {
   });
 }
 
+function formatLocalTimestamp(iso: string | null): string {
+  if (!iso) return '아직 기록 없음';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '아직 기록 없음';
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
 export function SettingsDrawer({
   open,
   onClose,
@@ -53,6 +74,8 @@ export function SettingsDrawer({
   const f45Logs = useWorkoutStore((s) => s.f45Logs);
   const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
   const settings = useWorkoutStore((s) => s.settings);
+  const aiPlan = useWorkoutStore((s) => s.aiPlan);
+  const syncMeta = useWorkoutStore((s) => s.syncMeta);
 
   const loadDemoData = useWorkoutStore((s) => s.loadDemoData);
   const resetToLiveCleanState = useWorkoutStore((s) => s.resetToLiveCleanState);
@@ -60,13 +83,28 @@ export function SettingsDrawer({
   const updateBaseOneRm = useWorkoutStore((s) => s.updateBaseOneRm);
   const updateUserProfile = useWorkoutStore((s) => s.updateUserProfile);
   const updateSettings = useWorkoutStore((s) => s.updateSettings);
+  const clearSyncError = useWorkoutStore((s) => s.clearSyncError);
   const exportBackupJson = useWorkoutStore((s) => s.exportBackupJson);
   const importBackupJson = useWorkoutStore((s) => s.importBackupJson);
+
+  const isSyncing = useSyncUiStore((s) => s.isSyncing);
+  const isTesting = useSyncUiStore((s) => s.isTesting);
+  const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
 
   const { triggerTapHaptic } = useSoundHaptics();
 
   const [confirmLiveReset, setConfirmLiveReset] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState(settings.geminiApiKey);
+  const [syncDraft, setSyncDraft] = useState<GitHubSyncConfig>(() =>
+    loadGitHubSyncConfig(),
+  );
+  const [isSyncSaved, setIsSyncSaved] = useState(() =>
+    isGitHubSyncConfigured(loadGitHubSyncConfig()),
+  );
+  const [syncFeedback, setSyncFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [backupFeedback, setBackupFeedback] = useState<{
     tone: 'success' | 'error';
     text: string;
@@ -77,6 +115,10 @@ export function SettingsDrawer({
     if (open) {
       setConfirmLiveReset(false);
       setBackupFeedback(null);
+      setSyncFeedback(null);
+      const loaded = loadGitHubSyncConfig();
+      setSyncDraft(loaded);
+      setIsSyncSaved(isGitHubSyncConfigured(loaded));
     }
   }, [open]);
 
@@ -126,6 +168,123 @@ export function SettingsDrawer({
     setApiKeyDraft('');
     updateSettings({ geminiApiKey: '' });
     showToast('Gemini API 키를 삭제했어요');
+  };
+
+  const pendingUploadCount =
+    syncMeta.pendingLogDates.length + (syncMeta.profileDirty ? 1 : 0);
+
+  const lastSyncIso = (() => {
+    if (syncMeta.lastPushAt && syncMeta.lastPullAt) {
+      return syncMeta.lastPushAt >= syncMeta.lastPullAt
+        ? syncMeta.lastPushAt
+        : syncMeta.lastPullAt;
+    }
+    return syncMeta.lastPushAt ?? syncMeta.lastPullAt;
+  })();
+
+  const aiPlanStatusLabel = (() => {
+    if (aiPlan && syncMeta.lastAiPlanStatus === 'loaded') {
+      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiPlanAppliedAt)})`;
+    }
+    if (syncMeta.lastAiPlanStatus === 'not_found') {
+      return '아직 AI 조정안 없음';
+    }
+    if (syncMeta.lastAiPlanStatus === 'error') {
+      return '불러오기 오류';
+    }
+    if (aiPlan) {
+      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiPlanAppliedAt)})`;
+    }
+    return '아직 확인하지 않았어요';
+  })();
+
+  const handleTestGitHubConnection = async () => {
+    triggerTapHaptic();
+    const cleaned = sanitizeGitHubSyncConfig(syncDraft);
+    setSyncDraft(cleaned);
+
+    if (!isGitHubSyncConfigured(cleaned)) {
+      setSyncFeedback({
+        tone: 'error',
+        text: '사용자명, 데이터 레포명, 브랜치, PAT를 모두 입력해 주세요.',
+      });
+      return;
+    }
+
+    setIsTesting(true);
+    setSyncFeedback(null);
+    try {
+      const result = await syncManager.testConnection(cleaned);
+      if (result.ok) {
+        saveGitHubSyncConfig(cleaned);
+        setIsSyncSaved(true);
+        clearSyncError();
+        setSyncFeedback({
+          tone: 'success',
+          text: result.isPrivate
+            ? '비공개 저장소 연결을 확인하고 설정을 저장했어요.'
+            : '저장소 연결을 확인하고 설정을 저장했어요.',
+        });
+        showToast('GitHub 연결을 확인했어요');
+      } else {
+        setSyncFeedback({
+          tone: 'error',
+          text: result.error,
+        });
+      }
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    triggerTapHaptic();
+    const cleaned = sanitizeGitHubSyncConfig(syncDraft);
+    setSyncDraft(cleaned);
+
+    if (!isGitHubSyncConfigured(cleaned)) {
+      setSyncFeedback({
+        tone: 'error',
+        text: '사용자명, 데이터 레포명, 브랜치, PAT를 모두 입력해 주세요.',
+      });
+      return;
+    }
+
+    saveGitHubSyncConfig(cleaned);
+    setIsSyncSaved(true);
+    setSyncFeedback(null);
+
+    const result = await syncManager.syncNow();
+    if (result.ok) {
+      const aiText =
+        result.pull.status === 'loaded'
+          ? 'AI 조정안을 반영했어요.'
+          : '아직 AI 조정안이 없어 기록만 동기화했어요.';
+      setSyncFeedback({
+        tone: 'success',
+        text: `동기화를 마쳤어요. ${aiText}`,
+      });
+      showToast('GitHub 동기화를 완료했어요');
+    } else {
+      setSyncFeedback({
+        tone: 'error',
+        text: result.error ?? '동기화를 완료하지 못했어요. 나중에 다시 시도해 주세요.',
+      });
+    }
+  };
+
+  const handleDisconnectGitHub = () => {
+    triggerTapHaptic();
+    clearGitHubSyncConfig();
+    syncManager.resetPullCooldown();
+    setSyncDraft({ owner: '', repo: '', branch: 'main', token: '' });
+    setIsSyncSaved(false);
+    clearSyncError();
+    setSyncFeedback({
+      tone: 'success',
+      text: '연결을 해제하고 로컬 PAT를 삭제했어요.',
+    });
+    showToast('GitHub 연결을 해제했어요');
   };
 
   const handleExportBackup = () => {
@@ -452,6 +611,195 @@ export function SettingsDrawer({
               입력한 API 키는 외부 서버에 저장되지 않고 현재 브라우저 저장소에만 보관돼요.
             </p>
           </div>
+        </section>
+
+        <section className="space-y-4 py-5" aria-label="GitHub 동기화 설정">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[16px] font-bold text-[#191F28]">
+              GitHub 동기화
+            </h3>
+            <span
+              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${
+                isSyncing
+                  ? 'bg-[#E8F3FF] text-[#1B64DA]'
+                  : isSyncSaved
+                    ? 'bg-[#E8FAF0] text-[#027A48]'
+                    : 'bg-[#F2F4F6] text-[#4E5968]'
+              }`}
+            >
+              {isSyncing ? '동기화 중' : isSyncSaved ? '연결됨' : '연결 안 됨'}
+            </span>
+          </div>
+
+          <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-4 py-3 text-[13px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#4E5968]">마지막 동기화</span>
+              <span className="font-semibold text-[#191F28] tabular-nums">
+                {formatLocalTimestamp(lastSyncIso)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#4E5968]">대기 중인 업로드</span>
+              <span className="font-semibold text-[#191F28] tabular-nums">
+                {pendingUploadCount}건
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#4E5968]">AI 조정안</span>
+              <span className="font-semibold text-[#191F28] tabular-nums">
+                {aiPlanStatusLabel}
+              </span>
+            </div>
+            {syncMeta.lastError ? (
+              <p className="pt-1 text-[12px] font-semibold text-[#C92A2A]">
+                {syncMeta.lastError}
+              </p>
+            ) : null}
+          </div>
+
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="github-sync-owner"
+                className="block text-[14px] font-semibold text-[#191F28]"
+              >
+                GitHub 사용자명
+              </label>
+              <input
+                id="github-sync-owner"
+                type="text"
+                value={syncDraft.owner}
+                onChange={(event) =>
+                  setSyncDraft((prev) => ({
+                    ...prev,
+                    owner: event.target.value,
+                  }))
+                }
+                placeholder="GitHub 아이디를 입력해요"
+                autoComplete="off"
+                className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="github-sync-repo"
+                  className="block text-[14px] font-semibold text-[#191F28]"
+                >
+                  데이터 레포명
+                </label>
+                <input
+                  id="github-sync-repo"
+                  type="text"
+                  value={syncDraft.repo}
+                  onChange={(event) =>
+                    setSyncDraft((prev) => ({
+                      ...prev,
+                      repo: event.target.value,
+                    }))
+                  }
+                  placeholder="liftlog-data"
+                  autoComplete="off"
+                  className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="github-sync-branch"
+                  className="block text-[14px] font-semibold text-[#191F28]"
+                >
+                  브랜치
+                </label>
+                <input
+                  id="github-sync-branch"
+                  type="text"
+                  value={syncDraft.branch}
+                  onChange={(event) =>
+                    setSyncDraft((prev) => ({
+                      ...prev,
+                      branch: event.target.value,
+                    }))
+                  }
+                  placeholder="main"
+                  autoComplete="off"
+                  className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="github-sync-token"
+                className="block text-[14px] font-semibold text-[#191F28]"
+              >
+                Fine-grained PAT
+              </label>
+              <input
+                id="github-sync-token"
+                type="password"
+                value={syncDraft.token}
+                onChange={(event) =>
+                  setSyncDraft((prev) => ({
+                    ...prev,
+                    token: event.target.value,
+                  }))
+                }
+                placeholder="github_pat_로 시작하는 토큰을 입력해요"
+                autoComplete="off"
+                className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              />
+              <p className="text-[12px] leading-relaxed text-[#6B7684]">
+                토큰은 이 기기의 브라우저 저장소에만 로컬 전용으로 보관되며 GitHub 데이터 파일과 JSON 백업에는 절대 포함되지 않아요.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={isTesting || isSyncing}
+              onClick={() => void handleTestGitHubConnection()}
+              className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              {isTesting ? '확인 중...' : '연결 테스트'}
+            </button>
+            <button
+              type="button"
+              disabled={isTesting || isSyncing}
+              onClick={() => void handleSyncNow()}
+              className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              <RefreshCw
+                className={`h-4 w-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>지금 동기화</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={isTesting || isSyncing}
+            onClick={handleDisconnectGitHub}
+            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#4E5968] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            연결 해제
+          </button>
+
+          {syncFeedback ? (
+            <p
+              role={syncFeedback.tone === 'error' ? 'alert' : 'status'}
+              className={`rounded-[14px] px-4 py-3 text-[13px] font-semibold ${
+                syncFeedback.tone === 'error'
+                  ? 'bg-[#FFEBEE] text-[#C92A2A]'
+                  : 'bg-[#E8FAF0] text-[#027A48]'
+              }`}
+            >
+              {syncFeedback.text}
+            </p>
+          ) : null}
         </section>
 
         <section className="space-y-3 pt-5">
