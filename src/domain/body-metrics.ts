@@ -153,6 +153,17 @@ export const JOINT_PAIN_SAFETY_LABELS: Record<JointPainSafetyLevel, string> = {
   stop: '부하 중단 권고',
 };
 
+export const BODY_CHECKIN_LIMITS = {
+  weightKg: { min: 20, max: 300 },
+  waistCm: { min: 40, max: 200 },
+  bodyFatPct: { min: 3, max: 60 },
+  skeletalMuscleKg: { min: 10, max: 100 },
+  restingHrBpm: { min: 30, max: 180 },
+  sleepHours: { min: 0, max: 24 },
+  sidePlankSec: { min: 0, max: 600 },
+  conditioningScore: { min: 0, max: 10000 },
+} as const;
+
 const MuscleGroupIdSchema = z.enum([
   'chest',
   'back',
@@ -221,11 +232,36 @@ export const JointPainEntrySchema = z.object({
 }) satisfies z.ZodType<JointPainEntry>;
 
 export const BodyCheckInDataSchema = z.object({
-  weightKg: z.number().finite().positive().max(400).optional(),
-  waistCm: z.number().finite().positive().max(250).optional(),
-  bodyFatPct: z.number().finite().min(0).max(100).optional(),
-  skeletalMuscleKg: z.number().finite().positive().max(200).optional(),
-  restingHrBpm: z.number().finite().positive().max(240).optional(),
+  weightKg: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.weightKg.min)
+    .max(BODY_CHECKIN_LIMITS.weightKg.max)
+    .optional(),
+  waistCm: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.waistCm.min)
+    .max(BODY_CHECKIN_LIMITS.waistCm.max)
+    .optional(),
+  bodyFatPct: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.bodyFatPct.min)
+    .max(BODY_CHECKIN_LIMITS.bodyFatPct.max)
+    .optional(),
+  skeletalMuscleKg: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.skeletalMuscleKg.min)
+    .max(BODY_CHECKIN_LIMITS.skeletalMuscleKg.max)
+    .optional(),
+  restingHrBpm: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.restingHrBpm.min)
+    .max(BODY_CHECKIN_LIMITS.restingHrBpm.max)
+    .optional(),
   measuredFasted: z.boolean().optional(),
 }) satisfies z.ZodType<BodyCheckInData>;
 
@@ -238,15 +274,35 @@ const Rating1To5Schema = z.union([
 ]);
 
 export const ReadinessDataSchema = z.object({
-  sleepHours: z.number().finite().min(0).max(24).optional(),
+  sleepHours: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.sleepHours.min)
+    .max(BODY_CHECKIN_LIMITS.sleepHours.max)
+    .optional(),
   energyScore: Rating1To5Schema.optional(),
   sorenessScore: Rating1To5Schema.optional(),
 }) satisfies z.ZodType<ReadinessData>;
 
 export const FunctionalCheckDataSchema = z.object({
-  sidePlankLeftSec: z.number().finite().min(0).max(3600).optional(),
-  sidePlankRightSec: z.number().finite().min(0).max(3600).optional(),
-  conditioningScore: z.number().finite().min(0).max(10000).optional(),
+  sidePlankLeftSec: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.sidePlankSec.min)
+    .max(BODY_CHECKIN_LIMITS.sidePlankSec.max)
+    .optional(),
+  sidePlankRightSec: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.sidePlankSec.min)
+    .max(BODY_CHECKIN_LIMITS.sidePlankSec.max)
+    .optional(),
+  conditioningScore: z
+    .number()
+    .finite()
+    .min(BODY_CHECKIN_LIMITS.conditioningScore.min)
+    .max(BODY_CHECKIN_LIMITS.conditioningScore.max)
+    .optional(),
   conditioningLabel: z.string().max(80).optional(),
   deepSquatPass: z.boolean().optional(),
   straightLegRaisePass: z.boolean().optional(),
@@ -316,6 +372,8 @@ export const RELATIVE_STRENGTH_LIFT_ORDER: readonly LiftKey[] = [
   'ohp',
 ];
 
+export type WeightTrendMethod = 'two_week_avg' | 'fallback_estimate' | 'none';
+
 export interface WeightTrendSummary {
   latestWeightKg: number;
   latestWeightDateISO: string | null;
@@ -324,6 +382,7 @@ export interface WeightTrendSummary {
   weeklyChangeKg: number | null;
   weeklyChangePct: number | null;
   hasTrendData: boolean;
+  trendMethod: WeightTrendMethod;
   recent7dCount: number;
   daysSinceLastCheckIn: number | null;
   lastCheckInDateISO: string | null;
@@ -535,9 +594,13 @@ function classifyExercisePushPull(
   exerciseId: string,
   exerciseName: string,
   liftKey?: LiftKey,
+  role?: WeightSessionLog['exercises'][number]['role'],
 ): 'push' | 'pull' | null {
+  if (role === 'primer') return null;
+
   const def = findExerciseById(exerciseId);
   if (def) {
+    if (def.role === 'primer') return null;
     if (def.primaryMuscles.includes('back')) return 'pull';
     if (
       def.primaryMuscles.includes('chest') ||
@@ -552,6 +615,9 @@ function classifyExercisePushPull(
   if (liftKey === 'bench' || liftKey === 'ohp') return 'push';
 
   const haystack = `${exerciseId} ${exerciseName}`.toLowerCase();
+  if (haystack.includes('leg') || haystack.includes('레그')) {
+    return null;
+  }
   if (
     haystack.includes('row') ||
     haystack.includes('pull') ||
@@ -645,6 +711,7 @@ export function calculateBodyMetricsSummary(
   let weeklyChangeKg: number | null = null;
   let weeklyChangePct: number | null = null;
   let hasTrendData = false;
+  let trendMethod: WeightTrendMethod = 'none';
 
   if (recent7dWeights.length > 0 && prev7dWeights.length > 0) {
     const currAvg = meanWeight(recent7dWeights);
@@ -654,24 +721,27 @@ export function calculateBodyMetricsSummary(
       weeklyChangeKg = round2(diff);
       weeklyChangePct = round2((diff / prevAvg) * 100);
       hasTrendData = true;
+      trendMethod = 'two_week_avg';
     }
   } else if (weightEntries.length >= 2) {
     const newest = weightEntries[weightEntries.length - 1]!;
-    const within28d = weightEntries.filter(
-      (entry) => newest.days - entry.days <= 28,
-    );
-    const oldest =
-      within28d.length >= 2
-        ? within28d[0]!
-        : weightEntries[weightEntries.length - 2]!;
-    const daysDiff = newest.days - oldest.days;
-    const olderKg = oldest.log.bodyCheckIn!.weightKg!;
-    const newerKg = newest.log.bodyCheckIn!.weightKg!;
-    if (daysDiff >= 1 && olderKg > 0) {
-      const ratePerWeekKg = ((newerKg - olderKg) / daysDiff) * 7;
-      weeklyChangeKg = round2(ratePerWeekKg);
-      weeklyChangePct = round2((ratePerWeekKg / olderKg) * 100);
-      hasTrendData = true;
+    if (referenceDays - newest.days <= 28) {
+      const within28d = weightEntries.filter(
+        (entry) => newest.days - entry.days <= 28,
+      );
+      const oldest = within28d[0];
+      if (oldest) {
+        const daysDiff = newest.days - oldest.days;
+        const olderKg = oldest.log.bodyCheckIn!.weightKg!;
+        const newerKg = newest.log.bodyCheckIn!.weightKg!;
+        if (daysDiff >= 3 && olderKg > 0) {
+          const ratePerWeekKg = ((newerKg - olderKg) / daysDiff) * 7;
+          weeklyChangeKg = round2(ratePerWeekKg);
+          weeklyChangePct = round2((ratePerWeekKg / olderKg) * 100);
+          hasTrendData = true;
+          trendMethod = 'fallback_estimate';
+        }
+      }
     }
   }
 
@@ -753,19 +823,27 @@ export function calculateBodyMetricsSummary(
   if (latestWaistEntry && heightCm > 0) {
     const waistCm = round1(latestWaistEntry.log.bodyCheckIn!.waistCm!);
     const rawRatio = latestWaistEntry.log.bodyCheckIn!.waistCm! / heightCm;
-    const status = classifyWhtr(rawRatio);
+    const displayRatio = round3(rawRatio);
+    const status = classifyWhtr(displayRatio);
     whtr = {
       waistCm,
-      ratio: round3(rawRatio),
+      ratio: displayRatio,
       status,
       statusLabel: WHTR_STATUS_LABELS[status],
       dateISO: latestWaistEntry.log.dateISO,
     };
   }
 
-  // 4. Relative strength & tiers
+  // 4. Relative strength & tiers (filter out weight logs after referenceDateISO)
+  const eligibleWeightLogs = weightLogs.filter((log) => {
+    try {
+      return parseIsoDateToUtcDays(log.dateISO) <= referenceDays;
+    } catch {
+      return false;
+    }
+  });
   const currentOneRm = extractCurrentLiftE1rms(
-    [...weightLogs],
+    eligibleWeightLogs,
     userProfile.baseOneRm,
   );
 
@@ -832,6 +910,7 @@ export function calculateBodyMetricsSummary(
         ex.exerciseId,
         ex.exerciseName,
         ex.liftKey,
+        ex.role,
       );
       if (movement === 'pull') {
         pullSets += completedCount;
@@ -1087,6 +1166,7 @@ export function calculateBodyMetricsSummary(
       weeklyChangeKg,
       weeklyChangePct,
       hasTrendData,
+      trendMethod,
       recent7dCount: recent7dWeights.length,
       daysSinceLastCheckIn,
       lastCheckInDateISO,

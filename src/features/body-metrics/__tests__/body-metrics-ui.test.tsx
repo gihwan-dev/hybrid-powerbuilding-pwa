@@ -124,11 +124,26 @@ describe('BodyCheckInSheet, TrainingGoalSheet, and Dashboard body metrics UI', (
       target: { value: '70' },
     });
     fireEvent.change(within(dialog).getByLabelText('사이드 플랭크 우 (초)'), {
-      target: { value: '63' },
+      target: { value: '50' },
     });
-    fireEvent.click(
-      within(dialog).getByRole('switch', { name: '딥스쿼트 자가 패스' }),
-    );
+
+    // M2: 3-state deep squat toggle (미측정 -> 보완 필요 -> 미측정 -> 통과)
+    const deepSquatGroup = within(dialog).getByRole('group', {
+      name: '딥스쿼트 자가 체크 선택',
+    });
+    fireEvent.click(within(deepSquatGroup).getByRole('button', { name: '보완 필요' }));
+    expect(
+      within(deepSquatGroup).getByRole('button', { name: '보완 필요' }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    // Clicking selected button again clears back to 미측정
+    fireEvent.click(within(deepSquatGroup).getByRole('button', { name: '보완 필요' }));
+    expect(
+      within(deepSquatGroup).getByRole('button', { name: '보완 필요' }),
+    ).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(within(deepSquatGroup).getByRole('button', { name: '통과' }));
+
+    // L3: Accordion headers show 입력됨 badge when values are filled
+    expect(within(dialog).getAllByText('입력됨')).toHaveLength(2);
 
     assertUiIntegrity(document.body);
 
@@ -138,17 +153,78 @@ describe('BodyCheckInSheet, TrainingGoalSheet, and Dashboard body metrics UI', (
       screen.queryByRole('dialog', { name: '오늘 신체 체크인' }),
     ).not.toBeInTheDocument();
 
-    // Dashboard reflects newly saved metrics
+    // Dashboard reflects newly saved metrics including RHR date (M5) and 15%+ plank asymmetry flag (L1)
     expect(screen.getByText('오늘 기록 완료')).toBeInTheDocument();
     expect(screen.getByText('0.500 (82cm)')).toBeInTheDocument();
     expect(screen.getByText('주의')).toBeInTheDocument();
     expect(screen.getByText('최대 NRS 7 (1일)')).toBeInTheDocument();
     expect(screen.getByText('부하 중단 권고')).toBeInTheDocument();
     expect(screen.getByText(/최신 57 bpm/)).toBeInTheDocument();
-    expect(screen.getByText(/사이드 플랭크 좌 70초 \/ 우 63초/)).toBeInTheDocument();
+    expect(screen.getAllByText('2026-12-26').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/사이드 플랭크 좌 70초 \/ 우 50초/)).toBeInTheDocument();
+    expect(screen.getByText('좌우 편차 15% 이상 주의')).toBeInTheDocument();
     expect(screen.getByText('딥스쿼트 통과')).toBeInTheDocument();
 
     assertUiIntegrity(container);
+  });
+
+  it('validates out-of-range numeric inputs inline, blocks empty check-in after clearing weight (H3/L5), and renders single-side plank + fallback trend copy (M1/M6/L1)', () => {
+    // Seed 24-day-apart weights with -0.03kg/wk rate to exercise fallback copy (M1) and -0.0 normalization (M6)
+    useWorkoutStore.getState().saveBodyCheckIn({
+      dateISO: '2026-12-01',
+      bodyCheckIn: { weightKg: 65.0 },
+    });
+    useWorkoutStore.getState().saveBodyCheckIn({
+      dateISO: '2026-12-25',
+      bodyCheckIn: { weightKg: 64.9 },
+      functionalCheck: { sidePlankLeftSec: 75 },
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '대시보드' }));
+
+    // M1 fallback copy, M6 -0.0 normalization, and L1 single-side plank display
+    expect(
+      screen.getByText('최근 기록 기준 추정 주당 0.0kg 변화하고 있어요'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('사이드 플랭크 좌 75초')).toBeInTheDocument();
+    expect(screen.queryByText(/-0\.0kg/)).not.toBeInTheDocument();
+
+    // Open BodyCheckInSheet on today (2026-12-26)
+    fireEvent.click(screen.getByRole('button', { name: '오늘 신체 체크인' }));
+    const dialog = screen.getByRole('dialog', { name: '오늘 신체 체크인' });
+
+    // H3: Out-of-range weight (999kg) blocks save and shows inline role="alert"
+    fireEvent.change(within(dialog).getByLabelText('오늘 체중 (kg)'), {
+      target: { value: '999' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '오늘 체크인 저장' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      '체중은 20~300kg 범위로 입력해 주세요.',
+    );
+    expect(screen.getByRole('dialog', { name: '오늘 신체 체크인' })).toBeInTheDocument();
+
+    // L5 + H3: Clear weight with 비우기 button and try to save with nothing entered -> blocked
+    fireEvent.click(within(dialog).getByRole('button', { name: '체중 입력 비우기' }));
+    expect(within(dialog).getByLabelText('오늘 체중 (kg)')).toHaveValue(null);
+    fireEvent.click(within(dialog).getByRole('button', { name: '오늘 체크인 저장' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      '체중이나 관절 상태 등 1개 이상 입력해 주세요',
+    );
+    expect(screen.getByRole('dialog', { name: '오늘 신체 체크인' })).toBeInTheDocument();
+
+    // Pain-only check-in succeeds cleanly without saving fake weight
+    fireEvent.click(within(dialog).getByRole('button', { name: '허리' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '오늘 체크인 저장' }));
+    expect(
+      screen.queryByRole('dialog', { name: '오늘 신체 체크인' }),
+    ).not.toBeInTheDocument();
+    expect(useWorkoutStore.getState().bodyCheckInLogs['2026-12-26']?.bodyCheckIn).toBeUndefined();
+    expect(useWorkoutStore.getState().bodyCheckInLogs['2026-12-26']?.jointPain).toEqual([
+      { area: 'lower_back', score: 2 },
+    ]);
+
+    assertUiIntegrity(document.body);
   });
 
   it('updates TrainingGoalProfile via TrainingGoalSheet with 2-muscle cap and updates Dashboard and Today/Coach entry points', () => {

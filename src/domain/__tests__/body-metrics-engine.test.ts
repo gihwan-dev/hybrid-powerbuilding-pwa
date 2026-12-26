@@ -127,9 +127,53 @@ describe('body-metrics deterministic engine', () => {
     });
 
     expect(twoWeekSummary.weightTrend.hasTrendData).toBe(true);
+    expect(twoWeekSummary.weightTrend.trendMethod).toBe('two_week_avg');
     expect(twoWeekSummary.weightTrend.sevenDayAvgKg).toBe(64.64);
     expect(twoWeekSummary.weightTrend.weeklyChangeKg).toBe(0.64);
     expect(twoWeekSummary.weightTrend.weeklyChangePct).toBe(1);
+  });
+
+  it('prevents 1-day/2-day 7x weight extrapolation, activates fallback_estimate at >=3 days within 28d, and disables stale >28d trends (M1)', () => {
+    // 1-day gap -> disabled
+    const oneDayGap = calculateBodyMetricsSummary({
+      referenceDateISO: '2026-12-26',
+      userProfile: DEFAULT_USER_PROFILE,
+      bodyCheckInLogs: {
+        '2026-12-25': makeCheckIn('2026-12-25', { bodyCheckIn: { weightKg: 65.0 } }),
+        '2026-12-26': makeCheckIn('2026-12-26', { bodyCheckIn: { weightKg: 66.0 } }),
+      },
+      weightLogs: [],
+    });
+    expect(oneDayGap.weightTrend.hasTrendData).toBe(false);
+    expect(oneDayGap.weightTrend.trendMethod).toBe('none');
+    expect(oneDayGap.weightTrend.weeklyChangeKg).toBeNull();
+
+    // 3-day gap within 28 days -> fallback_estimate
+    const threeDayGap = calculateBodyMetricsSummary({
+      referenceDateISO: '2026-12-26',
+      userProfile: DEFAULT_USER_PROFILE,
+      bodyCheckInLogs: {
+        '2026-12-23': makeCheckIn('2026-12-23', { bodyCheckIn: { weightKg: 65.0 } }),
+        '2026-12-26': makeCheckIn('2026-12-26', { bodyCheckIn: { weightKg: 65.3 } }),
+      },
+      weightLogs: [],
+    });
+    expect(threeDayGap.weightTrend.hasTrendData).toBe(true);
+    expect(threeDayGap.weightTrend.trendMethod).toBe('fallback_estimate');
+    expect(threeDayGap.weightTrend.weeklyChangeKg).toBe(0.7);
+
+    // Latest weight log older than 28 days -> disabled
+    const staleLogs = calculateBodyMetricsSummary({
+      referenceDateISO: '2026-12-26',
+      userProfile: DEFAULT_USER_PROFILE,
+      bodyCheckInLogs: {
+        '2026-11-10': makeCheckIn('2026-11-10', { bodyCheckIn: { weightKg: 64.0 } }),
+        '2026-11-20': makeCheckIn('2026-11-20', { bodyCheckIn: { weightKg: 65.0 } }),
+      },
+      weightLogs: [],
+    });
+    expect(staleLogs.weightTrend.hasTrendData).toBe(false);
+    expect(staleLogs.weightTrend.trendMethod).toBe('none');
   });
 
   it('classifies WHtR boundaries accurately at 0.499, 0.50, 0.519, and 0.52', () => {
@@ -159,6 +203,52 @@ describe('body-metrics deterministic engine', () => {
       });
       expect(summary.whtr.status).toBe(item.expected);
     }
+
+    // M6: 81.94 / 164 = 0.49963... rounds to displayed 0.500 -> must classify consistently as caution
+    const roundedBoundary = calculateBodyMetricsSummary({
+      referenceDateISO: '2026-12-26',
+      userProfile: { ...DEFAULT_USER_PROFILE, heightCm: 164 },
+      bodyCheckInLogs: {
+        '2026-12-26': makeCheckIn('2026-12-26', {
+          bodyCheckIn: { waistCm: 81.94 },
+        }),
+      },
+      weightLogs: [],
+    });
+    expect(roundedBoundary.whtr.ratio).toBe(0.5);
+    expect(roundedBoundary.whtr.status).toBe('caution');
+  });
+
+  it('filters out future weightLogs beyond referenceDateISO before computing relative strength (M5)', () => {
+    const futureLog: WeightSessionLog = {
+      id: 'future_pr',
+      dateISO: '2026-12-30',
+      dayKey: 'wed',
+      cycleWeek: 4,
+      title: '하체 A',
+      exercises: [
+        {
+          exerciseId: 'squat_top',
+          exerciseName: '백 스쿼트 (탑세트)',
+          role: 'top',
+          liftKey: 'squat',
+          usedAlternative: false,
+          sets: [
+            { setNumber: 1, weightKg: 180, actualReps: 3, rir: 0, completed: true, e1rmKg: 198 },
+          ],
+        },
+      ],
+    };
+
+    const summary = calculateBodyMetricsSummary({
+      referenceDateISO: '2026-12-26',
+      userProfile: DEFAULT_USER_PROFILE,
+      bodyCheckInLogs: {},
+      weightLogs: [futureLog],
+    });
+
+    // Must still use baseOneRm squat (140kg), not future 198kg
+    expect(summary.relativeStrength.squat.oneRmKg).toBe(140);
   });
 
   it('computes relative strength tiers for male and female benchmarks and lift ratios', () => {
@@ -405,5 +495,70 @@ describe('body-metrics deterministic engine', () => {
     expect(summary.functionalCheck.straightLegRaisePass).toBe(false);
     expect(summary.functionalCheck.conditioningScore).toBe(42);
     expect(summary.functionalCheck.conditioningLabel).toBe('버피 3분');
+  });
+
+  it('excludes primer sets (speed_bench) and leg press exercises from upper-body push set counts (L2)', () => {
+    const weightLogs: WeightSessionLog[] = [
+      {
+        id: 'primer_and_leg_press',
+        dateISO: '2026-12-25',
+        dayKey: 'fri',
+        cycleWeek: 4,
+        title: '혼합 세션',
+        exercises: [
+          {
+            exerciseId: 'speed_bench',
+            exerciseName: '스피드 벤치프레스',
+            role: 'primer',
+            liftKey: 'bench',
+            usedAlternative: false,
+            sets: [1, 2, 3, 4].map((setNumber) => ({
+              setNumber,
+              weightKg: 57.5,
+              actualReps: 3,
+              rir: null,
+              completed: true,
+            })),
+          },
+          {
+            exerciseId: 'custom_leg_press',
+            exerciseName: '원레그 레그프레스',
+            role: 'accessory',
+            usedAlternative: false,
+            sets: [1, 2, 3].map((setNumber) => ({
+              setNumber,
+              weightKg: 70,
+              actualReps: 8,
+              rir: 2,
+              completed: true,
+            })),
+          },
+          {
+            exerciseId: 'pendlay_row',
+            exerciseName: '펜들레이 로우',
+            role: 'accessory',
+            usedAlternative: false,
+            sets: [1, 2, 3].map((setNumber) => ({
+              setNumber,
+              weightKg: 70,
+              actualReps: 6,
+              rir: 2,
+              completed: true,
+            })),
+          },
+        ],
+      },
+    ];
+
+    const summary = calculateBodyMetricsSummary({
+      referenceDateISO: '2026-12-26',
+      userProfile: DEFAULT_USER_PROFILE,
+      bodyCheckInLogs: {},
+      weightLogs,
+    });
+
+    expect(summary.pushPullBalance.pushSets).toBe(0);
+    expect(summary.pushPullBalance.pullSets).toBe(3);
+    expect(summary.pushPullBalance.status).toBe('pull_only');
   });
 });

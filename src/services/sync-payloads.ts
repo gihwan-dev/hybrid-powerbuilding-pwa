@@ -265,6 +265,13 @@ export function buildDailySyncLogPayload(
   };
 }
 
+function formatLocalIsoDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 /**
  * Builds an explicitly whitelisted profile snapshot for state/profile.<deviceId>.json.
  * Never includes GitHub PAT, sync credentials, or personal API keys.
@@ -273,6 +280,7 @@ export function buildProfileSnapshotPayload(
   state: PersistedAppState,
   deviceId: string,
   nowIso: string = new Date().toISOString(),
+  referenceDateISO?: string,
 ): ProfileSnapshotFile {
   const program = getProgram(state.programId);
   const defaultWeekLayout = getDefaultWeekFor(program, {
@@ -282,13 +290,17 @@ export function buildProfileSnapshotPayload(
     state.weightLogs,
     state.userProfile.baseOneRm,
   );
-  const candidateDate = nowIso.slice(0, 10);
-  const referenceDateISO = IsoDateSchema.safeParse(candidateDate).success
-    ? candidateDate
-    : new Date().toISOString().slice(0, 10);
+  const parsedNow = new Date(nowIso);
+  const fallbackLocalDate = Number.isNaN(parsedNow.getTime())
+    ? formatLocalIsoDate(new Date())
+    : formatLocalIsoDate(parsedNow);
+  const resolvedReferenceDateISO =
+    referenceDateISO && IsoDateSchema.safeParse(referenceDateISO).success
+      ? referenceDateISO
+      : fallbackLocalDate;
 
   const summary = calculateBodyMetricsSummary({
-    referenceDateISO,
+    referenceDateISO: resolvedReferenceDateISO,
     userProfile: state.userProfile,
     trainingGoal: state.trainingGoal,
     bodyCheckInLogs: state.bodyCheckInLogs,

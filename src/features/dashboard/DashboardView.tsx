@@ -1,5 +1,5 @@
 import { Settings } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   BottomSheet,
   SegmentedTabs,
@@ -70,13 +70,17 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
   const todayISO = getLocalTodayIso();
   const mondayISO = getMondayIsoDate(todayISO);
 
-  const bodyMetrics = calculateBodyMetricsSummary({
-    referenceDateISO: todayISO,
-    userProfile,
-    trainingGoal,
-    bodyCheckInLogs,
-    weightLogs,
-  });
+  const bodyMetrics = useMemo(
+    () =>
+      calculateBodyMetricsSummary({
+        referenceDateISO: todayISO,
+        userProfile,
+        trainingGoal,
+        bodyCheckInLogs,
+        weightLogs,
+      }),
+    [todayISO, userProfile, trainingGoal, bodyCheckInLogs, weightLogs],
+  );
 
   const program = getProgram(programId);
   const weekLayout = resolveWeekLayout(program, mondayISO, {

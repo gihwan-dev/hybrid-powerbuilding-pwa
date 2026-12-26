@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_TRAINING_GOAL_PROFILE } from '../../domain/body-metrics';
 import { DEFAULT_USER_PROFILE } from '../../domain/routine-model-a';
 import {
@@ -53,6 +53,17 @@ const SAMPLE_CONFIG: GitHubSyncConfig = {
 };
 
 describe('body check-in migration, store syncing, payloads, and PAT isolation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // Saturday, 2026-12-26 10:00 local time
+    vi.setSystemTime(new Date(2026, 11, 26, 10, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   it('migrates legacy state lacking trainingGoal and bodyCheckInLogs with schemaVersion 1', () => {
     const legacyState = {
       schemaVersion: 1,
@@ -136,6 +147,59 @@ describe('body check-in migration, store syncing, payloads, and PAT isolation', 
       bodyCheckIn: { weightKg: 65.1 },
     });
     expect(store.getState().userProfile.weightKg).toBe(66.4);
+
+    // H2: Partial update on same date preserves existing bodyCheckIn, readiness, jointPain, functionalCheck
+    store.getState().saveBodyCheckIn({
+      dateISO: '2026-12-26',
+      jointPain: [{ area: 'shoulder', score: 2 }],
+    });
+    const mergedLog = store.getState().bodyCheckInLogs['2026-12-26'];
+    expect(mergedLog?.bodyCheckIn?.weightKg).toBe(66.4);
+    expect(mergedLog?.bodyCheckIn?.waistCm).toBe(79.5);
+    expect(mergedLog?.readiness?.sleepHours).toBe(7.5);
+    expect(mergedLog?.functionalCheck?.deepSquatPass).toBe(true);
+    expect(mergedLog?.jointPain.map((p) => p.area).sort()).toEqual([
+      'knee',
+      'shoulder',
+    ]);
+
+    // H2: Deleting weight on today with replace: true reverts userProfile.weightKg to previous latest check-in (2026-12-20 -> 65.1)
+    store.getState().saveBodyCheckIn({
+      dateISO: '2026-12-26',
+      replace: true,
+      jointPain: [{ area: 'knee', score: 4 }],
+    });
+    expect(store.getState().bodyCheckInLogs['2026-12-26']?.bodyCheckIn).toBeUndefined();
+    expect(store.getState().userProfile.weightKg).toBe(65.1);
+
+    // H2: Past backfill on clean state does NOT overwrite initial userProfile weight
+    const freshStore = createWorkoutStore(createMemoryStorage());
+    freshStore.getState().resetToLiveCleanState();
+    freshStore.getState().updateUserProfile({ weightKg: 68.0, bodyFatPct: 16.0 });
+    freshStore.getState().saveBodyCheckIn({
+      dateISO: '2026-12-20',
+      bodyCheckIn: { weightKg: 64.0, bodyFatPct: 14.0 },
+    });
+    expect(freshStore.getState().userProfile.weightKg).toBe(68.0);
+    expect(freshStore.getState().userProfile.bodyFatPct).toBe(16.0);
+
+    // H3: Store sanitizers enforce unified BODY_CHECKIN_LIMITS
+    freshStore.getState().saveBodyCheckIn({
+      dateISO: '2026-12-26',
+      replace: true,
+      bodyCheckIn: {
+        weightKg: 15, // below 20
+        waistCm: 250, // above 200
+        bodyFatPct: 2, // below 3
+        skeletalMuscleKg: 5, // below 10
+        restingHrBpm: 220, // above 180
+      },
+      functionalCheck: {
+        sidePlankLeftSec: 900, // above 600
+      },
+    });
+    expect(freshStore.getState().bodyCheckInLogs['2026-12-26']?.bodyCheckIn).toBeUndefined();
+    expect(freshStore.getState().bodyCheckInLogs['2026-12-26']?.functionalCheck).toBeUndefined();
 
     // Update trainingGoal -> caps focusMuscles at 2 and marks profileDirty
     store.getState().markProfileSynced();
@@ -272,5 +336,79 @@ describe('body check-in migration, store syncing, payloads, and PAT isolation', 
     expect(pushResult.pushedProfile).toBe(true);
     expect(store.getState().syncMeta.pendingLogDates).toEqual([]);
     expect(store.getState().syncMeta.profileDirty).toBe(false);
+  });
+
+  it('includes KST 07:30 morning check-in in latestBodyMetricsSummary when UTC date is still the previous day (H1)', async () => {
+    const storage = createMemoryStorage();
+    saveGitHubSyncConfig(SAMPLE_CONFIG, storage);
+    const deviceId = getOrCreateDeviceId(storage);
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    // 2026-12-25T22:30:00.000Z is 2026-12-26 07:30 KST (UTC date = 2026-12-25, local KST date = 2026-12-26)
+    const utcMorningIso = '2026-12-25T22:30:00.000Z';
+    const localMorningDateISO = '2026-12-26';
+
+    store.getState().saveBodyCheckIn({
+      dateISO: localMorningDateISO,
+      bodyCheckIn: {
+        weightKg: 64.8,
+        waistCm: 79.0,
+        measuredFasted: true,
+      },
+      jointPain: [{ area: 'knee', score: 3 }],
+    });
+
+    const profilePayload = buildProfileSnapshotPayload(
+      store.getState(),
+      deviceId,
+      utcMorningIso,
+      localMorningDateISO,
+    );
+
+    expect(ProfileSnapshotFileSchema.safeParse(profilePayload).success).toBe(true);
+    expect(profilePayload.latestBodyMetricsSummary.asOfDateISO).toBe('2026-12-26');
+    expect(profilePayload.latestBodyMetricsSummary.latestWeightKg).toBe(64.8);
+    expect(profilePayload.latestBodyMetricsSummary.waistCm).toBe(79);
+    expect(profilePayload.latestBodyMetricsSummary.jointPain14d.maxScore).toBe(3);
+
+    // Verify syncManager passes local todayISO into buildProfileSnapshotPayload
+    const capturedPayloads: Array<{ path: string; payload: unknown }> = [];
+    const manager = createSyncManager({
+      store,
+      storage,
+      nowMs: () => Date.UTC(2026, 11, 25, 22, 30, 0),
+      isOnline: () => true,
+      onSyncingChange: () => {},
+      client: {
+        testConnection: vi.fn(),
+        readJsonFile: vi.fn(),
+        writeJsonFile: vi.fn().mockImplementation(async (_cfg, path, payload) => {
+          capturedPayloads.push({ path, payload });
+          return { sha: 'sha_ok', attempts: 1 };
+        }),
+        readAiPlan: vi.fn().mockResolvedValue({ status: 'not_found', plan: null }),
+        readAiCoachReport: vi
+          .fn()
+          .mockResolvedValue({ status: 'not_found', report: null }),
+      },
+    });
+
+    const pushResult = await manager.pushPendingChanges();
+    expect(pushResult.ok).toBe(true);
+    const profileWrite = capturedPayloads.find((item) =>
+      item.path.startsWith('state/profile.'),
+    );
+    expect(profileWrite).toBeDefined();
+    const parsedProfile = ProfileSnapshotFileSchema.parse(profileWrite!.payload);
+    // In KST (UTC+9), Date.UTC(2026, 11, 25, 22, 30, 0) has local date 2026-12-26;
+    // verify asOfDateISO matches local date of that instant regardless of host TZ.
+    const expectedLocalDate = (() => {
+      const d = new Date(Date.UTC(2026, 11, 25, 22, 30, 0));
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    })();
+    expect(parsedProfile.latestBodyMetricsSummary.asOfDateISO).toBe(
+      expectedLocalDate,
+    );
   });
 });

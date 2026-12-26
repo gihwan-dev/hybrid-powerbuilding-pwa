@@ -36,13 +36,17 @@ function formatDaysAgo(days: number | null): string {
 }
 
 function formatSignedPct(value: number): string {
-  const sign = value > 0 ? '+' : '';
-  return `${sign}${value.toFixed(2)}%`;
+  const rounded = Number(value.toFixed(2));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  const sign = normalized > 0 ? '+' : '';
+  return `${sign}${normalized.toFixed(2)}%`;
 }
 
 function formatSignedNumber(value: number, unit: string): string {
-  const sign = value > 0 ? '+' : '';
-  return `${sign}${value.toFixed(1)}${unit}`;
+  const rounded = Number(value.toFixed(1));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  const sign = normalized > 0 ? '+' : '';
+  return `${sign}${normalized.toFixed(1)}${unit}`;
 }
 
 export function BodyMetricsDashboardSection({
@@ -125,7 +129,8 @@ export function BodyMetricsDashboardSection({
           </h2>
           {weightTrend.hasTrendData && weightTrend.weeklyChangePct !== null ? (
             <span className="inline-flex shrink-0 items-center rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA] tabular-nums">
-              주간 {formatSignedPct(weightTrend.weeklyChangePct)}
+              {weightTrend.trendMethod === 'two_week_avg' ? '주간 ' : '추정 '}
+              {formatSignedPct(weightTrend.weeklyChangePct)}
             </span>
           ) : (
             <span className="inline-flex shrink-0 items-center rounded-full bg-[#F2F4F6] px-3 py-1 text-[12px] font-semibold text-[#6B7684]">
@@ -140,8 +145,10 @@ export function BodyMetricsDashboardSection({
           </p>
           <p className="text-[13px] leading-relaxed text-[#4E5968] tabular-nums">
             {weightTrend.hasTrendData && weightTrend.weeklyChangeKg !== null
-              ? `7일 이동평균 기준 주당 ${formatSignedNumber(weightTrend.weeklyChangeKg, 'kg')} 변화하고 있어요`
-              : '체중을 2일 이상 남기면 7일 평균과 주간 변화율을 계산해요'}
+              ? weightTrend.trendMethod === 'two_week_avg'
+                ? `7일 이동평균 기준 주당 ${formatSignedNumber(weightTrend.weeklyChangeKg, 'kg')} 변화하고 있어요`
+                : `최근 기록 기준 추정 주당 ${formatSignedNumber(weightTrend.weeklyChangeKg, 'kg')} 변화하고 있어요`
+              : '체중을 3일 이상 간격으로 남기면 주간 변화율을 계산해요'}
           </p>
         </div>
 
@@ -409,11 +416,18 @@ export function BodyMetricsDashboardSection({
                       안정시 심박수 (RHR)
                     </span>
                   </div>
-                  {restingHr.isElevated ? (
-                    <span className="inline-flex items-center rounded-full bg-[#FFF5E6] px-2.5 py-0.5 text-[12px] font-bold text-[#B45309]">
-                      +5 bpm 이상 주의
-                    </span>
-                  ) : null}
+                  <div className="flex items-center gap-1.5">
+                    {restingHr.isElevated ? (
+                      <span className="inline-flex items-center rounded-full bg-[#FFF5E6] px-2.5 py-0.5 text-[12px] font-bold text-[#B45309]">
+                        +5 bpm 이상 주의
+                      </span>
+                    ) : null}
+                    {restingHr.latestDateISO ? (
+                      <span className="text-[12px] font-semibold text-[#6B7684]">
+                        {restingHr.latestDateISO}
+                      </span>
+                    ) : null}
+                  </div>
                 </div>
                 <p className="text-[14px] font-semibold text-[#191F28]">
                   최신 {restingHr.latestBpm} bpm
@@ -435,15 +449,27 @@ export function BodyMetricsDashboardSection({
                   </span>
                 </div>
 
-                {functionalCheck.sidePlankLeftSec !== null &&
+                {functionalCheck.sidePlankLeftSec !== null ||
                 functionalCheck.sidePlankRightSec !== null ? (
-                  <p className="text-[13px] font-semibold text-[#191F28]">
-                    사이드 플랭크 좌 {functionalCheck.sidePlankLeftSec}초 / 우{' '}
-                    {functionalCheck.sidePlankRightSec}초
-                    {functionalCheck.sidePlankAsymmetryPct !== null
-                      ? ` (편차 ${functionalCheck.sidePlankAsymmetryPct.toFixed(1)}%)`
-                      : ''}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-[13px] font-semibold text-[#191F28]">
+                      {functionalCheck.sidePlankLeftSec !== null &&
+                      functionalCheck.sidePlankRightSec !== null
+                        ? `사이드 플랭크 좌 ${functionalCheck.sidePlankLeftSec}초 / 우 ${functionalCheck.sidePlankRightSec}초${
+                            functionalCheck.sidePlankAsymmetryPct !== null
+                              ? ` (편차 ${functionalCheck.sidePlankAsymmetryPct.toFixed(1)}%)`
+                              : ''
+                          }`
+                        : functionalCheck.sidePlankLeftSec !== null
+                          ? `사이드 플랭크 좌 ${functionalCheck.sidePlankLeftSec}초`
+                          : `사이드 플랭크 우 ${functionalCheck.sidePlankRightSec}초`}
+                    </p>
+                    {functionalCheck.sidePlankAsymmetryFlag ? (
+                      <span className="inline-flex items-center rounded-full bg-[#FFF5E6] px-2.5 py-0.5 text-[11px] font-bold text-[#B45309]">
+                        좌우 편차 15% 이상 주의
+                      </span>
+                    ) : null}
+                  </div>
                 ) : null}
 
                 {functionalCheck.conditioningScore !== null ? (

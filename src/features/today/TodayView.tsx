@@ -541,7 +541,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
 
       <section
         aria-label="신체 체크인 및 목적 빠른 실행"
-        className="flex items-center gap-2"
+        className="flex flex-wrap items-center gap-2"
       >
         <button
           type="button"
@@ -549,14 +549,14 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
             triggerTapHaptic();
             setIsBodyCheckInOpen(true);
           }}
-          className="inline-flex min-h-12 min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-[16px] bg-white px-4 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          className="inline-flex min-h-12 min-w-[168px] flex-1 cursor-pointer items-center justify-between gap-2 rounded-[16px] bg-white px-3.5 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
         >
-          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
             <Scale
               className="h-4 w-4 shrink-0 text-[#1B64DA]"
               aria-hidden="true"
             />
-            <span>신체 체크인</span>
+            <span className="truncate">신체 체크인</span>
           </span>
           <span
             className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-bold ${
@@ -575,13 +575,15 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
             triggerTapHaptic();
             setIsGoalSheetOpen(true);
           }}
-          className="inline-flex min-h-12 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[16px] bg-white px-3.5 text-[13px] font-bold text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          className="inline-flex min-h-12 max-w-full min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-[16px] bg-white px-3 text-[13px] font-bold text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
         >
           <Target
             className="h-4 w-4 shrink-0 text-[#1B64DA]"
             aria-hidden="true"
           />
-          <span>{TRAINING_GOAL_META[trainingGoal.primary].label}</span>
+          <span className="truncate">
+            {TRAINING_GOAL_META[trainingGoal.primary].label}
+          </span>
         </button>
       </section>
 

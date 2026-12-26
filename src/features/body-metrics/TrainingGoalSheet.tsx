@@ -29,22 +29,23 @@ export interface TrainingGoalSheetProps {
 const BENCHMARK_SEX_OPTIONS: readonly BenchmarkSex[] = ['male', 'female'];
 
 export function TrainingGoalSheet({ open, onClose }: TrainingGoalSheetProps) {
-  const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
   const updateTrainingGoal = useWorkoutStore((s) => s.updateTrainingGoal);
 
   const { triggerTapHaptic } = useSoundHaptics();
 
   const [primary, setPrimary] = useState<TrainingGoalPrimary>(
-    trainingGoal.primary,
+    () => useWorkoutStore.getState().trainingGoal.primary,
   );
   const [focusMuscles, setFocusMuscles] = useState<MuscleGroupId[]>(
-    trainingGoal.focusMuscles,
+    () => [...useWorkoutStore.getState().trainingGoal.focusMuscles],
   );
   const [sexForBenchmarks, setSexForBenchmarks] = useState<BenchmarkSex>(
-    trainingGoal.sexForBenchmarks,
+    () => useWorkoutStore.getState().trainingGoal.sexForBenchmarks,
   );
   const [preferredBlockWeeks, setPreferredBlockWeeks] =
-    useState<PreferredBlockWeeks>(trainingGoal.preferredBlockWeeks);
+    useState<PreferredBlockWeeks>(
+      () => useWorkoutStore.getState().trainingGoal.preferredBlockWeeks,
+    );
 
   useEffect(() => {
     if (!open) return;

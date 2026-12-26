@@ -354,6 +354,7 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
             latestState,
             deviceId,
             nowIso,
+            todayISO,
           );
           const profilePath = buildProfileSnapshotPath(deviceId);
           await client.writeJsonFile(
