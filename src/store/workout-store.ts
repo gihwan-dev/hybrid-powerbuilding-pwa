@@ -638,6 +638,7 @@ function closeActiveCycleToHistory(
     endDateISO,
     plannedWeeks: activeCycle.plannedWeeks,
     completedWeeks,
+    ...(activeCycle.proposalId ? { proposalId: activeCycle.proposalId } : {}),
     ...(trimmedNote ? { summaryNote: trimmedNote } : {}),
   };
 }
@@ -1279,18 +1280,20 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             return null;
           }
 
-          const shouldTrim =
-            options?.applyCnsTrim ?? state.pendingCnsTrimForDay === dayKey;
-          let finalPrescribed = shouldTrim
-            ? applyHighCnsTrim(prescribed)
-            : prescribed;
-
+          let finalPrescribed = prescribed;
           if (state.activeCycle) {
             finalPrescribed = applyMesocycleToSession(
               finalPrescribed,
               state.activeCycle,
               dateISO,
             ).session;
+          }
+
+          const shouldTrim =
+            (options?.applyCnsTrim ?? state.pendingCnsTrimForDay === dayKey) &&
+            !finalPrescribed.isDeloadWeek;
+          if (shouldTrim) {
+            finalPrescribed = applyHighCnsTrim(finalPrescribed);
           }
 
           const lookupTemplateId =
@@ -1338,6 +1341,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             buildActiveExerciseFromPrescribed,
           );
 
+          const resolvedCycleWeek: CycleWeek = finalPrescribed.isDeloadWeek
+            ? 6
+            : effectiveCycleWeek;
+
           const activeSession: ActiveWorkoutSession = {
             id: createSessionId('session'),
             dayKey,
@@ -1347,7 +1354,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             dateISO,
             title: finalPrescribed.title,
             startedAtMs: Date.now(),
-            cycleWeek: state.currentCycleWeek,
+            cycleWeek: resolvedCycleWeek,
             cnsTrimApplied: finalPrescribed.cnsTrimApplied,
             exercises: activeExercises,
             checkedWarmupSteps: {},
@@ -1710,15 +1717,15 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             baseOneRm: state.userProfile.baseOneRm,
             preferAlternatives: nextPreferAlternatives,
           });
-          if (session.cnsTrimApplied) {
-            prescribed = applyHighCnsTrim(prescribed);
-          }
           if (state.activeCycle) {
             prescribed = applyMesocycleToSession(
               prescribed,
               state.activeCycle,
               session.dateISO,
             ).session;
+          }
+          if (session.cnsTrimApplied && !prescribed.isDeloadWeek) {
+            prescribed = applyHighCnsTrim(prescribed);
           }
 
           const matchedPrescribed = prescribed.exercises.find(

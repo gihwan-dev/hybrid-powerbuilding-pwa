@@ -104,12 +104,19 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
         dismissedCycleProposalIds,
         activeCycle,
         todayISO,
+        cycleHistory,
       )
     ) {
       return null;
     }
     return proposal ?? null;
-  }, [aiCoachReport, dismissedCycleProposalIds, activeCycle, todayISO]);
+  }, [
+    aiCoachReport,
+    dismissedCycleProposalIds,
+    activeCycle,
+    todayISO,
+    cycleHistory,
+  ]);
 
   const handleAcceptProposal = (
     chosenPhase?: CyclePhaseId,
@@ -338,6 +345,7 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
 
       {activeProposal ? (
         <CycleProposalCard
+          key={activeProposal.proposalId}
           proposal={activeProposal}
           onAccept={handleAcceptProposal}
           onDismiss={handleDismissProposal}

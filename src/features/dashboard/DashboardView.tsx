@@ -104,16 +104,27 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
         }
       : undefined;
 
+  const isVolumeDeload = activeCycleProgress
+    ? activeCycleProgress.isDeloadWeek
+    : currentCycleWeek === 6;
+  const effectiveCycleWeekForCns = activeCycle
+    ? isVolumeDeload
+      ? 6
+      : currentCycleWeek === 6
+        ? 1
+        : currentCycleWeek
+    : currentCycleWeek;
+
   const forecast = build12WeekForecast({
     weightLogs,
     baseOneRm: userProfile.baseOneRm,
-    currentCycleWeek,
+    currentCycleWeek: effectiveCycleWeekForCns,
     bodyweightKg: bodyMetrics.weightTrend.effectiveBodyweightKg,
   });
 
   const cns = calculateCnsFatigue({
     referenceDateISO: todayISO,
-    cycleWeek: currentCycleWeek,
+    cycleWeek: effectiveCycleWeekForCns,
     weightLogs,
     f45Logs,
     recoveryLogs,
@@ -126,9 +137,6 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
     activeCyclePhase: activeCycle?.phase ?? null,
     isCycleDeloadWeek: activeCycleProgress?.isDeloadWeek ?? false,
   });
-  const isVolumeDeload = activeCycleProgress
-    ? activeCycleProgress.isDeloadWeek
-    : currentCycleWeek === 6;
 
   const activeSeries = forecast.series[selectedSeries];
 
@@ -250,6 +258,7 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
 
       <MesocycleTimeline
         currentCycleWeek={currentCycleWeek}
+        activeCycleProgress={activeCycleProgress}
         bodyweightKg={bodyMetrics.weightTrend.effectiveBodyweightKg}
         forecast={forecast}
       />

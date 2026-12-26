@@ -180,6 +180,9 @@ export interface PrescribedExercise {
   progressionTone: ProgressionTone;
   progressionReason: string;
   lastSessionSummary: string | null;
+  previousWeightKg?: number;
+  preMesocycleWeightKg?: number;
+  preMesocycleSets?: number;
   isDeloadAdjusted: boolean;
   mesocycleBadge?: string;
   mesocycleReason?: string;

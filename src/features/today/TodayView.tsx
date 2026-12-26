@@ -293,9 +293,20 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     ? hiitPlans[selectedDateISO]
     : undefined;
 
+  const activeCycleProgress = activeCycle
+    ? getMesocycleProgress(activeCycle, todayISO)
+    : null;
+  const effectiveCycleWeek =
+    activeCycle && currentCycleWeek === 6 ? 1 : currentCycleWeek;
+  const effectiveCycleWeekForCns = activeCycle
+    ? activeCycleProgress?.isDeloadWeek
+      ? 6
+      : effectiveCycleWeek
+    : currentCycleWeek;
+
   const cns = calculateCnsFatigue({
     referenceDateISO: todayISO,
-    cycleWeek: currentCycleWeek,
+    cycleWeek: effectiveCycleWeekForCns,
     weightLogs,
     f45Logs,
     recoveryLogs,
@@ -346,12 +357,6 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
       ? effectiveTemplate.title
       : dayDef.title;
 
-  const activeCycleProgress = activeCycle
-    ? getMesocycleProgress(activeCycle, selectedDateISO)
-    : null;
-  const effectiveCycleWeek =
-    activeCycle && currentCycleWeek === 6 ? 1 : currentCycleWeek;
-
   const basePrescribed: PrescribedSession = effectiveTemplate
     ? prescribeSession({
         dayKey: selectedDayKey,
@@ -371,32 +376,28 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         exercises: [],
       };
 
+  const mesocycleAppliedResult =
+    dayDef.kind === 'weight' && activeCycle
+      ? applyMesocycleToSession(basePrescribed, activeCycle, todayISO)
+      : null;
+  const mesocycleAdjustedPrescribed =
+    mesocycleAppliedResult?.session ?? basePrescribed;
+
   const isCnsTrimApplied =
     dayDef.kind === 'weight' &&
     cns.shouldSuggestBackoffTrim &&
-    !(activeCycleProgress?.isDeloadWeek ?? currentCycleWeek === 6) &&
+    !mesocycleAdjustedPrescribed.isDeloadWeek &&
     pendingCnsTrimForDay === selectedDayKey;
 
   const cnsAdjustedPrescribed = isCnsTrimApplied
-    ? applyHighCnsTrim(basePrescribed)
-    : basePrescribed;
-
-  const mesocycleAppliedResult =
-    dayDef.kind === 'weight' && activeCycle
-      ? applyMesocycleToSession(
-          cnsAdjustedPrescribed,
-          activeCycle,
-          selectedDateISO,
-        )
-      : null;
-  const mesocycleAdjustedPrescribed =
-    mesocycleAppliedResult?.session ?? cnsAdjustedPrescribed;
+    ? applyHighCnsTrim(mesocycleAdjustedPrescribed)
+    : mesocycleAdjustedPrescribed;
 
   const aiAppliedResult =
     isAiApplied && matchedAiOverride
-      ? applyAiSessionOverride(mesocycleAdjustedPrescribed, matchedAiOverride)
+      ? applyAiSessionOverride(cnsAdjustedPrescribed, matchedAiOverride)
       : null;
-  const prescribed = aiAppliedResult?.session ?? mesocycleAdjustedPrescribed;
+  const prescribed = aiAppliedResult?.session ?? cnsAdjustedPrescribed;
   const aiChangeHighlights = aiAppliedResult?.changeHighlights ?? [];
 
   const existingWeightLog = weightLogs.find(
@@ -826,7 +827,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
 
       {dayDef.kind === 'weight' &&
       cns.shouldSuggestBackoffTrim &&
-      !(activeCycleProgress?.isDeloadWeek ?? currentCycleWeek === 6) ? (
+      !mesocycleAdjustedPrescribed.isDeloadWeek ? (
         <section className="rounded-[20px] bg-[#FFF5E6] p-5 space-y-3">
           <p className="text-[14px] font-semibold leading-relaxed text-[#191F28]">
             피로도가 높아요. 백오프 1세트를 줄일까요?

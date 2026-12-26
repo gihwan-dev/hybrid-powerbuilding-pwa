@@ -9,9 +9,12 @@ import {
 } from '../github-sync-storage';
 import { createSyncManager } from '../sync-manager';
 import {
+  DailySyncLogFileSchema,
   ProfileSnapshotFileSchema,
+  buildDailySyncLogPayload,
   buildProfileSnapshotPayload,
 } from '../sync-payloads';
+import { prescribeSession } from '../../domain/progression-engine';
 import {
   CORRUPTED_BACKUP_KEY,
   STORAGE_KEY,
@@ -291,6 +294,108 @@ describe('mesocycle migration, store actions, history, profile sync payload, and
     expect(profileWrite).toBeDefined();
     expect(JSON.stringify(profileWrite!.payload)).not.toContain(
       SAMPLE_CONFIG.token,
+    );
+  });
+
+  it('records accurate deload cycleWeek on activeSession (H1), preserves proposalId in history (H3), guards CNS trim on deload (M3), and aligns daily sync isDeloadWeek (M5)', () => {
+    const storage = createMemoryStorage();
+    const deviceId = getOrCreateDeviceId(storage);
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    // H1 Case 1: legacy currentCycleWeek === 6 + activeCycle hypertrophy (non-deload) -> activeSession.cycleWeek !== 6
+    store.getState().setCycleWeek(6);
+    store.getState().startManualCycle('hypertrophy', 5);
+    store.getState().startWorkout('tue', { dateISO: '2026-12-22' });
+    expect(store.getState().activeSession?.cycleWeek).toBe(1);
+
+    // M5: daily sync payload reports isDeloadWeek: false during hypertrophy overload even when legacy week is 6
+    const overloadDaily = buildDailySyncLogPayload(
+      store.getState(),
+      '2026-12-22',
+      deviceId,
+      '2026-12-22T10:00:00Z',
+    );
+    expect(DailySyncLogFileSchema.safeParse(overloadDaily).success).toBe(true);
+    expect(overloadDaily.conditionSummary.isDeloadWeek).toBe(false);
+    store.getState().discardActiveWorkout();
+
+    // H1 Case 2 + M3: currentCycleWeek === 1 + resensitization_recovery (-10% deload)
+    store.getState().setCycleWeek(1);
+    store.getState().startManualCycle('resensitization_recovery', 2);
+    store.getState().togglePendingCnsTrim('tue');
+
+    // Start workout with CNS trim requested -> M3 guards CNS trim on deload week!
+    store.getState().startWorkout('tue', {
+      dateISO: '2026-12-23',
+      applyCnsTrim: true,
+    });
+    const recoverySession = store.getState().activeSession!;
+    expect(recoverySession.cycleWeek).toBe(6);
+    expect(recoverySession.cnsTrimApplied).toBe(false);
+    // bench_top is 80kg (-10% from 90kg); complete top set and finish session
+    expect(recoverySession.exercises[0]?.sets[0]?.weightKg).toBe(80);
+    store.getState().tapCompleteCurrentSet();
+    store.getState().confirmCurrentSetRir(3);
+    store.getState().finishWorkout();
+
+    // Saved WeightSessionLog has cycleWeek: 6 so next non-deload block ignores the -10% deload weight
+    const savedRecoveryLog = store.getState().weightLogs[0]!;
+    expect(savedRecoveryLog.cycleWeek).toBe(6);
+
+    // M5: daily sync payload reports isDeloadWeek: true during recovery cycle even when currentCycleWeek is 1
+    const recoveryDaily = buildDailySyncLogPayload(
+      store.getState(),
+      '2026-12-23',
+      deviceId,
+      '2026-12-23T10:00:00Z',
+    );
+    expect(recoveryDaily.conditionSummary.isDeloadWeek).toBe(true);
+
+    // Seed a prior normal session (90kg) before the deload -> next non-deload prescription must NOT drop to 80kg
+    const nextPrescribed = prescribeSession({
+      dayKey: 'tue',
+      cycleWeek: 1,
+      weightLogs: [
+        {
+          id: 'log_prior_normal',
+          dateISO: '2026-12-16',
+          dayKey: 'tue',
+          cycleWeek: 2,
+          title: '상체 A',
+          exercises: [
+            {
+              exerciseId: 'bench_top',
+              exerciseName: '벤치프레스 (탑세트)',
+              role: 'top',
+              liftKey: 'bench',
+              usedAlternative: false,
+              sets: [
+                {
+                  setNumber: 1,
+                  weightKg: 90,
+                  actualReps: 4,
+                  rir: 2,
+                  completed: true,
+                },
+              ],
+            },
+          ],
+        },
+        savedRecoveryLog,
+      ],
+      baseOneRm: DEFAULT_USER_PROFILE.baseOneRm,
+    });
+    expect(
+      nextPrescribed.exercises.find((e) => e.definition.id === 'bench_top')
+        ?.prescribedWeightKg,
+    ).toBe(90);
+
+    // H3: accepting proposal then clearing preserves proposalId in cycleHistory
+    store.getState().acceptCycleProposal(SAMPLE_PROPOSAL);
+    store.getState().clearActiveCycle();
+    expect(store.getState().cycleHistory[0]?.proposalId).toBe(
+      SAMPLE_PROPOSAL.proposalId,
     );
   });
 });

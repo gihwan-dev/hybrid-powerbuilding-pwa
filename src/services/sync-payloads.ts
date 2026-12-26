@@ -19,7 +19,9 @@ import {
 import {
   ActiveMesocycleSchema,
   MesocycleHistoryEntrySchema,
+  getMesocycleProgress,
 } from '../domain/mesocycle';
+import type { CycleWeek } from '../domain/types';
 import { getProgram } from '../domain/program';
 import {
   CycleWeekSchema,
@@ -216,9 +218,23 @@ export function buildDailySyncLogPayload(
       })()
     : null;
 
+  const activeCycleProgress = state.activeCycle
+    ? getMesocycleProgress(state.activeCycle, dateISO)
+    : null;
+  const isDeloadWeek = activeCycleProgress
+    ? activeCycleProgress.isDeloadWeek
+    : state.currentCycleWeek === 6;
+  const effectiveCycleWeekForCns: CycleWeek = state.activeCycle
+    ? isDeloadWeek
+      ? 6
+      : state.currentCycleWeek === 6
+        ? 1
+        : state.currentCycleWeek
+    : state.currentCycleWeek;
+
   const cns = calculateCnsFatigue({
     referenceDateISO: dateISO,
-    cycleWeek: state.currentCycleWeek,
+    cycleWeek: effectiveCycleWeekForCns,
     weightLogs: state.weightLogs,
     f45Logs: state.f45Logs,
     recoveryLogs: state.recoveryLogs,
@@ -232,7 +248,7 @@ export function buildDailySyncLogPayload(
     dayKey,
     deviceId,
     updatedAt: nowIso,
-    cycleWeek: state.currentCycleWeek,
+    cycleWeek: effectiveCycleWeekForCns,
     programId: state.programId,
     weightSessions,
     f45Session,
@@ -246,7 +262,7 @@ export function buildDailySyncLogPayload(
       cnsScore: cns.score,
       cnsStatus: cns.status,
       shouldSuggestBackoffTrim: cns.shouldSuggestBackoffTrim,
-      isDeloadWeek: state.currentCycleWeek === 6,
+      isDeloadWeek,
       recoveryCheckedCount: recoveryCheck?.checkedItemIds.length ?? 0,
       f45Rpe: f45Session?.rpe ?? null,
       f45LowerBodyImpact: f45Session?.lowerBodyImpact ?? null,

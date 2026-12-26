@@ -17,6 +17,7 @@ import {
 } from '../mesocycle';
 import { prescribeSession } from '../progression-engine';
 import { DEFAULT_USER_PROFILE } from '../routine-model-a';
+import type { WeightSessionLog } from '../types';
 import { calculateWeeklyMuscleVolume } from '../volume-engine';
 
 function buildTuesdayBaseSession() {
@@ -480,5 +481,183 @@ describe('adaptive 5-phase mesocycle domain model', () => {
       ),
     ).toBe(false);
     expect(isCycleProposalActive(proposal, [], null, '2027-01-01')).toBe(false);
+  });
+
+  it('prevents double deload set halving and double weight reduction when ai/plan.json overlaps recovery activeCycle (H2)', () => {
+    const base = buildTuesdayBaseSession();
+    const recoveryCycle: ActiveMesocycle = {
+      id: 'c_rec_h2',
+      phase: 'resensitization_recovery',
+      startDateISO: '2026-12-01',
+      plannedWeeks: 2,
+      startedBy: 'manual',
+      reason: '관절 회복',
+    };
+
+    const afterRecovery = applyMesocycleToSession(
+      base,
+      recoveryCycle,
+      '2026-12-02',
+    ).session;
+
+    // pendlay_row base 4 sets -> recovery 2 sets (isDeloadAdjusted: true)
+    // bench_top base 90kg -> recovery 80kg (preMesocycleWeightKg: 90)
+    const aiOverride: AiSessionOverride = {
+      targetDateISO: '2026-12-02',
+      deload: true,
+      reason: 'AI 디로드 및 탑세트 -5kg 미세 조정',
+      exerciseOverrides: [
+        {
+          exerciseId: 'bench_top',
+          weightDeltaKg: -5,
+          reason: '기준 중량 대비 5kg만 가볍게 진행해요',
+        },
+      ],
+    };
+
+    const finalResult = applyAiSessionOverride(afterRecovery, aiOverride);
+    const top = finalResult.session.exercises.find(
+      (e) => e.definition.id === 'bench_top',
+    )!;
+    const row = finalResult.session.exercises.find(
+      (e) => e.definition.id === 'pendlay_row',
+    )!;
+
+    // weightDeltaKg (-5) applies to preMesocycleWeightKg (90 -> 85), NOT double-reduced (80 -> 75)
+    expect(top.prescribedWeightKg).toBe(85);
+    expect(top.sets).toBe(1);
+    // pendlay_row was already halved (4 -> 2) by recovery, so session deload does NOT halve again (2 -> 1)
+    expect(row.sets).toBe(2);
+  });
+
+  it('keeps accepted proposal inactive via cycleHistory (H3), guards pre-start completion window (M1), and clamps completedWeeks at 52 (M2)', () => {
+    // H3: accepted proposal stored in cycleHistory stays inactive even when activeCycle is null or switched
+    const proposal = AiCycleProposalSchema.parse({
+      proposalId: 'prop-accepted-history-1',
+      createdAt: '2026-12-20T09:00:00Z',
+      recommendedPhase: 'strength',
+      plannedWeeks: 4,
+      title: '스트렝스 전환 제안',
+      weeklyAdjustments: {
+        repRange: '1~5회',
+        rirTarget: 'RIR 1~3',
+        volumeBand: '8~12세트',
+        hiitPerWeek: '주 0~1회',
+        dietAlignment: '유지 식단',
+      },
+      // L2: LLM null values for optional fields must parse cleanly
+      cautionNote: null,
+      expiresAt: null,
+    });
+    expect(proposal.cautionNote).toBeNull();
+    expect(proposal.expiresAt).toBeNull();
+
+    const historyEntry = MesocycleHistoryEntrySchema.parse({
+      id: 'cycle_prev',
+      phase: 'strength',
+      startDateISO: '2026-12-20',
+      endDateISO: '2026-12-26',
+      plannedWeeks: 4,
+      completedWeeks: 1,
+      proposalId: 'prop-accepted-history-1',
+    });
+
+    expect(
+      isCycleProposalActive(proposal, [], null, '2026-12-27', [historyEntry]),
+    ).toBe(false);
+
+    // M1: future startDateISO must NOT flag isCompletionWindow on a 1-week block
+    const futureCycle: ActiveMesocycle = {
+      id: 'cycle_future',
+      phase: 'resensitization_recovery',
+      startDateISO: '2027-01-05',
+      plannedWeeks: 1,
+      startedBy: 'manual',
+      reason: '예정 디로드',
+    };
+    const beforeStart = getMesocycleProgress(futureCycle, '2027-01-01');
+    expect(beforeStart.isCompletionWindow).toBe(false);
+    expect(beforeStart.isCompleted).toBe(false);
+
+    // M2: elapsed > 52 weeks clamps safely to 52 so Zod validation never fails
+    const clampedWeeks = computeCompletedCycleWeeks('2024-01-01', '2026-12-26');
+    expect(clampedWeeks).toBe(52);
+    expect(
+      MesocycleHistoryEntrySchema.safeParse({
+        id: 'cycle_long',
+        phase: 'hypertrophy',
+        startDateISO: '2024-01-01',
+        endDateISO: '2026-12-26',
+        plannedWeeks: 5,
+        completedWeeks: clampedWeeks,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('suppresses auto-progression jump on cut_retention top set and keeps weight, backoff, and badge consistent (M4)', () => {
+    // Seed a completed Tuesday session where bench_top hit 90kg x 5 reps @ RIR 2 (triggers +5kg jump -> 95kg)
+    const priorLog: WeightSessionLog = {
+      id: 'log_tue_prior',
+      dateISO: '2026-12-15',
+      dayKey: 'tue',
+      cycleWeek: 2,
+      title: '상체 A',
+      exercises: [
+        {
+          exerciseId: 'bench_top',
+          exerciseName: '벤치프레스 (탑세트)',
+          role: 'top',
+          liftKey: 'bench',
+          usedAlternative: false,
+          sets: [
+            {
+              setNumber: 1,
+              weightKg: 90,
+              actualReps: 5,
+              rir: 2,
+              completed: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseWithJump = prescribeSession({
+      dayKey: 'tue',
+      cycleWeek: 2,
+      weightLogs: [priorLog],
+      baseOneRm: DEFAULT_USER_PROFILE.baseOneRm,
+    });
+    const baseTop = baseWithJump.exercises.find(
+      (e) => e.definition.id === 'bench_top',
+    )!;
+    expect(baseTop.prescribedWeightKg).toBe(95);
+    expect(baseTop.progressionTone).toBe('increase');
+
+    const cutResult = applyMesocycleToSession(
+      baseWithJump,
+      {
+        id: 'c_cut_m4',
+        phase: 'cut_retention',
+        startDateISO: '2026-12-20',
+        plannedWeeks: 4,
+        startedBy: 'manual',
+        reason: '감량 근보존',
+      },
+      '2026-12-22',
+    ).session;
+
+    const cutTop = cutResult.exercises.find(
+      (e) => e.definition.id === 'bench_top',
+    )!;
+    const cutBackoff = cutResult.exercises.find(
+      (e) => e.definition.id === 'bench_backoff',
+    )!;
+
+    // Weight held at previous 90kg (no +5kg jump), badge & tone consistent, backoff synced to 88% of 90kg (80kg)
+    expect(cutTop.prescribedWeightKg).toBe(90);
+    expect(cutTop.progressionTone).toBe('hold');
+    expect(cutTop.progressionBadge).toBe('감량 중량 유지');
+    expect(cutBackoff.prescribedWeightKg).toBe(80);
   });
 });

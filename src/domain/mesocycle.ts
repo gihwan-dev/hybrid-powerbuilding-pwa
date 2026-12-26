@@ -5,7 +5,9 @@ import {
   isPlateLoaded,
   roundTo2_5,
   roundTo5,
+  roundToGymIncrement,
 } from './math';
+import { calculateBackoffWeight } from './progression-engine';
 import type {
   PrescribedExercise,
   PrescribedSession,
@@ -69,6 +71,7 @@ export const MesocycleHistoryEntrySchema = z.object({
   endDateISO: MesocycleIsoDateSchema,
   plannedWeeks: z.number().int().min(1).max(8),
   completedWeeks: z.number().int().min(0).max(52),
+  proposalId: z.string().min(1).optional(),
   summaryNote: z.string().optional(),
 });
 
@@ -95,8 +98,8 @@ export const AiCycleProposalSchema = z.object({
   rationaleMetrics: z.array(z.string().min(1)).default([]),
   weeklyAdjustments: AiCycleWeeklyAdjustmentsSchema,
   alternatives: z.array(AiCycleAlternativeSchema).default([]),
-  cautionNote: z.string().optional(),
-  expiresAt: z.string().optional(),
+  cautionNote: z.string().nullish(),
+  expiresAt: z.string().nullish(),
 });
 
 export type ActiveMesocycle = z.infer<typeof ActiveMesocycleSchema>;
@@ -234,7 +237,8 @@ export function getMesocycleProgress(
   const daysRemaining = Math.max(0, diffIsoDays(referenceDateISO, endDateISO));
   const isCompleted = diffIsoDays(endDateISO, referenceDateISO) > 0;
   const isCompletionWindow =
-    isCompleted || currentWeek >= cycle.plannedWeeks || daysRemaining <= 6;
+    rawElapsedDays >= 0 &&
+    (isCompleted || currentWeek >= cycle.plannedWeeks || daysRemaining <= 6);
   const isDeloadWeek =
     cycle.phase === 'resensitization_recovery' ||
     (cycle.phase === 'hypertrophy' &&
@@ -272,7 +276,7 @@ export function computeCompletedCycleWeeks(
 ): number {
   const elapsedDays = Math.max(0, diffIsoDays(startDateISO, endDateISO));
   if (elapsedDays === 0) return 0;
-  return Math.max(0, Math.floor((elapsedDays + 1) / 7));
+  return clamp(Math.floor((elapsedDays + 1) / 7), 0, 52);
 }
 
 export function getMesocycleVolumeBand(
@@ -315,11 +319,15 @@ export function isCycleProposalActive(
   dismissedProposalIds: readonly string[],
   activeCycle: ActiveMesocycle | null,
   referenceDateISO: string,
+  cycleHistory: readonly MesocycleHistoryEntry[] = [],
   nowMs: number = Date.now(),
 ): boolean {
   if (!proposal) return false;
   if (dismissedProposalIds.includes(proposal.proposalId)) return false;
   if (activeCycle?.proposalId === proposal.proposalId) return false;
+  if (cycleHistory.some((entry) => entry.proposalId === proposal.proposalId)) {
+    return false;
+  }
   if (isCycleProposalExpired(proposal, referenceDateISO, nowMs)) return false;
   return true;
 }
@@ -353,6 +361,9 @@ function applyRecoveryAdjustment(
 
   return {
     ...exercise,
+    preMesocycleWeightKg:
+      exercise.preMesocycleWeightKg ?? exercise.prescribedWeightKg,
+    preMesocycleSets: exercise.preMesocycleSets ?? exercise.sets,
     prescribedWeightKg: nextWeight,
     sets: nextSets,
     targetRirMin: nextRirMin,
@@ -370,6 +381,7 @@ function applyPhaseToExercise(
   exercise: PrescribedExercise,
   phase: CyclePhaseId,
   isBlockDeloadWeek: boolean,
+  adjustedTopWeights: Map<string, number>,
 ): PrescribedExercise {
   if (phase === 'resensitization_recovery') {
     return applyRecoveryAdjustment(
@@ -552,19 +564,39 @@ function applyPhaseToExercise(
 
   if (role === 'top') {
     const badge = '감량 중량 유지';
-    const reason =
-      '감량 근보존 블록에서는 탑세트 중량을 유지하고 3~6회, RIR 2로 진행해요';
+    const shouldHoldPreviousWeight =
+      exercise.progressionTone === 'increase' &&
+      exercise.previousWeightKg !== undefined;
+    const heldWeightKg = shouldHoldPreviousWeight
+      ? roundToGymIncrement(
+          exercise.previousWeightKg!,
+          exercise.activeEquipment,
+          exercise.activeUnit,
+        )
+      : exercise.prescribedWeightKg;
+    if (heldWeightKg !== exercise.prescribedWeightKg) {
+      adjustedTopWeights.set(exercise.definition.id, heldWeightKg);
+    }
+    const reason = shouldHoldPreviousWeight
+      ? '감량 근보존 블록에서는 무리한 증량 대신 직전 탑세트 중량을 유지하고 3~6회, RIR 2로 진행해요'
+      : '감량 근보존 블록에서는 탑세트 중량을 유지하고 3~6회, RIR 2로 진행해요';
     const nextTone: ProgressionTone =
       exercise.progressionTone === 'increase'
         ? 'hold'
         : exercise.progressionTone;
     return {
       ...exercise,
+      preMesocycleWeightKg:
+        exercise.preMesocycleWeightKg ?? exercise.prescribedWeightKg,
+      preMesocycleSets: exercise.preMesocycleSets ?? exercise.sets,
+      prescribedWeightKg: heldWeightKg,
       repsMin: 3,
       repsMax: 6,
       targetRirMin: 2,
       targetRirMax: 2,
+      progressionBadge: badge,
       progressionTone: nextTone,
+      progressionReason: reason,
       mesocycleBadge: badge,
       mesocycleReason: reason,
     };
@@ -572,11 +604,25 @@ function applyPhaseToExercise(
 
   if (role === 'backoff') {
     const nextSets = Math.max(1, exercise.sets - 1);
+    const pairedTopWeight = exercise.definition.pairedTopExerciseId
+      ? adjustedTopWeights.get(exercise.definition.pairedTopExerciseId)
+      : undefined;
+    const nextWeightKg =
+      pairedTopWeight !== undefined && exercise.definition.backoffRatio
+        ? calculateBackoffWeight(
+            pairedTopWeight,
+            exercise.definition.backoffRatio,
+          )
+        : exercise.prescribedWeightKg;
     const badge = '감량 백오프 절제';
     const reason =
       '감량 중 피로 누적을 줄이기 위해 백오프 세트를 줄이고 RIR 2를 지켜요';
     return {
       ...exercise,
+      preMesocycleWeightKg:
+        exercise.preMesocycleWeightKg ?? exercise.prescribedWeightKg,
+      preMesocycleSets: exercise.preMesocycleSets ?? exercise.sets,
+      prescribedWeightKg: nextWeightKg,
       sets: nextSets,
       targetRirMin: 2,
       targetRirMax: 2,
@@ -634,8 +680,14 @@ export function applyMesocycleToSession(
     };
   }
 
+  const adjustedTopWeights = new Map<string, number>();
   const nextExercises = prescribed.exercises.map((exercise) =>
-    applyPhaseToExercise(exercise, activeCycle.phase, progress.isDeloadWeek),
+    applyPhaseToExercise(
+      exercise,
+      activeCycle.phase,
+      progress.isDeloadWeek,
+      adjustedTopWeights,
+    ),
   );
 
   return {

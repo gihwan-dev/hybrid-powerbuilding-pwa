@@ -126,6 +126,7 @@ function evaluateStandardProgression(
   stepKg: number,
 ): {
   prescribedWeightKg: number;
+  previousWeightKg?: number;
   badge: string;
   tone: ProgressionTone;
   reason: string;
@@ -183,6 +184,7 @@ function evaluateStandardProgression(
   if (minRir === 0 && minReps < definition.repsMin) {
     return {
       prescribedWeightKg: Math.max(0, Number((lastWeight - stepKg).toFixed(2))),
+      previousWeightKg: lastWeight,
       badge: `피로 관리 -${stepKg}kg`,
       tone: 'decrease',
       reason: `직전 세션에서 RIR 0 및 목표 하한(${definition.repsMin}회) 미달로 중량을 ${stepKg}kg 낮췄어요`,
@@ -193,6 +195,7 @@ function evaluateStandardProgression(
   if (minRir === 0 || minReps < definition.repsMin) {
     return {
       prescribedWeightKg: lastWeight,
+      previousWeightKg: lastWeight,
       badge: '중량 유지 추천',
       tone: 'hold',
       reason:
@@ -211,6 +214,7 @@ function evaluateStandardProgression(
   ) {
     return {
       prescribedWeightKg: Number((lastWeight + stepKg).toFixed(2)),
+      previousWeightKg: lastWeight,
       badge: `증량 추천 +${stepKg}kg`,
       tone: 'increase',
       reason: `직전 세션에서 목표 상한(${definition.repsMax}회)과 RIR 2 이상을 달성해 ${stepKg}kg 증량했어요`,
@@ -220,6 +224,7 @@ function evaluateStandardProgression(
 
   return {
     prescribedWeightKg: lastWeight,
+    previousWeightKg: lastWeight,
     badge: '중량 유지 추천',
     tone: 'hold',
     reason: '목표 반복 수와 RIR 범위 안에서 안정적으로 볼륨을 쌓아요',
@@ -303,6 +308,7 @@ export function prescribeSession(
         : scaleInitialWeightForOneRm(def, baseOneRm);
 
     let prescribedWeightKg = baselineWeightKg;
+    let previousWeightKg: number | undefined;
     let badge = '초기 설정';
     let tone: ProgressionTone = 'base';
     let reason = '설정된 기준 중량으로 세션을 진행해요';
@@ -353,6 +359,7 @@ export function prescribeSession(
         getLoadIncrementKg(activeEquipment, activeUnit),
       );
       prescribedWeightKg = evaluated.prescribedWeightKg;
+      previousWeightKg = evaluated.previousWeightKg;
       badge = evaluated.badge;
       tone = evaluated.tone;
       reason = evaluated.reason;
@@ -420,6 +427,7 @@ export function prescribeSession(
       progressionTone: tone,
       progressionReason: reason,
       lastSessionSummary,
+      ...(previousWeightKg !== undefined ? { previousWeightKg } : {}),
       isDeloadAdjusted,
     };
 

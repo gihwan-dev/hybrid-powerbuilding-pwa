@@ -203,6 +203,159 @@ describe('Adaptive Mesocycle UI: CycleProposalCard, CycleStatusCard, CycleSwitch
     assertUiIntegrity(container);
   });
 
+  it('never re-exposes an accepted proposal after manual switch or clear (H3) and resets accordion state on new proposal (L1)', () => {
+    useWorkoutStore
+      .getState()
+      .applyPulledAiCoachReport(
+        SAMPLE_COACH_REPORT_WITH_PROPOSAL,
+        'loaded',
+        '2026-12-26T09:00:00Z',
+      );
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '코치' }));
+
+    // Expand alternatives on proposal 1
+    const card1 = screen.getByRole('region', { name: 'AI 사이클 제안' });
+    const altBtn1 = within(card1).getByRole('button', {
+      name: '다른 대안 사이클 보기 (1)',
+    });
+    fireEvent.click(altBtn1);
+    expect(altBtn1).toHaveAttribute('aria-expanded', 'true');
+
+    // L1: When a new proposalId arrives, CycleProposalCard remounts and collapses alternatives
+    act(() => {
+      useWorkoutStore.getState().applyPulledAiCoachReport(
+        {
+          ...SAMPLE_COACH_REPORT_WITH_PROPOSAL,
+          revision: 'rev-l1-next',
+          cycleProposal: {
+            ...SAMPLE_COACH_REPORT_WITH_PROPOSAL.cycleProposal!,
+            proposalId: 'prop-ui-l1-reset',
+          },
+        },
+        'loaded',
+      );
+    });
+    const card2 = screen.getByRole('region', { name: 'AI 사이클 제안' });
+    expect(
+      within(card2).getByRole('button', { name: '다른 대안 사이클 보기 (1)' }),
+    ).toHaveAttribute('aria-expanded', 'false');
+
+    // Accept proposal -> switch manually -> clear back to default -> accepted proposal stays hidden (H3)
+    fireEvent.click(
+      within(card2).getByRole('button', { name: '이 사이클로 시작' }),
+    );
+    expect(
+      screen.queryByRole('region', { name: 'AI 사이클 제안' }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      useWorkoutStore.getState().startManualCycle('hypertrophy', 5);
+    });
+    expect(
+      screen.queryByRole('region', { name: 'AI 사이클 제안' }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      useWorkoutStore.getState().clearActiveCycle();
+    });
+    expect(
+      screen.queryByRole('region', { name: 'AI 사이클 제안' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows deload badge on CycleStatusCard and MesocycleTimeline (M1/M5), and expands detail badges only on selected CycleSwitchSheet card (L3)', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '대시보드' }));
+
+    // L3: Open CycleSwitchSheet -> only the selected card renders its 4 detail badges
+    fireEvent.click(
+      screen.getByRole('button', { name: '사이클 선택 및 이력 보기' }),
+    );
+    const dialog = screen.getByRole('dialog', { name: '메조사이클 선택 및 이력' });
+    const phaseSection = within(dialog).getByRole('region', {
+      name: '5종 메조사이클 블록 선택',
+    });
+    // Default selected is hypertrophy -> its detail badge is shown, strength's detail badge is hidden
+    expect(within(phaseSection).getByText('주력 6~12회')).toBeInTheDocument();
+    expect(
+      within(phaseSection).queryByText('탑 1~5회 / 백오프 4~6회'),
+    ).not.toBeInTheDocument();
+
+    // Selecting recovery shows recovery details and hides hypertrophy details
+    fireEvent.click(
+      within(phaseSection).getByRole('button', { name: /디로드 및 관절 회복/ }),
+    );
+    expect(
+      within(phaseSection).getByText('가벼운 강도 (-10%)'),
+    ).toBeInTheDocument();
+    expect(
+      within(phaseSection).queryByText('주력 6~12회'),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      within(dialog).getByRole('button', {
+        name: '디로드 및 관절 회복 2주 시작하기',
+      }),
+    );
+
+    // M1: 디로드 주간 badge is visible on CycleStatusCard
+    const statusCard = screen.getByRole('region', {
+      name: '현재 훈련 사이클 상태',
+    });
+    expect(within(statusCard).getByText('디로드 주간')).toBeInTheDocument();
+
+    // M5: MesocycleTimeline aligns with activeCycle deload badge
+    const timeline = screen.getByRole('region', {
+      name: '6주 주기화 및 근력 균형',
+    });
+    expect(
+      within(timeline).getByText('디로드 회복 1주차 디로드'),
+    ).toBeInTheDocument();
+
+    assertUiIntegrity(document.body);
+  });
+
+  it('keeps TodayView preview aligned with todayISO when pulling another weekday early (H4)', () => {
+    // Today is Friday 2026-12-25. Start a 5-week hypertrophy cycle on 2026-11-29 (day 27 = Week 4 overload on Fri 12-25,
+    // while Sun 12-27 is day 29 = Week 5 deload!). Previewing Tuesday or Sunday must match todayISO (Week 4 overload).
+    vi.setSystemTime(new Date(2026, 10, 29, 10, 0, 0)); // 2026-11-29
+    useWorkoutStore.getState().startManualCycle('hypertrophy', 5);
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0)); // Fri 2026-12-25 (Week 4)
+
+    render(<App />);
+
+    // Preview Sunday (2026-12-27, Lower B or weight day; wait let's check Tuesday 12-22 vs Sunday 12-27)
+    // Click Sunday in DayStrip (which is day 29 = week 5 if selectedDateISO were used, vs week 4 with todayISO)
+    // First switch to classic or pick a weight day on Sunday -> in default program, let's check Sat (12-26) or Sun (12-27):
+    // Actually on 2026-11-29 + 27 days = 2026-12-26 (Sat) is day 28 (Week 4), 2026-12-27 (Sun) is day 29 (Week 5).
+    // If we start hypertrophy on 2026-11-28 (Sat):
+    // - Fri 2026-12-25 is elapsed 27 days -> day 28 -> Week 4 (overload, 125kg)!
+    // - Sat 2026-12-26 (Upper B weight day!) is elapsed 28 days -> day 29 -> Week 5 (deload, -10%)!
+    vi.setSystemTime(new Date(2026, 10, 28, 10, 0, 0)); // 2026-11-28
+    act(() => {
+      useWorkoutStore.getState().startManualCycle('hypertrophy', 5);
+    });
+    vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0)); // Fri 2026-12-25 (Week 4)
+    cleanup();
+
+    render(<App />);
+
+    // Select Saturday (토) in DayStrip to pull Saturday's lift early today (Fri)
+    fireEvent.click(screen.getByRole('button', { name: /토/ }));
+
+    // Top chip & session card chip reflect todayISO (Week 4, NOT Week 5 deload!)
+    expect(screen.getByText('근비대 축적 4주차 / 5주')).toBeInTheDocument();
+    expect(screen.getByText('근비대 축적 4주차')).toBeInTheDocument();
+
+    // Start Saturday workout early today -> activeSession must match Week 4 non-deload (cycleWeek !== 6)
+    fireEvent.click(
+      screen.getByRole('button', { name: /당겨서 시작하기/ }),
+    );
+    expect(useWorkoutStore.getState().activeSession?.cycleWeek).toBe(1);
+  });
+
   it('switches cycles manually via CycleSwitchSheet on Dashboard, updates MuscleVolumeCard band, and displays history', () => {
     const { container } = render(<App />);
     fireEvent.click(screen.getByRole('button', { name: '대시보드' }));

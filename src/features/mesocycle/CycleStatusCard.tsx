@@ -60,17 +60,31 @@ export function CycleStatusCard({
   const progress = getMesocycleProgress(activeCycle, todayISO);
   const meta = CYCLE_PHASE_META[activeCycle.phase];
 
-  let statusLabel = '진행 중';
-  let statusClass = 'bg-[#E8F3FF] text-[#1B64DA]';
+  const statusBadges: Array<{ label: string; className: string }> = [];
   if (progress.isCompleted) {
-    statusLabel = '종료 도달';
-    statusClass = 'bg-[#FFF5E6] text-[#B45309]';
-  } else if (progress.isCompletionWindow) {
-    statusLabel = '종료 임박';
-    statusClass = 'bg-[#FFF5E6] text-[#B45309]';
-  } else if (progress.isDeloadWeek) {
-    statusLabel = '디로드 주간';
-    statusClass = 'bg-[#E8FAF0] text-[#027A48]';
+    statusBadges.push({
+      label: '종료 도달',
+      className: 'bg-[#FFF5E6] text-[#B45309]',
+    });
+  } else {
+    if (progress.isDeloadWeek) {
+      statusBadges.push({
+        label: '디로드 주간',
+        className: 'bg-[#E8FAF0] text-[#027A48]',
+      });
+    }
+    if (progress.isCompletionWindow) {
+      statusBadges.push({
+        label: '종료 임박',
+        className: 'bg-[#FFF5E6] text-[#B45309]',
+      });
+    }
+    if (statusBadges.length === 0) {
+      statusBadges.push({
+        label: '진행 중',
+        className: 'bg-[#E8F3FF] text-[#1B64DA]',
+      });
+    }
   }
 
   return (
@@ -88,11 +102,16 @@ export function CycleStatusCard({
           </h2>
         </div>
 
-        <span
-          className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${statusClass}`}
-        >
-          {statusLabel}
-        </span>
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+          {statusBadges.map((badge) => (
+            <span
+              key={badge.label}
+              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${badge.className}`}
+            >
+              {badge.label}
+            </span>
+          ))}
+        </div>
       </div>
 
       <div className="space-y-2">

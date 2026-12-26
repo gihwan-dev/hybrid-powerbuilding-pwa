@@ -1,7 +1,9 @@
+import type { MesocycleProgress } from '../../domain/mesocycle';
 import type { CycleWeek, ForecastResult } from '../../domain/types';
 
 export interface MesocycleTimelineProps {
   currentCycleWeek: CycleWeek;
+  activeCycleProgress?: MesocycleProgress | null;
   bodyweightKg: number;
   forecast: ForecastResult;
 }
@@ -10,6 +12,7 @@ const CYCLE_WEEKS: readonly CycleWeek[] = [1, 2, 3, 4, 5, 6];
 
 export function MesocycleTimeline({
   currentCycleWeek,
+  activeCycleProgress = null,
   bodyweightKg,
   forecast,
 }: MesocycleTimelineProps) {
@@ -65,9 +68,13 @@ export function MesocycleTimeline({
           6주 주기화 및 근력 균형
         </h2>
         <span className="inline-flex items-center rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA] tabular-nums">
-          {currentCycleWeek === 6
-            ? '6주차 디로드'
-            : `${currentCycleWeek}주차 과부하`}
+          {activeCycleProgress
+            ? activeCycleProgress.isDeloadWeek
+              ? `${activeCycleProgress.shortLabel} ${activeCycleProgress.currentWeek}주차 디로드`
+              : `${activeCycleProgress.shortLabel} ${activeCycleProgress.currentWeek}주차`
+            : currentCycleWeek === 6
+              ? '6주차 디로드'
+              : `${currentCycleWeek}주차 과부하`}
         </span>
       </div>
 

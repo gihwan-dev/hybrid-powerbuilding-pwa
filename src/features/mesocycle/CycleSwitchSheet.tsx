@@ -143,20 +143,22 @@ export function CycleSwitchSheet({ open, onClose }: CycleSwitchSheetProps) {
                     ) : null}
                   </div>
 
-                  <div className="mt-2.5 flex flex-wrap gap-1.5">
-                    <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
-                      {meta.repRangeLabel}
-                    </span>
-                    <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
-                      {meta.rirTargetLabel}
-                    </span>
-                    <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
-                      주 {meta.volumeBandLabel}
-                    </span>
-                    <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
-                      HIIT {meta.hiitPerWeekLabel}
-                    </span>
-                  </div>
+                  {isSelected ? (
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
+                        {meta.repRangeLabel}
+                      </span>
+                      <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
+                        {meta.rirTargetLabel}
+                      </span>
+                      <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
+                        주 {meta.volumeBandLabel}
+                      </span>
+                      <span className="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-[#4E5968] tabular-nums">
+                        HIIT {meta.hiitPerWeekLabel}
+                      </span>
+                    </div>
+                  ) : null}
                 </button>
               );
             })}
@@ -276,7 +278,7 @@ export function CycleSwitchSheet({ open, onClose }: CycleSwitchSheetProps) {
           )}
         </section>
 
-        <div className="sticky bottom-0 -mx-5 border-t border-[#F2F4F6] bg-white px-5 pt-3 pb-1 space-y-2">
+        <div className="sticky bottom-0 -mx-5 border-t border-[#F2F4F6] bg-white px-5 pt-3 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] space-y-2">
           <button
             type="button"
             onClick={handleStartCycle}

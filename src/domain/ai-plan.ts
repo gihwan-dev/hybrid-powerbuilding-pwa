@@ -318,15 +318,17 @@ function applySingleExerciseOverride(
     if (exOverride.weightKg !== undefined) {
       prescribedWeightKg = exOverride.weightKg;
     } else if (exOverride.weightDeltaKg !== undefined) {
+      const baseWeightForDelta =
+        exercise.preMesocycleWeightKg ?? prescribedWeightKg;
       prescribedWeightKg = Math.max(
         0,
-        prescribedWeightKg + exOverride.weightDeltaKg,
+        baseWeightForDelta + exOverride.weightDeltaKg,
       );
     }
 
     if (exOverride.sets !== undefined) {
       sets = exOverride.sets;
-    } else if (isDeload) {
+    } else if (isDeload && !exercise.isDeloadAdjusted) {
       sets =
         exercise.definition.role === 'top'
           ? 1
@@ -358,7 +360,7 @@ function applySingleExerciseOverride(
       targetRirMin = derivedRir;
       targetRirMax = derivedRir;
     }
-  } else if (isDeload) {
+  } else if (isDeload && !exercise.isDeloadAdjusted) {
     sets =
       exercise.definition.role === 'top'
         ? 1
