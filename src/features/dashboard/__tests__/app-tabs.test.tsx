@@ -171,105 +171,28 @@ describe('Dashboard, Coach, Settings Drawer & App Shell (Slice 4)', () => {
     assertNoAiSlop(container);
   });
 
-  it('supports CoachView topic multi-select, condition chips, preview, clipboard copy, and GeminiDirectCoach 404 fallback', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText },
-    });
-
-    const { container } = render(<App />);
+  it('renders GitHub-backed CoachView without legacy prompt copy or Gemini direct API UI', () => {
+    render(<App />);
     fireEvent.click(screen.getByRole('button', { name: '코치' }));
 
-    // Initially strength_plateau is selected; trying to deselect last chip keeps it active
-    const plateauChip = screen.getByRole('button', {
-      name: '다음 주 중량 조정',
-    });
-    expect(plateauChip).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.click(plateauChip);
-    expect(plateauChip).toHaveAttribute('aria-pressed', 'true');
-
-    // Add second focus topic and quick condition tag
-    const f45Chip = screen.getByRole('button', { name: 'F45 피로도 관리' });
-    fireEvent.click(f45Chip);
-    expect(f45Chip).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('2개 선택됨')).toBeInTheDocument();
-
-    const sleepChip = screen.getByRole('button', { name: '수면 부족' });
-    fireEvent.click(sleepChip);
-    expect(sleepChip).toHaveAttribute('aria-pressed', 'true');
-
-    // Expand prompt preview and verify contents
-    fireEvent.click(
-      screen.getByRole('button', { name: '프롬프트 미리보기 펼치기' }),
-    );
-    const previewPre = container.querySelector('pre');
-    expect(previewPre).not.toBeNull();
-    expect(previewPre?.textContent).toContain('다음 주 중량 조정');
-    expect(previewPre?.textContent).toContain('F45 피로도 관리');
-    expect(previewPre?.textContent).toContain('수면 부족');
-
-    // Copy prompt to clipboard -> toast confirms
-    fireEvent.click(screen.getByRole('button', { name: '프롬프트 복사하기' }));
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalledTimes(1);
-    });
     expect(
-      screen.getByText('복사했어요. Claude나 Gemini에 붙여넣으세요'),
+      screen.getByRole('region', { name: '최신 AI 코칭 리포트' }),
     ).toBeInTheDocument();
-
-    // Without API key, GeminiDirectCoach shows quiet setup trigger opening SettingsDrawer
-    fireEvent.click(
-      screen.getByRole('button', {
-        name: /설정에서 개인 Gemini API 키를 연결하면/,
-      }),
-    );
-    const settingsDialog = screen.getByRole('dialog', {
-      name: '설정 및 데이터 관리',
-    });
-    expect(settingsDialog).toBeInTheDocument();
-
-    const apiInput = within(settingsDialog).getByLabelText('개인 Gemini API 키');
-    expect(apiInput).toHaveClass('text-base');
-    fireEvent.change(apiInput, { target: { value: 'AIzaTestKey1234' } });
-    fireEvent.click(within(settingsDialog).getByRole('button', { name: '저장' }));
-    fireEvent.click(within(settingsDialog).getByRole('button', { name: '닫기' }));
-
-    // Now test GeminiDirectCoach with 404 on gemini-2.5-flash -> retry gemini-2.0-flash
-    const fetchMock = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            candidates: [
-              {
-                content: {
-                  parts: [
-                    {
-                      text: '1. 다음 주 스쿼트 중량을 2.5kg 올려 보세요.\n2. F45 뒤에는 수면 시간을 넉넉히 확보해요.\n3. 백오프 세트는 RIR 2를 지켜 주세요.',
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-      );
-
-    fireEvent.click(
-      screen.getByRole('button', { name: '앱 안에서 3줄 코칭 받기' }),
-    );
-
-    await waitFor(() => {
-      expect(
-        screen.getByText(/다음 주 스쿼트 중량을 2.5kg 올려 보세요/),
-      ).toBeInTheDocument();
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[0]?.[0]).toContain('gemini-2.5-flash');
-    expect(fetchMock.mock.calls[1]?.[0]).toContain('gemini-2.0-flash');
+    expect(
+      screen.getByRole('region', { name: '코치에게 상태와 요청 남기기' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '프롬프트 복사하기' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: /Claude 열기/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: /Gemini 열기/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Gemini API 키/ }),
+    ).not.toBeInTheDocument();
 
     assertNoAiSlop(document.body);
   });
@@ -319,12 +242,9 @@ describe('Dashboard, Coach, Settings Drawer & App Shell (Slice 4)', () => {
       screen.getByRole('dialog', { name: '설정 및 데이터 관리' }),
     ).toBeInTheDocument();
 
-    const apiInput = within(dialog).getByLabelText('개인 Gemini API 키');
-    fireEvent.change(apiInput, { target: { value: 'AIzaSample' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: '저장' }));
-    expect(useWorkoutStore.getState().settings.geminiApiKey).toBe('AIzaSample');
-    fireEvent.click(within(dialog).getByRole('button', { name: '삭제' }));
-    expect(useWorkoutStore.getState().settings.geminiApiKey).toBe('');
+    expect(
+      within(dialog).queryByLabelText('개인 Gemini API 키'),
+    ).not.toBeInTheDocument();
 
     // Export JSON backup
     const createObjectUrlSpy = vi.fn().mockReturnValue('blob:mock-backup');

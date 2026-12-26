@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { AiCoachReport, CoachRequest } from '../domain/ai-coach';
 import {
   DEFAULT_SYNC_META,
   applyAiSessionOverride,
@@ -91,7 +92,6 @@ const EMPTY_REST_TIMER: RestTimerState = {
 const DEFAULT_SETTINGS: AppSettings = {
   soundEnabled: true,
   vibrationEnabled: true,
-  geminiApiKey: '',
   preferAlternatives: {},
 };
 
@@ -114,7 +114,6 @@ function cloneSettings(settings?: AppSettings): AppSettings {
   return {
     soundEnabled: source.soundEnabled,
     vibrationEnabled: source.vibrationEnabled,
-    geminiApiKey: source.geminiApiKey,
     preferAlternatives: { ...source.preferAlternatives },
   };
 }
@@ -123,11 +122,14 @@ function cloneSyncMeta(meta?: SyncMeta): SyncMeta {
   const source = meta ?? DEFAULT_SYNC_META;
   return {
     pendingLogDates: [...source.pendingLogDates],
+    pendingRequestDates: [...source.pendingRequestDates],
     profileDirty: source.profileDirty,
     lastPushAt: source.lastPushAt,
     lastPullAt: source.lastPullAt,
     lastAiPlanAppliedAt: source.lastAiPlanAppliedAt,
     lastAiPlanStatus: source.lastAiPlanStatus,
+    lastAiCoachAppliedAt: source.lastAiCoachAppliedAt,
+    lastAiCoachStatus: source.lastAiCoachStatus,
     lastError: source.lastError,
   };
 }
@@ -145,6 +147,15 @@ function markLogDatePending(
     ...meta,
     pendingLogDates,
     profileDirty: meta.profileDirty || alsoProfileDirty,
+  };
+}
+
+function markRequestDatePending(meta: SyncMeta, dateISO: string): SyncMeta {
+  const hasDate = meta.pendingRequestDates.includes(dateISO);
+  if (hasDate) return meta;
+  return {
+    ...meta,
+    pendingRequestDates: [...meta.pendingRequestDates, dateISO].sort(),
   };
 }
 
@@ -183,6 +194,8 @@ function buildDefaultDemoPersistedState(
     dietCycle: { ...DEFAULT_DIET_CYCLE_CONFIG },
     hiitPlans: {},
     aiPlan: null,
+    aiCoachReport: null,
+    coachRequests: [],
     dismissedAiPlanRevisions: [],
     syncMeta: cloneSyncMeta(),
   };
@@ -211,6 +224,8 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     dietCycle: { ...DEFAULT_DIET_CYCLE_CONFIG },
     hiitPlans: {},
     aiPlan: null,
+    aiCoachReport: null,
+    coachRequests: [],
     dismissedAiPlanRevisions: [],
     syncMeta: cloneSyncMeta(),
   };
@@ -263,6 +278,8 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     dietCycle: state.dietCycle,
     hiitPlans: state.hiitPlans,
     aiPlan: state.aiPlan,
+    aiCoachReport: state.aiCoachReport,
+    coachRequests: state.coachRequests,
     dismissedAiPlanRevisions: state.dismissedAiPlanRevisions,
     syncMeta: state.syncMeta,
   };
@@ -369,7 +386,7 @@ function upsertDietLog(dietLogs: DietDayLog[], next: DietDayLog): DietDayLog[] {
 }
 
 function createSessionId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
+  const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
   return `${prefix}_${Date.now()}_${rand}`;
 }
 
@@ -807,6 +824,12 @@ export interface LogPtInput {
   note?: string;
 }
 
+export interface AddCoachRequestInput {
+  dateISO?: string;
+  tags: string[];
+  note: string;
+}
+
 export interface WorkoutStoreActions {
   selectDay: (dayKey: DayKey | null) => void;
   togglePendingCnsTrim: (dayKey: DayKey) => void;
@@ -884,10 +907,22 @@ export interface WorkoutStoreActions {
     status: 'loaded' | 'not_found',
     nowIso?: string,
   ) => void;
+  applyPulledAiCoachReport: (
+    report: AiCoachReport | null,
+    status: 'loaded' | 'not_found',
+    nowIso?: string,
+  ) => void;
+  addCoachRequest: (input: AddCoachRequestInput) => CoachRequest | null;
+  removeCoachRequest: (requestId: string) => void;
   markLogDateSynced: (dateISO: string) => void;
+  markRequestDateSynced: (dateISO: string) => void;
   markProfileSynced: () => void;
   recordSyncPushSuccess: (nowIso?: string) => void;
-  recordSyncError: (message: string, aiPlanFailed?: boolean) => void;
+  recordSyncError: (
+    message: string,
+    aiPlanFailed?: boolean,
+    aiCoachFailed?: boolean,
+  ) => void;
   clearSyncError: () => void;
   exportBackupJson: () => string;
   importBackupJson: (
@@ -2004,6 +2039,92 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         });
       },
 
+      applyPulledAiCoachReport: (
+        report,
+        status,
+        nowIso = new Date().toISOString(),
+      ) => {
+        commitPersisted((state) => {
+          if (status === 'not_found' || !report) {
+            return {
+              syncMeta: {
+                ...state.syncMeta,
+                lastPullAt: nowIso,
+                lastAiCoachStatus: 'not_found',
+                lastError: null,
+              },
+            };
+          }
+
+          const isNewRevision =
+            state.aiCoachReport?.revision !== report.revision;
+          return {
+            aiCoachReport: report,
+            syncMeta: {
+              ...state.syncMeta,
+              lastPullAt: nowIso,
+              lastAiCoachStatus: 'loaded',
+              lastAiCoachAppliedAt:
+                isNewRevision || !state.syncMeta.lastAiCoachAppliedAt
+                  ? nowIso
+                  : state.syncMeta.lastAiCoachAppliedAt,
+              lastError: null,
+            },
+          };
+        });
+      },
+
+      addCoachRequest: (input) => {
+        const cleanedTags = Array.from(
+          new Set(
+            input.tags
+              .map((tag) => tag.trim())
+              .filter((tag) => tag.length > 0),
+          ),
+        );
+        const trimmedNote = input.note.trim();
+        if (cleanedTags.length === 0 && trimmedNote.length === 0) {
+          return null;
+        }
+
+        const validDate = input.dateISO
+          ? IsoDateSchema.safeParse(input.dateISO)
+          : null;
+        const dateISO = validDate?.success
+          ? validDate.data
+          : getLocalTodayIso();
+
+        const created: CoachRequest = {
+          id: createSessionId('req'),
+          createdAt: new Date().toISOString(),
+          dateISO,
+          tags: cleanedTags,
+          note: trimmedNote,
+        };
+
+        commitPersisted((state) => ({
+          coachRequests: [created, ...state.coachRequests],
+          syncMeta: markRequestDatePending(state.syncMeta, dateISO),
+        }));
+
+        return created;
+      },
+
+      removeCoachRequest: (requestId) => {
+        commitPersisted((state) => {
+          const target = state.coachRequests.find(
+            (item) => item.id === requestId,
+          );
+          if (!target) return null;
+          return {
+            coachRequests: state.coachRequests.filter(
+              (item) => item.id !== requestId,
+            ),
+            syncMeta: markRequestDatePending(state.syncMeta, target.dateISO),
+          };
+        });
+      },
+
       markLogDateSynced: (dateISO) => {
         commitPersisted((state) => {
           if (!state.syncMeta.pendingLogDates.includes(dateISO)) return null;
@@ -2011,6 +2132,22 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             syncMeta: {
               ...state.syncMeta,
               pendingLogDates: state.syncMeta.pendingLogDates.filter(
+                (item) => item !== dateISO,
+              ),
+            },
+          };
+        });
+      },
+
+      markRequestDateSynced: (dateISO) => {
+        commitPersisted((state) => {
+          if (!state.syncMeta.pendingRequestDates.includes(dateISO)) {
+            return null;
+          }
+          return {
+            syncMeta: {
+              ...state.syncMeta,
+              pendingRequestDates: state.syncMeta.pendingRequestDates.filter(
                 (item) => item !== dateISO,
               ),
             },
@@ -2040,12 +2177,17 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         }));
       },
 
-      recordSyncError: (message, aiPlanFailed = false) => {
+      recordSyncError: (
+        message,
+        aiPlanFailed = false,
+        aiCoachFailed = false,
+      ) => {
         commitPersisted((state) => ({
           syncMeta: {
             ...state.syncMeta,
             lastError: message,
             ...(aiPlanFailed ? { lastAiPlanStatus: 'error' as const } : {}),
+            ...(aiCoachFailed ? { lastAiCoachStatus: 'error' as const } : {}),
           },
         }));
       },

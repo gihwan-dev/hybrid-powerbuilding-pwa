@@ -1,5 +1,5 @@
+export * from './ai-coach';
 export * from './ai-plan';
-export * from './ai-prompt-builder';
 export * from './demo-seed';
 export * from './e1rm-engine';
 export * from './fatigue-engine';

@@ -92,11 +92,14 @@ export const AiPlanFetchStatusSchema = z.enum([
 
 export const SyncMetaSchema = z.object({
   pendingLogDates: z.array(AiIsoDateSchema).default([]),
+  pendingRequestDates: z.array(AiIsoDateSchema).default([]),
   profileDirty: z.boolean().default(false),
   lastPushAt: z.string().nullable().default(null),
   lastPullAt: z.string().nullable().default(null),
   lastAiPlanAppliedAt: z.string().nullable().default(null),
   lastAiPlanStatus: AiPlanFetchStatusSchema.default('none'),
+  lastAiCoachAppliedAt: z.string().nullable().default(null),
+  lastAiCoachStatus: AiPlanFetchStatusSchema.default('none'),
   lastError: z.string().nullable().default(null),
 });
 
@@ -108,11 +111,14 @@ export type SyncMeta = z.infer<typeof SyncMetaSchema>;
 
 export const DEFAULT_SYNC_META: SyncMeta = {
   pendingLogDates: [],
+  pendingRequestDates: [],
   profileDirty: false,
   lastPushAt: null,
   lastPullAt: null,
   lastAiPlanAppliedAt: null,
   lastAiPlanStatus: 'none',
+  lastAiCoachAppliedAt: null,
+  lastAiCoachStatus: 'none',
   lastError: null,
 };
 

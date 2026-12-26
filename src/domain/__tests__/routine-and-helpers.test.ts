@@ -1,10 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { AI_FOCUS_TOPICS, buildAiCoachingPrompt } from '../ai-prompt-builder';
 import { buildDemoSeedState } from '../demo-seed';
-import { build12WeekForecast } from '../e1rm-engine';
-import { calculateCnsFatigue, getDayKeyFromIsoDate, getMondayIsoDate } from '../fatigue-engine';
+import { getDayKeyFromIsoDate, getMondayIsoDate } from '../fatigue-engine';
 import { calculateDotsScore, clamp, roundTo2_5, roundToHalf } from '../math';
 import { calculatePlateBreakdown } from '../plate-calculator';
 import {
@@ -113,8 +111,8 @@ describe('plate-calculator & warmup-builder', () => {
   });
 });
 
-describe('volume-engine, ai-prompt-builder, and demo-seed', () => {
-  it('calculates weekly muscle volume and builds clean Korean AI prompts without em dashes', () => {
+describe('volume-engine and demo-seed', () => {
+  it('calculates weekly muscle volume and builds valid demo seed state', () => {
     const refDate = '2026-11-25';
     const seed = buildDemoSeedState(refDate);
 
@@ -141,56 +139,6 @@ describe('volume-engine, ai-prompt-builder, and demo-seed', () => {
     });
     expect(deloadVolume[0]?.targetMinSets).toBe(5);
     expect(deloadVolume[0]?.targetMaxSets).toBe(7);
-
-    const cns = calculateCnsFatigue({
-      referenceDateISO: refDate,
-      cycleWeek: seed.currentCycleWeek,
-      weightLogs: seed.weightLogs,
-      f45Logs: seed.f45Logs,
-      recoveryLogs: seed.recoveryLogs,
-    });
-
-    const forecast = build12WeekForecast({
-      weightLogs: seed.weightLogs,
-      baseOneRm: seed.userProfile.baseOneRm,
-      currentCycleWeek: seed.currentCycleWeek,
-    });
-
-    for (const topic of AI_FOCUS_TOPICS) {
-      const prompt = buildAiCoachingPrompt({
-        referenceDateISO: refDate,
-        cycleWeek: seed.currentCycleWeek,
-        profile: seed.userProfile,
-        cnsFatigue: cns,
-        forecast,
-        weeklyVolume: volume,
-        recentWeightLogs: seed.weightLogs,
-        recentF45Logs: seed.f45Logs,
-        recentRecoveryLogs: seed.recoveryLogs,
-        focusTopic: topic.id,
-      });
-
-      expect(prompt).toContain(topic.label);
-      expect(prompt).not.toContain('—');
-      expect(prompt).not.toContain('–');
-      expect(prompt).not.toContain('· · ·');
-      expect(prompt).not.toMatch(/하체 부하 (low|medium|high)/);
-    }
-
-    const multiPrompt = buildAiCoachingPrompt({
-      referenceDateISO: refDate,
-      cycleWeek: seed.currentCycleWeek,
-      profile: seed.userProfile,
-      cnsFatigue: cns,
-      forecast,
-      weeklyVolume: volume,
-      recentWeightLogs: seed.weightLogs,
-      recentF45Logs: seed.f45Logs,
-      recentRecoveryLogs: seed.recoveryLogs,
-      focusTopics: ['strength_plateau', 'f45_fatigue'],
-    });
-    expect(multiPrompt).toContain('1. [다음 주 중량 조정]');
-    expect(multiPrompt).toContain('2. [F45 피로도 관리]');
   });
 
   it('guarantees zero React/DOM references and zero em dashes across all src/domain/*.ts files', () => {

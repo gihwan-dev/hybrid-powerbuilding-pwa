@@ -62,13 +62,13 @@ const LEGACY_PERSISTED_STATE = {
   settings: {
     soundEnabled: true,
     vibrationEnabled: false,
-    geminiApiKey: '',
+    geminiApiKey: 'AIzaLegacyKeyShouldBeIgnored123',
     preferAlternatives: {},
   },
 };
 
 describe('legacy state migration and backup PAT isolation', () => {
-  it('migrates legacy localStorage state lacking aiPlan/syncMeta without quarantine', () => {
+  it('migrates legacy localStorage state with geminiApiKey and lacking aiPlan/aiCoachReport/syncMeta without quarantine', () => {
     const storage = createMemoryStorage({
       [STORAGE_KEY]: JSON.stringify(LEGACY_PERSISTED_STATE),
     });
@@ -81,11 +81,19 @@ describe('legacy state migration and backup PAT isolation', () => {
     expect(state.currentCycleWeek).toBe(3);
     expect(state.f45Logs).toHaveLength(1);
     expect(state.aiPlan).toBeNull();
+    expect(state.aiCoachReport).toBeNull();
+    expect(state.coachRequests).toEqual([]);
     expect(state.dismissedAiPlanRevisions).toEqual([]);
     expect(state.syncMeta).toEqual(DEFAULT_SYNC_META);
+    expect(state.settings).toEqual({
+      soundEnabled: true,
+      vibrationEnabled: false,
+      preferAlternatives: {},
+    });
+    expect('geminiApiKey' in state.settings).toBe(false);
   });
 
-  it('imports legacy backup JSON and keeps GitHub PAT out of exported backups', () => {
+  it('imports legacy backup JSON containing geminiApiKey and keeps GitHub PAT and legacy API key out of exported backups', () => {
     const storage = createMemoryStorage();
     const secretToken = 'github_pat_never_export_this_token_999';
     saveGitHubSyncConfig(
@@ -106,13 +114,17 @@ describe('legacy state migration and backup PAT isolation', () => {
     expect(importResult).toEqual({ ok: true });
     expect(store.getState().currentCycleWeek).toBe(3);
     expect(store.getState().aiPlan).toBeNull();
+    expect(store.getState().aiCoachReport).toBeNull();
+    expect(store.getState().coachRequests).toEqual([]);
     expect(store.getState().syncMeta).toEqual(DEFAULT_SYNC_META);
 
-    // Exported JSON backup MUST NOT contain PAT or GitHub sync credentials
+    // Exported JSON backup MUST NOT contain PAT, GitHub sync credentials, or legacy geminiApiKey
     const exported = store.getState().exportBackupJson();
     expect(exported).not.toContain(secretToken);
     expect(exported).not.toContain('liftlog-data');
     expect(exported).not.toContain('sample-user');
+    expect(exported).not.toContain('AIzaLegacyKeyShouldBeIgnored123');
+    expect(exported).not.toContain('geminiApiKey');
 
     // Local GitHub sync config and deviceId survive backup import untouched
     expect(loadGitHubSyncConfig(storage).token).toBe(secretToken);

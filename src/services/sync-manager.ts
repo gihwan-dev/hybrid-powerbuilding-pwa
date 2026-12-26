@@ -18,7 +18,9 @@ import {
   type GitHubSyncConfig,
 } from './github-sync-storage';
 import {
+  buildDailyCoachRequestsPayload,
   buildDailyLogPath,
+  buildDailyRequestsPath,
   buildDailySyncLogPayload,
   buildProfileSnapshotPath,
   buildProfileSnapshotPayload,
@@ -29,21 +31,27 @@ export const DEFAULT_PULL_COOLDOWN_MS = 5 * 60 * 1000;
 export interface SyncUiState {
   isSyncing: boolean;
   isTesting: boolean;
+  configVersion: number;
   setIsSyncing: (value: boolean) => void;
   setIsTesting: (value: boolean) => void;
+  bumpConfigVersion: () => void;
 }
 
 export const useSyncUiStore = create<SyncUiState>()((set) => ({
   isSyncing: false,
   isTesting: false,
+  configVersion: 0,
   setIsSyncing: (isSyncing) => set({ isSyncing }),
   setIsTesting: (isTesting) => set({ isTesting }),
+  bumpConfigVersion: () =>
+    set((state) => ({ configVersion: state.configVersion + 1 })),
 }));
 
 export interface PullAiPlanResult {
   ok: boolean;
   skipped?: boolean;
   status?: 'loaded' | 'not_found';
+  coachStatus?: 'loaded' | 'not_found';
   error?: string;
 }
 
@@ -51,6 +59,7 @@ export interface PushPendingResult {
   ok: boolean;
   skipped?: boolean;
   pushedDates: string[];
+  pushedRequestDates: string[];
   pushedProfile: boolean;
   error?: string;
 }
@@ -95,6 +104,13 @@ function hasAnyLogForDate(state: WorkoutStore, dateISO: string): boolean {
   );
 }
 
+function hasAnyCoachRequestForDate(
+  state: WorkoutStore,
+  dateISO: string,
+): boolean {
+  return state.coachRequests.some((req) => req.dateISO === dateISO);
+}
+
 export function createSyncManager(options: SyncManagerOptions = {}) {
   const store = options.store ?? useWorkoutStore;
   const client = options.client ?? createGitHubSyncClient();
@@ -134,20 +150,73 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
 
     const run = async (): Promise<PullAiPlanResult> => {
       try {
-        const result = await client.readAiPlan(config);
+        const [planOutcome, coachOutcome] = await Promise.allSettled([
+          client.readAiPlan(config),
+          client.readAiCoachReport(config),
+        ]);
         const nowIso = new Date(getNowMs()).toISOString();
-        lastAutoPullMs = getNowMs();
 
-        if (result.status === 'not_found') {
-          store.getState().applyPulledAiPlan(null, 'not_found', nowIso);
-          return { ok: true, status: 'not_found' };
+        let planStatus: 'loaded' | 'not_found' | undefined;
+        let coachStatus: 'loaded' | 'not_found' | undefined;
+        let planError: string | undefined;
+        let coachError: string | undefined;
+
+        if (planOutcome.status === 'fulfilled') {
+          if (planOutcome.value.status === 'not_found') {
+            planStatus = 'not_found';
+            store.getState().applyPulledAiPlan(null, 'not_found', nowIso);
+          } else {
+            planStatus = 'loaded';
+            store
+              .getState()
+              .applyPulledAiPlan(planOutcome.value.plan, 'loaded', nowIso);
+          }
+        } else {
+          planError = toSafeErrorMessage(planOutcome.reason);
         }
 
-        store.getState().applyPulledAiPlan(result.plan, 'loaded', nowIso);
-        return { ok: true, status: 'loaded' };
+        if (coachOutcome.status === 'fulfilled') {
+          if (coachOutcome.value.status === 'not_found') {
+            coachStatus = 'not_found';
+            store
+              .getState()
+              .applyPulledAiCoachReport(null, 'not_found', nowIso);
+          } else {
+            coachStatus = 'loaded';
+            store
+              .getState()
+              .applyPulledAiCoachReport(
+                coachOutcome.value.report,
+                'loaded',
+                nowIso,
+              );
+          }
+        } else {
+          coachError = toSafeErrorMessage(coachOutcome.reason);
+        }
+
+        if (planError || coachError) {
+          const message = planError ?? coachError ?? toSafeErrorMessage(null);
+          store
+            .getState()
+            .recordSyncError(message, Boolean(planError), Boolean(coachError));
+          return {
+            ok: false,
+            ...(planStatus ? { status: planStatus } : {}),
+            ...(coachStatus ? { coachStatus } : {}),
+            error: message,
+          };
+        }
+
+        lastAutoPullMs = getNowMs();
+        return {
+          ok: true,
+          ...(planStatus ? { status: planStatus } : {}),
+          ...(coachStatus ? { coachStatus } : {}),
+        };
       } catch (error) {
         const message = toSafeErrorMessage(error);
-        store.getState().recordSyncError(message, true);
+        store.getState().recordSyncError(message, true, true);
         return { ok: false, error: message };
       } finally {
         activePullPromise = null;
@@ -168,16 +237,32 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
         ok: false,
         skipped: true,
         pushedDates: [],
+        pushedRequestDates: [],
         pushedProfile: false,
       };
     }
 
     if (activePushPromise) {
-      return activePushPromise;
+      const inFlightResult = await activePushPromise;
+      if (!inFlightResult.ok) {
+        return inFlightResult;
+      }
+      const metaAfter = store.getState().syncMeta;
+      const stillPending =
+        metaAfter.pendingLogDates.length > 0 ||
+        metaAfter.pendingRequestDates.length > 0 ||
+        metaAfter.profileDirty;
+      if (!stillPending && !includeCurrentState) {
+        return inFlightResult;
+      }
+      if (activePushPromise) {
+        return activePushPromise;
+      }
     }
 
     const run = async (): Promise<PushPendingResult> => {
       const pushedDates: string[] = [];
+      const pushedRequestDates: string[] = [];
       let pushedProfile = false;
 
       try {
@@ -192,14 +277,29 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
           datesToPush.add(todayISO);
         }
 
+        const requestDatesToPush = new Set<string>(
+          stateSnapshot.syncMeta.pendingRequestDates,
+        );
+        if (
+          includeCurrentState &&
+          hasAnyCoachRequestForDate(stateSnapshot, todayISO)
+        ) {
+          requestDatesToPush.add(todayISO);
+        }
+
         const shouldPushProfile =
           stateSnapshot.syncMeta.profileDirty || includeCurrentState;
 
-        if (datesToPush.size === 0 && !shouldPushProfile) {
+        if (
+          datesToPush.size === 0 &&
+          requestDatesToPush.size === 0 &&
+          !shouldPushProfile
+        ) {
           return {
             ok: true,
             skipped: true,
             pushedDates: [],
+            pushedRequestDates: [],
             pushedProfile: false,
           };
         }
@@ -223,6 +323,27 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
           );
           store.getState().markLogDateSynced(dateISO);
           pushedDates.push(dateISO);
+        }
+
+        const sortedRequestDates = Array.from(requestDatesToPush).sort();
+        for (const dateISO of sortedRequestDates) {
+          const latestState = store.getState();
+          const nowIso = new Date(getNowMs()).toISOString();
+          const payload = buildDailyCoachRequestsPayload(
+            latestState,
+            dateISO,
+            deviceId,
+            nowIso,
+          );
+          const path = buildDailyRequestsPath(dateISO, deviceId);
+          await client.writeJsonFile(
+            config,
+            path,
+            payload,
+            `sync(requests): ${dateISO} (${deviceId})`,
+          );
+          store.getState().markRequestDateSynced(dateISO);
+          pushedRequestDates.push(dateISO);
         }
 
         if (shouldPushProfile) {
@@ -251,14 +372,16 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
         return {
           ok: true,
           pushedDates,
+          pushedRequestDates,
           pushedProfile,
         };
       } catch (error) {
         const message = toSafeErrorMessage(error);
-        store.getState().recordSyncError(message, false);
+        store.getState().recordSyncError(message, false, false);
         return {
           ok: false,
           pushedDates,
+          pushedRequestDates,
           pushedProfile,
           error: message,
         };
@@ -276,7 +399,13 @@ export function createSyncManager(options: SyncManagerOptions = {}) {
     if (!isGitHubSyncConfigured(config)) {
       return {
         ok: false,
-        push: { ok: false, skipped: true, pushedDates: [], pushedProfile: false },
+        push: {
+          ok: false,
+          skipped: true,
+          pushedDates: [],
+          pushedRequestDates: [],
+          pushedProfile: false,
+        },
         pull: { ok: false, skipped: true },
         error: 'GitHub 사용자명, 저장소, 브랜치, PAT를 모두 입력해 주세요.',
       };

@@ -1,153 +1,185 @@
-import { Check, ChevronDown, Copy, ExternalLink, Settings } from 'lucide-react';
-import { useState } from 'react';
+import {
+  Check,
+  MessageSquare,
+  RefreshCw,
+  Send,
+  Settings,
+  Trash2,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { showToast } from '../../components/ui';
 import {
-  AI_FOCUS_TOPICS,
-  buildAiCoachingPrompt,
-} from '../../domain/ai-prompt-builder';
-import { build12WeekForecast } from '../../domain/e1rm-engine';
-import {
-  calculateCnsFatigue,
-  getMondayIsoDate,
-} from '../../domain/fatigue-engine';
-import type { AiFocusTopic } from '../../domain/types';
-import { calculateWeeklyMuscleVolume } from '../../domain/volume-engine';
+  COACH_CONDITION_TAGS,
+  type CoachRequest,
+} from '../../domain/ai-coach';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
+import {
+  isGitHubSyncConfigured,
+  loadGitHubSyncConfig,
+} from '../../services/github-sync-storage';
+import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
-import { GeminiDirectCoach } from './GeminiDirectCoach';
 
 export interface CoachViewProps {
   onOpenSettings: () => void;
 }
 
-const CONDITION_TAGS = [
-  '컨디션 가벼움',
-  '수면 부족',
-  '하체 피로 누적',
-  '허리 뻐근함',
-] as const;
+const MAX_RECENT_REQUESTS = 10;
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (
-    typeof navigator !== 'undefined' &&
-    navigator.clipboard &&
-    typeof navigator.clipboard.writeText === 'function'
-  ) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall back to execCommand when clipboard permissions fail
-    }
+function formatLocalTimestamp(iso: string | null): string {
+  if (!iso) return '시간 정보 없음';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '시간 정보 없음';
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
+function summarizeRequest(request: CoachRequest): string {
+  const parts: string[] = [];
+  if (request.tags.length > 0) {
+    parts.push(request.tags.join(', '));
   }
-
-  if (typeof document === 'undefined') {
-    return false;
+  if (request.note.trim().length > 0) {
+    parts.push(request.note.trim());
   }
-
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.top = '-9999px';
-  textarea.style.left = '-9999px';
-  document.body.appendChild(textarea);
-  textarea.select();
-
-  try {
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    document.body.removeChild(textarea);
-  }
+  return parts.join(' / ');
 }
 
 export function CoachView({ onOpenSettings }: CoachViewProps) {
-  const currentCycleWeek = useWorkoutStore((s) => s.currentCycleWeek);
-  const userProfile = useWorkoutStore((s) => s.userProfile);
-  const weightLogs = useWorkoutStore((s) => s.weightLogs);
-  const f45Logs = useWorkoutStore((s) => s.f45Logs);
-  const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
-  const geminiApiKey = useWorkoutStore((s) => s.settings.geminiApiKey);
+  const aiCoachReport = useWorkoutStore((s) => s.aiCoachReport);
+  const coachRequests = useWorkoutStore((s) => s.coachRequests);
+  const syncMeta = useWorkoutStore((s) => s.syncMeta);
+  const addCoachRequest = useWorkoutStore((s) => s.addCoachRequest);
+  const removeCoachRequest = useWorkoutStore((s) => s.removeCoachRequest);
+
+  const isSyncing = useSyncUiStore((s) => s.isSyncing);
+  const configVersion = useSyncUiStore((s) => s.configVersion);
 
   const { triggerTapHaptic } = useSoundHaptics();
 
-  const [selectedTopics, setSelectedTopics] = useState<AiFocusTopic[]>([
-    'strength_plateau',
-  ]);
-  const [selectedConditions, setSelectedConditions] = useState<string[]>([]);
-  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitFeedback, setSubmitFeedback] = useState<{
+    tone: 'success' | 'pending';
+    text: string;
+  } | null>(null);
 
-  const todayISO = getLocalTodayIso();
-  const mondayISO = getMondayIsoDate(todayISO);
+  const isSyncConfigured = useMemo(() => {
+    void configVersion;
+    return isGitHubSyncConfigured(loadGitHubSyncConfig());
+  }, [configVersion, syncMeta.lastPullAt, syncMeta.lastPushAt]);
 
-  const forecast = build12WeekForecast({
-    weightLogs,
-    baseOneRm: userProfile.baseOneRm,
-    currentCycleWeek,
-    bodyweightKg: userProfile.weightKg,
-  });
+  const sortedRecentRequests = useMemo(() => {
+    return [...coachRequests]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, MAX_RECENT_REQUESTS);
+  }, [coachRequests]);
 
-  const cnsFatigue = calculateCnsFatigue({
-    referenceDateISO: todayISO,
-    cycleWeek: currentCycleWeek,
-    weightLogs,
-    f45Logs,
-    recoveryLogs,
-  });
+  const requestById = useMemo(() => {
+    const map = new Map<string, CoachRequest>();
+    for (const item of coachRequests) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [coachRequests]);
 
-  const weeklyVolume = calculateWeeklyMuscleVolume({
-    weekStartISO: mondayISO,
-    weightLogs,
-    cycleWeek: currentCycleWeek,
-  });
+  const handledIdSet = useMemo(
+    () => new Set(aiCoachReport?.handledRequestIds ?? []),
+    [aiCoachReport],
+  );
 
-  const customNote =
-    selectedConditions.length > 0
-      ? `현재 컨디션 체크: ${selectedConditions.join(', ')}`
-      : undefined;
+  const pendingRequestDateSet = useMemo(
+    () => new Set(syncMeta.pendingRequestDates),
+    [syncMeta.pendingRequestDates],
+  );
 
-  const prompt = buildAiCoachingPrompt({
-    referenceDateISO: todayISO,
-    cycleWeek: currentCycleWeek,
-    profile: userProfile,
-    cnsFatigue,
-    forecast,
-    weeklyVolume,
-    recentWeightLogs: weightLogs,
-    recentF45Logs: f45Logs,
-    recentRecoveryLogs: recoveryLogs,
-    focusTopics: selectedTopics,
-    customNote,
-  });
+  const canSubmit =
+    (selectedTags.length > 0 || noteDraft.trim().length > 0) && !isSubmitting;
 
-  const handleToggleTopic = (topicId: AiFocusTopic) => {
+  const handleToggleTag = (tag: string) => {
     triggerTapHaptic();
-    setSelectedTopics((prev) => {
-      if (prev.includes(topicId)) {
-        if (prev.length <= 1) return prev;
-        return prev.filter((id) => id !== topicId);
-      }
-      return [...prev, topicId];
-    });
-  };
-
-  const handleToggleCondition = (tag: string) => {
-    triggerTapHaptic();
-    setSelectedConditions((prev) =>
+    setSelectedTags((prev) =>
       prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag],
     );
   };
 
-  const handleCopyPrompt = async () => {
+  const handleRefreshSync = async () => {
     triggerTapHaptic();
-    const copied = await copyTextToClipboard(prompt);
-    if (copied) {
-      showToast('복사했어요. Claude나 Gemini에 붙여넣으세요');
+    if (!isGitHubSyncConfigured(loadGitHubSyncConfig())) {
+      onOpenSettings();
+      return;
+    }
+
+    const result = await syncManager.syncNow();
+    if (result.ok) {
+      if (result.pull.coachStatus === 'loaded') {
+        showToast('최신 AI 코칭 리포트를 불러왔어요');
+      } else {
+        showToast('동기화를 마쳤어요. 아직 도착한 코칭 리포트는 없어요');
+      }
     } else {
-      showToast('복사에 실패했어요. 미리보기를 열어 직접 복사해 주세요');
-      setIsPreviewOpen(true);
+      showToast(result.error ?? '동기화를 완료하지 못했어요');
+    }
+  };
+
+  const handleSubmitRequest = async () => {
+    if (!canSubmit) return;
+    triggerTapHaptic();
+
+    const todayISO = getLocalTodayIso();
+    const created = addCoachRequest({
+      dateISO: todayISO,
+      tags: selectedTags,
+      note: noteDraft,
+    });
+    if (!created) return;
+
+    setSelectedTags([]);
+    setNoteDraft('');
+
+    const configuredNow = isGitHubSyncConfigured(loadGitHubSyncConfig());
+    if (!configuredNow) {
+      setSubmitFeedback({
+        tone: 'pending',
+        text: '기기에 저장했어요. GitHub 동기화를 연결하면 코치에게 전달돼요.',
+      });
+      showToast('요청을 기기에 저장했어요');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const pushResult = await syncManager.pushPendingChanges();
+      if (pushResult.ok) {
+        setSubmitFeedback({
+          tone: 'success',
+          text: '요청을 저장하고 GitHub 데이터 저장소에 전달했어요.',
+        });
+        showToast('코치에게 요청을 전달했어요');
+      } else {
+        setSubmitFeedback({
+          tone: 'pending',
+          text: '기기에 먼저 저장했어요. 온라인이 되면 자동으로 전달돼요.',
+        });
+        showToast('기기에 저장했어요. 나중에 자동으로 전달돼요');
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDeleteRequest = async (requestId: string) => {
+    triggerTapHaptic();
+    removeCoachRequest(requestId);
+    showToast('남긴 요청을 삭제했어요');
+
+    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
+      await syncManager.pushPendingChanges();
     }
   };
 
@@ -159,161 +191,372 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
             AI 코치
           </h1>
           <p className="mt-0.5 text-[13px] font-medium text-[#4E5968]">
-            최근 14일 훈련 기록과 피로도를 정리해 드려요
+            최신 코칭 리포트를 확인하고 다음 훈련 요청을 남길 수 있어요
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          aria-label="설정 열기"
-          className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-        >
-          <Settings className="h-5 w-5" aria-hidden="true" />
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            disabled={isSyncing}
+            onClick={() => void handleRefreshSync()}
+            aria-label="코칭 리포트 새로고침"
+            className="inline-flex min-h-12 min-w-12 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-white px-3.5 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            <RefreshCw
+              className={`h-4 w-4 shrink-0 text-[#1B64DA] ${isSyncing ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span className="whitespace-nowrap">새로고침</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="설정 열기"
+            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            <Settings className="h-5 w-5" aria-hidden="true" />
+          </button>
+        </div>
       </header>
 
       <section
-        aria-label="코칭 질문 주제 및 컨디션 선택"
+        aria-label="최신 AI 코칭 리포트"
         className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5"
       >
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[17px] font-bold text-[#191F28]">
-              어떤 주제로 조언을 받을까요?
-            </h2>
-            <span className="shrink-0 whitespace-nowrap text-[12px] font-semibold text-[#6B7684] tabular-nums">
-              {selectedTopics.length}개 선택됨
-            </span>
-          </div>
+        {aiCoachReport ? (
+          <>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {aiCoachReport.basedOnLogDate ? (
+                  <span className="inline-flex items-center rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA] tabular-nums">
+                    기준 기록 {aiCoachReport.basedOnLogDate}
+                  </span>
+                ) : null}
+                <span className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                  생성 {formatLocalTimestamp(aiCoachReport.generatedAt)}
+                </span>
+              </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {AI_FOCUS_TOPICS.map((topic) => {
-              const isSelected = selectedTopics.includes(topic.id);
-              return (
-                <button
-                  key={topic.id}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => handleToggleTopic(topic.id)}
-                  className={`flex min-h-12 min-w-12 cursor-pointer items-center justify-between gap-2 rounded-[14px] px-4 py-3 text-left active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] ${
-                    isSelected
-                      ? 'bg-[#1B64DA] text-white hover:bg-[#1552B8]'
-                      : 'bg-[#F2F4F6] text-[#4E5968] hover:bg-[#E5E8EB]'
-                  }`}
+              <h2 className="text-[18px] font-bold leading-snug tracking-tight text-[#191F28]">
+                {aiCoachReport.headline}
+              </h2>
+            </div>
+
+            <div className="space-y-3">
+              <div className="rounded-[16px] bg-[#F8FAFC] p-4 space-y-1">
+                <h3 className="text-[13px] font-bold text-[#1B64DA]">
+                  운동 분석
+                </h3>
+                <p className="text-[14px] leading-relaxed text-[#191F28]">
+                  {aiCoachReport.sections.training}
+                </p>
+              </div>
+
+              <div className="rounded-[16px] bg-[#F8FAFC] p-4 space-y-1">
+                <h3 className="text-[13px] font-bold text-[#1B64DA]">
+                  회복 상태
+                </h3>
+                <p className="text-[14px] leading-relaxed text-[#191F28]">
+                  {aiCoachReport.sections.recovery}
+                </p>
+              </div>
+
+              {aiCoachReport.sections.nutrition?.trim() ? (
+                <div className="rounded-[16px] bg-[#F8FAFC] p-4 space-y-1">
+                  <h3 className="text-[13px] font-bold text-[#1B64DA]">
+                    식단 피드백
+                  </h3>
+                  <p className="text-[14px] leading-relaxed text-[#191F28]">
+                    {aiCoachReport.sections.nutrition}
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="rounded-[16px] bg-[#F8FAFC] p-4 space-y-1">
+                <h3 className="text-[13px] font-bold text-[#1B64DA]">
+                  다음 세션 전략
+                </h3>
+                <p className="text-[14px] leading-relaxed text-[#191F28]">
+                  {aiCoachReport.sections.nextFocus}
+                </p>
+              </div>
+            </div>
+
+            {aiCoachReport.actionItems.length > 0 ? (
+              <div className="space-y-2.5 border-t border-[#F2F4F6] pt-4">
+                <h3 className="text-[15px] font-bold text-[#191F28]">
+                  실행 포인트
+                </h3>
+                <ol className="space-y-2">
+                  {aiCoachReport.actionItems.map((item, index) => (
+                    <li
+                      key={`${index}-${item}`}
+                      className="flex items-start gap-2.5 text-[14px] leading-relaxed text-[#191F28]"
+                    >
+                      <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#E8F3FF] text-[12px] font-bold text-[#1B64DA] tabular-nums">
+                        {index + 1}
+                      </span>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
+
+            {aiCoachReport.replyToRequests.length > 0 ? (
+              <div className="space-y-3 border-t border-[#F2F4F6] pt-4">
+                <div className="flex items-center gap-1.5">
+                  <MessageSquare
+                    className="h-4 w-4 shrink-0 text-[#1B64DA]"
+                    aria-hidden="true"
+                  />
+                  <h3 className="text-[15px] font-bold text-[#191F28]">
+                    남긴 요청에 대한 코치 답변
+                  </h3>
+                </div>
+
+                <div className="space-y-2.5">
+                  {aiCoachReport.replyToRequests.map((reply) => {
+                    const matched = requestById.get(reply.requestId);
+                    return (
+                      <div
+                        key={reply.requestId}
+                        className="rounded-[16px] bg-[#E8F3FF]/60 p-4 space-y-2"
+                      >
+                        {matched ? (
+                          <div className="space-y-1">
+                            <p className="text-[12px] font-semibold text-[#4E5968] tabular-nums">
+                              내 요청 ({matched.dateISO})
+                            </p>
+                            <p className="text-[13px] font-semibold text-[#191F28]">
+                              {summarizeRequest(matched)}
+                            </p>
+                          </div>
+                        ) : null}
+                        <p className="text-[14px] leading-relaxed text-[#191F28]">
+                          {reply.answer}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <h2 className="text-[17px] font-bold text-[#191F28]">
+                {isSyncConfigured
+                  ? '아직 도착한 코칭 리포트가 없어요'
+                  : '아직 코칭 리포트가 없어요'}
+              </h2>
+              <p className="text-[14px] leading-relaxed text-[#4E5968]">
+                {isSyncConfigured
+                  ? '정기 AI 점검이 완료되면 여기에서 최신 운동과 회복 리포트를 볼 수 있어요.'
+                  : 'GitHub 데이터 저장소를 연결하면 최신 AI 코칭 리포트를 자동으로 불러와요.'}
+              </p>
+              {syncMeta.lastAiCoachStatus === 'error' && syncMeta.lastError ? (
+                <p
+                  role="alert"
+                  className="rounded-[12px] bg-[#FFEBEE] px-3.5 py-2.5 text-[13px] font-semibold text-[#C92A2A]"
                 >
-                  <span className="text-[14px] font-bold">{topic.label}</span>
-                  {isSelected ? (
-                    <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+                  {syncMeta.lastError}
+                </p>
+              ) : null}
+            </div>
 
-        <div className="space-y-3 border-t border-[#F2F4F6] pt-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[16px] font-bold text-[#191F28]">
-              오늘 몸 상태 메모 추가
-            </h2>
-            <span className="shrink-0 whitespace-nowrap text-[12px] font-medium text-[#6B7684]">
-              선택 사항
-            </span>
+            {isSyncConfigured ? (
+              <button
+                type="button"
+                disabled={isSyncing}
+                onClick={() => void handleRefreshSync()}
+                className="inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] bg-[#1B64DA] px-4 text-[15px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>지금 동기화</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] bg-[#1B64DA] px-4 text-[15px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              >
+                <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>GitHub 동기화 설정</span>
+              </button>
+            )}
           </div>
-
-          <div className="flex flex-wrap gap-2">
-            {CONDITION_TAGS.map((tag) => {
-              const isSelected = selectedConditions.includes(tag);
-              return (
-                <button
-                  key={tag}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => handleToggleCondition(tag)}
-                  className={`inline-flex min-h-12 min-w-12 cursor-pointer items-center whitespace-nowrap rounded-full px-4 text-[13px] font-bold active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] ${
-                    isSelected
-                      ? 'bg-[#1B64DA] text-white hover:bg-[#1552B8]'
-                      : 'bg-[#F2F4F6] text-[#4E5968] hover:bg-[#E5E8EB]'
-                  }`}
-                >
-                  {tag}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        )}
       </section>
 
       <section
-        aria-label="프롬프트 복사 및 AI 연결"
-        className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4"
+        aria-label="코치에게 상태와 요청 남기기"
+        className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5"
       >
-        <div>
-          <button
-            type="button"
-            aria-expanded={isPreviewOpen}
-            onClick={() => setIsPreviewOpen((prev) => !prev)}
-            className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-3 rounded-[14px] bg-[#F2F4F6] px-4 text-left active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            <span className="text-[14px] font-semibold text-[#191F28]">
-              {isPreviewOpen
-                ? '프롬프트 미리보기 접기'
-                : '프롬프트 미리보기 펼치기'}
-            </span>
-            <ChevronDown
-              aria-hidden="true"
-              className={`h-5 w-5 shrink-0 text-[#4E5968] transition-transform duration-150 ${
-                isPreviewOpen ? 'rotate-180' : ''
-              }`}
-            />
-          </button>
+        <div className="space-y-1">
+          <h2 className="text-[17px] font-bold text-[#191F28]">
+            코치에게 상태와 요청 남기기
+          </h2>
+          <p className="text-[13px] leading-relaxed text-[#4E5968]">
+            운동 강도와 루틴 조정에 참고할 컨디션이나 요청을 남겨 주세요.
+          </p>
+        </div>
 
-          {isPreviewOpen ? (
-            <div className="mt-3 rounded-[14px] bg-[#F2F4F6] p-4">
-              <pre className="whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-[#4E5968] tabular-nums">
-                {prompt}
-              </pre>
-            </div>
-          ) : null}
+        <div className="flex flex-wrap gap-2" role="group" aria-label="컨디션 태그">
+          {COACH_CONDITION_TAGS.map((tag) => {
+            const isSelected = selectedTags.includes(tag);
+            return (
+              <button
+                key={tag}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => handleToggleTag(tag)}
+                className={`inline-flex min-h-12 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-4 text-[13px] font-bold active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] ${
+                  isSelected
+                    ? 'bg-[#1B64DA] text-white hover:bg-[#1552B8]'
+                    : 'bg-[#F2F4F6] text-[#4E5968] hover:bg-[#E5E8EB]'
+                }`}
+              >
+                {isSelected ? (
+                  <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : null}
+                <span>{tag}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-2">
+          <label
+            htmlFor="coach-request-note"
+            className="block text-[14px] font-semibold text-[#191F28]"
+          >
+            코치에게 남길 메모
+          </label>
+          <textarea
+            id="coach-request-note"
+            rows={3}
+            value={noteDraft}
+            onChange={(event) => setNoteDraft(event.target.value)}
+            placeholder="내일 스쿼트 대신 상체나 무릎 부담이 적은 루틴으로 바꾸고 싶어요"
+            className="w-full resize-none rounded-[14px] bg-[#F2F4F6] px-4 py-3 text-base leading-relaxed text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          />
         </div>
 
         <button
           type="button"
-          onClick={() => void handleCopyPrompt()}
-          className="inline-flex min-h-[56px] w-full cursor-pointer items-center justify-center gap-2 rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          disabled={!canSubmit}
+          onClick={() => void handleSubmitRequest()}
+          className="inline-flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-[16px] bg-[#1B64DA] px-5 text-[16px] font-bold text-white hover:bg-[#1552B8] disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
         >
-          <Copy className="h-5 w-5" aria-hidden="true" />
-          <span>프롬프트 복사하기</span>
+          <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{isSubmitting ? '전달 중...' : '코치에게 전달'}</span>
         </button>
 
-        <div className="grid grid-cols-2 gap-2">
-          <a
-            href="https://claude.ai/new"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex min-h-12 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-2.5 text-[13px] font-bold text-[#191F28] min-[380px]:px-3 min-[380px]:text-[14px] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+        {submitFeedback ? (
+          <p
+            role="status"
+            className={`rounded-[14px] px-4 py-3 text-[13px] font-semibold ${
+              submitFeedback.tone === 'success'
+                ? 'bg-[#E8FAF0] text-[#027A48]'
+                : 'bg-[#F2F4F6] text-[#4E5968]'
+            }`}
           >
-            <span>Claude 열기</span>
-            <ExternalLink className="h-4 w-4 shrink-0 text-[#4E5968]" aria-hidden="true" />
-          </a>
+            {submitFeedback.text}
+          </p>
+        ) : null}
 
-          <a
-            href="https://gemini.google.com/app"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex min-h-12 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-2.5 text-[13px] font-bold text-[#191F28] min-[380px]:px-3 min-[380px]:text-[14px] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            <span>Gemini 열기</span>
-            <ExternalLink className="h-4 w-4 shrink-0 text-[#4E5968]" aria-hidden="true" />
-          </a>
+        <p className="text-[12px] leading-relaxed text-[#6B7684]">
+          남긴 요청은 다음 정기 AI 점검에 반영되고, 급한 조정은 Orca 채팅에서 바로 요청할 수 있어요.
+        </p>
+
+        <div className="space-y-3 border-t border-[#F2F4F6] pt-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[15px] font-bold text-[#191F28]">
+              최근 남긴 요청
+            </h3>
+            {syncMeta.pendingRequestDates.length > 0 ? (
+              <span className="inline-flex items-center rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11px] font-bold text-[#B54708] tabular-nums">
+                전송 대기 {syncMeta.pendingRequestDates.length}건
+              </span>
+            ) : null}
+          </div>
+
+          {sortedRecentRequests.length === 0 ? (
+            <p className="rounded-[14px] bg-[#F8FAFC] px-4 py-4 text-[13px] font-medium text-[#6B7684]">
+              아직 남긴 요청이 없어요. 위에서 태그나 메모를 입력해 코치에게 전달해 보세요.
+            </p>
+          ) : (
+            <ul className="space-y-2.5">
+              {sortedRecentRequests.map((req) => {
+                const isHandled = handledIdSet.has(req.id);
+                const isPendingUpload = pendingRequestDateSet.has(req.dateISO);
+                return (
+                  <li
+                    key={req.id}
+                    className="rounded-[16px] bg-[#F8FAFC] p-4 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                          {req.dateISO}
+                        </span>
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                            isHandled
+                              ? 'bg-[#E8FAF0] text-[#027A48]'
+                              : 'bg-[#E5E8EB] text-[#4E5968]'
+                          }`}
+                        >
+                          {isHandled ? '반영됨' : '대기 중'}
+                        </span>
+                        {isPendingUpload ? (
+                          <span className="inline-flex items-center rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11px] font-bold text-[#B54708]">
+                            전송 대기
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-label="요청 삭제"
+                        onClick={() => void handleDeleteRequest(req.id)}
+                        className="inline-flex min-h-10 min-w-10 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#6B7684] hover:bg-[#E5E8EB] hover:text-[#191F28] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    {req.tags.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {req.tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-[12px] font-bold text-[#1B64DA]"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {req.note.trim().length > 0 ? (
+                      <p className="text-[14px] leading-relaxed text-[#191F28]">
+                        {req.note}
+                      </p>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
-
-        <GeminiDirectCoach
-          prompt={prompt}
-          apiKey={geminiApiKey}
-          onOpenSettings={onOpenSettings}
-        />
       </section>
     </main>
   );

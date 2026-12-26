@@ -1,6 +1,10 @@
+import {
+  AiCoachReportSchema,
+  type AiCoachReport,
+} from '../domain/ai-coach';
 import { AiPlanSchema, type AiPlan } from '../domain/ai-plan';
 import type { GitHubSyncConfig } from './github-sync-storage';
-import { AI_PLAN_PATH } from './sync-payloads';
+import { AI_COACH_PATH, AI_PLAN_PATH } from './sync-payloads';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
@@ -104,6 +108,10 @@ export type ReadAiPlanResult =
   | { status: 'not_found'; plan: null }
   | { status: 'ok'; plan: AiPlan; sha: string };
 
+export type ReadAiCoachReportResult =
+  | { status: 'not_found'; report: null }
+  | { status: 'ok'; report: AiCoachReport; sha: string };
+
 export type TestConnectionResult =
   | { ok: true; isPrivate: boolean; defaultBranch: string }
   | { ok: false; status?: number; error: string };
@@ -126,6 +134,9 @@ export interface GitHubSyncClient {
     commitMessage: string,
   ) => Promise<WriteJsonResult>;
   readAiPlan: (config: GitHubSyncConfig) => Promise<ReadAiPlanResult>;
+  readAiCoachReport: (
+    config: GitHubSyncConfig,
+  ) => Promise<ReadAiCoachReportResult>;
 }
 
 interface GitHubContentGetResponse {
@@ -350,10 +361,33 @@ export function createGitHubSyncClient(
     };
   }
 
+  async function readAiCoachReport(
+    config: GitHubSyncConfig,
+  ): Promise<ReadAiCoachReportResult> {
+    const result = await readJsonFile<unknown>(config, AI_COACH_PATH);
+    if (result.status === 'not_found') {
+      return { status: 'not_found', report: null };
+    }
+
+    const parsed = AiCoachReportSchema.safeParse(result.data);
+    if (!parsed.success) {
+      throw new GitHubSyncError(
+        'AI 코칭 리포트(ai/coach.json) 스키마가 현재 앱 버전과 맞지 않아요.',
+      );
+    }
+
+    return {
+      status: 'ok',
+      report: parsed.data,
+      sha: result.sha,
+    };
+  }
+
   return {
     testConnection,
     readJsonFile,
     writeJsonFile,
     readAiPlan,
+    readAiCoachReport,
   };
 }

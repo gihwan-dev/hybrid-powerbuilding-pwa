@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import {
+  AiCoachReportSchema,
+  CoachRequestSchema,
+} from '../domain/ai-coach';
+import {
   AiPlanSchema,
   DEFAULT_SYNC_META,
   SyncMetaSchema,
@@ -259,7 +263,6 @@ export const DietCycleConfigSchema = z.object({
 export const AppSettingsSchema = z.object({
   soundEnabled: z.boolean(),
   vibrationEnabled: z.boolean(),
-  geminiApiKey: z.string(),
   preferAlternatives: z.record(z.string(), z.boolean()),
 });
 
@@ -389,10 +392,26 @@ export const PersistedAppStateSchema = z.object({
   dietCycle: DietCycleConfigSchema.default(DEFAULT_DIET_CYCLE_CONFIG),
   hiitPlans: z.record(IsoDateSchema, HiitPlanSchema).default({}),
   aiPlan: AiPlanSchema.nullable().default(null),
+  aiCoachReport: AiCoachReportSchema.nullable().default(null),
+  coachRequests: z.array(CoachRequestSchema).default([]),
   dismissedAiPlanRevisions: z.array(z.string()).default([]),
   syncMeta: SyncMetaSchema.default(DEFAULT_SYNC_META),
 });
 
+export {
+  AiCoachReportSchema,
+  AiCoachRequestReplySchema,
+  AiCoachSectionsSchema,
+  COACH_CONDITION_TAGS,
+  CoachRequestSchema,
+} from '../domain/ai-coach';
+export type {
+  AiCoachReport,
+  AiCoachRequestReply,
+  AiCoachSections,
+  CoachConditionTag,
+  CoachRequest,
+} from '../domain/ai-coach';
 export {
   AiExerciseOverrideSchema,
   AiPlanSchema,

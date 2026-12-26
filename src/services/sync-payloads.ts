@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CoachRequestSchema } from '../domain/ai-coach';
 import { getDefaultWeekFor } from '../domain/day-plan';
 import { summarizeDietDay } from '../domain/diet';
 import { extractCurrentLiftE1rms } from '../domain/e1rm-engine';
@@ -25,9 +26,17 @@ import {
 } from '../store/schemas';
 
 export const AI_PLAN_PATH = 'ai/plan.json';
+export const AI_COACH_PATH = 'ai/coach.json';
 
 export function buildDailyLogPath(dateISO: string, deviceId: string): string {
   return `logs/${dateISO}.${deviceId}.json`;
+}
+
+export function buildDailyRequestsPath(
+  dateISO: string,
+  deviceId: string,
+): string {
+  return `requests/${dateISO}.${deviceId}.json`;
 }
 
 export function buildProfileSnapshotPath(deviceId: string): string {
@@ -96,8 +105,17 @@ export const ProfileSnapshotFileSchema = z.object({
   dismissedAiPlanRevisions: z.array(z.string()),
 });
 
+export const CoachRequestsFileSchema = z.object({
+  schemaVersion: z.literal(1),
+  dateISO: IsoDateSchema,
+  deviceId: z.string().min(1),
+  updatedAt: z.string().min(1),
+  requests: z.array(CoachRequestSchema),
+});
+
 export type DailySyncLogFile = z.infer<typeof DailySyncLogFileSchema>;
 export type ProfileSnapshotFile = z.infer<typeof ProfileSnapshotFileSchema>;
+export type CoachRequestsFile = z.infer<typeof CoachRequestsFileSchema>;
 
 export function buildDailySyncLogPayload(
   state: PersistedAppState,
@@ -211,5 +229,35 @@ export function buildProfileSnapshotPayload(
     preferAlternatives: { ...state.settings.preferAlternatives },
     activeAiPlanRevision: state.aiPlan?.revision ?? null,
     dismissedAiPlanRevisions: [...state.dismissedAiPlanRevisions],
+  };
+}
+
+/**
+ * Builds an explicitly whitelisted daily coach requests snapshot for
+ * requests/<YYYY-MM-DD>.<deviceId>.json. Never includes PAT or local secrets.
+ */
+export function buildDailyCoachRequestsPayload(
+  state: PersistedAppState,
+  dateISO: string,
+  deviceId: string,
+  nowIso: string = new Date().toISOString(),
+): CoachRequestsFile {
+  const requests = state.coachRequests
+    .filter((item) => item.dateISO === dateISO)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map((item) => ({
+      id: item.id,
+      createdAt: item.createdAt,
+      dateISO: item.dateISO,
+      tags: [...item.tags],
+      note: item.note,
+    }));
+
+  return {
+    schemaVersion: 1,
+    dateISO,
+    deviceId,
+    updatedAt: nowIso,
+    requests,
   };
 }

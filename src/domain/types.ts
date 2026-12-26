@@ -297,12 +297,6 @@ export interface WarmupSet {
   plateBreakdown: PlateBreakdown | null;
 }
 
-export type AiFocusTopic =
-  | 'overall_balance'
-  | 'strength_plateau'
-  | 'f45_fatigue'
-  | 'deload_strategy';
-
 export type SlotKind = 'lift' | 'pt' | 'hiit' | 'rest';
 
 export type WeekLayout = Record<DayKey, SlotKind>;

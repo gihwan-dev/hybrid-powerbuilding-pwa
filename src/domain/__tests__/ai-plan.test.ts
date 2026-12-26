@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AiCoachReportSchema,
+  CoachRequestSchema,
+} from '../ai-coach';
+import {
   AiPlanSchema,
   applyAiSessionOverride,
   findMatchingAiSessionOverride,
@@ -234,5 +238,34 @@ describe('AI plan parsing, override application, and conflict protection', () =>
     expect(store.getState().activeSession?.exercises[0]?.sets[0]?.weightKg).toBe(
       120,
     );
+  });
+
+  it('validates AiCoachReportSchema defaults for optional nutrition, actionItems, handledRequestIds, and replyToRequests', () => {
+    const minimalReport = AiCoachReportSchema.parse({
+      schemaVersion: 1,
+      revision: '2026-12-26T14:17:00Z',
+      generatedAt: '2026-12-26T14:17:00Z',
+      basedOnLogDate: '2026-12-26',
+      headline: '하체 피로가 살짝 올라와 강도를 조절할 시점이에요',
+      sections: {
+        training: '최근 3회 세션에서 탑세트 볼륨을 안정적으로 소화했어요.',
+        recovery: '수면 시간과 하체 피로를 함께 살펴볼 필요가 있어요.',
+        nextFocus: '다음 세션은 RIR 2 이상 여유를 두고 진행해요.',
+      },
+    });
+
+    expect(minimalReport.sections.nutrition).toBeUndefined();
+    expect(minimalReport.actionItems).toEqual([]);
+    expect(minimalReport.handledRequestIds).toEqual([]);
+    expect(minimalReport.replyToRequests).toEqual([]);
+
+    const parsedRequest = CoachRequestSchema.parse({
+      id: 'req_1798279200000_ab12cd',
+      createdAt: '2026-12-26T13:00:00.000Z',
+      dateISO: '2026-12-26',
+      tags: ['무릎 통증'],
+      note: '내일 스쿼트 대신 상체 루틴으로 조정하고 싶어요',
+    });
+    expect(parsedRequest.tags).toEqual(['무릎 통증']);
   });
 });
