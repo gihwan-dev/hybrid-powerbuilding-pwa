@@ -12,6 +12,7 @@ import {
   calculateCnsFatigue,
   getMondayIsoDate,
 } from '../../domain/fatigue-engine';
+import { getMesocycleProgress } from '../../domain/mesocycle';
 import { countPtSessionsInWeek, resolveWeekLayout } from '../../domain/day-plan';
 import { getProgram } from '../../domain/program';
 import { DAY_ORDER } from '../../domain/routine-model-a';
@@ -24,6 +25,7 @@ import {
   BodyMetricsDashboardSection,
   TrainingGoalSheet,
 } from '../body-metrics';
+import { CycleStatusCard, CycleSwitchSheet } from '../mesocycle';
 import { CnsFatigueCard } from './CnsFatigueCard';
 import { E1rmForecastChart } from './E1rmForecastChart';
 import { MesocycleTimeline } from './MesocycleTimeline';
@@ -59,6 +61,8 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
   const ptLogs = useWorkoutStore((s) => s.ptLogs);
   const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
   const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
+  const activeCycle = useWorkoutStore((s) => s.activeCycle);
+  const cycleHistory = useWorkoutStore((s) => s.cycleHistory);
 
   const { triggerTapHaptic } = useSoundHaptics();
   const [selectedSeries, setSelectedSeries] =
@@ -66,9 +70,13 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
   const [isDemoResetSheetOpen, setIsDemoResetSheetOpen] = useState(false);
   const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
   const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
+  const [isCycleSheetOpen, setIsCycleSheetOpen] = useState(false);
 
   const todayISO = getLocalTodayIso();
   const mondayISO = getMondayIsoDate(todayISO);
+  const activeCycleProgress = activeCycle
+    ? getMesocycleProgress(activeCycle, todayISO)
+    : null;
 
   const bodyMetrics = useMemo(
     () =>
@@ -115,7 +123,12 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
     weekStartISO: mondayISO,
     weightLogs,
     cycleWeek: currentCycleWeek,
+    activeCyclePhase: activeCycle?.phase ?? null,
+    isCycleDeloadWeek: activeCycleProgress?.isDeloadWeek ?? false,
   });
+  const isVolumeDeload = activeCycleProgress
+    ? activeCycleProgress.isDeloadWeek
+    : currentCycleWeek === 6;
 
   const activeSeries = forecast.series[selectedSeries];
 
@@ -147,6 +160,16 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
           <Settings className="h-5 w-5" aria-hidden="true" />
         </button>
       </header>
+
+      <CycleStatusCard
+        activeCycle={activeCycle}
+        todayISO={todayISO}
+        historyCount={cycleHistory.length}
+        onOpenSwitchSheet={() => {
+          triggerTapHaptic();
+          setIsCycleSheetOpen(true);
+        }}
+      />
 
       <BodyMetricsDashboardSection
         summary={bodyMetrics}
@@ -221,7 +244,7 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
 
       <MuscleVolumeCard
         summaries={weeklyVolume}
-        isDeloadWeek={currentCycleWeek === 6}
+        isDeloadWeek={isVolumeDeload}
         {...(ptSummary ? { ptSummary } : {})}
       />
 
@@ -240,6 +263,11 @@ export function DashboardView({ onOpenSettings }: DashboardViewProps) {
       <TrainingGoalSheet
         open={isGoalSheetOpen}
         onClose={() => setIsGoalSheetOpen(false)}
+      />
+
+      <CycleSwitchSheet
+        open={isCycleSheetOpen}
+        onClose={() => setIsCycleSheetOpen(false)}
       />
 
       <BottomSheet

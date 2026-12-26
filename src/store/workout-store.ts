@@ -28,6 +28,16 @@ import { calculateE1rm, extractCurrentLiftE1rms } from '../domain/e1rm-engine';
 import { addIsoDays, getDayKeyFromIsoDate } from '../domain/fatigue-engine';
 import { clamp, roundToHalf } from '../domain/math';
 import {
+  CYCLE_PHASE_META,
+  CyclePhaseIdSchema,
+  applyMesocycleToSession,
+  computeCompletedCycleWeeks,
+  type ActiveMesocycle,
+  type AiCycleProposal,
+  type CyclePhaseId,
+  type MesocycleHistoryEntry,
+} from '../domain/mesocycle';
+import {
   applyHighCnsTrim,
   prescribeSession,
   recalculateLiveBackoff,
@@ -406,6 +416,9 @@ function buildDefaultDemoPersistedState(
     syncMeta: cloneSyncMeta(),
     trainingGoal: cloneTrainingGoal(),
     bodyCheckInLogs: {},
+    activeCycle: null,
+    cycleHistory: [],
+    dismissedCycleProposalIds: [],
   };
 }
 
@@ -438,6 +451,9 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     syncMeta: cloneSyncMeta(),
     trainingGoal: cloneTrainingGoal(),
     bodyCheckInLogs: {},
+    activeCycle: null,
+    cycleHistory: [],
+    dismissedCycleProposalIds: [],
   };
 }
 
@@ -494,6 +510,9 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     syncMeta: state.syncMeta,
     trainingGoal: state.trainingGoal,
     bodyCheckInLogs: state.bodyCheckInLogs,
+    activeCycle: state.activeCycle,
+    cycleHistory: state.cycleHistory,
+    dismissedCycleProposalIds: state.dismissedCycleProposalIds,
   };
 }
 
@@ -600,6 +619,27 @@ function upsertDietLog(dietLogs: DietDayLog[], next: DietDayLog): DietDayLog[] {
 function createSessionId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
   return `${prefix}_${Date.now()}_${rand}`;
+}
+
+function closeActiveCycleToHistory(
+  activeCycle: ActiveMesocycle,
+  endDateISO: string,
+  summaryNote?: string,
+): MesocycleHistoryEntry {
+  const completedWeeks = computeCompletedCycleWeeks(
+    activeCycle.startDateISO,
+    endDateISO,
+  );
+  const trimmedNote = summaryNote?.trim();
+  return {
+    id: activeCycle.id,
+    phase: activeCycle.phase,
+    startDateISO: activeCycle.startDateISO,
+    endDateISO,
+    plannedWeeks: activeCycle.plannedWeeks,
+    completedWeeks,
+    ...(trimmedNote ? { summaryNote: trimmedNote } : {}),
+  };
 }
 
 function buildActiveExerciseFromPrescribed(
@@ -1121,6 +1161,18 @@ export interface WorkoutStoreActions {
   updateBaseOneRm: (patch: Partial<OneRmMap>) => void;
   saveBodyCheckIn: (input: SaveBodyCheckInInput) => DailyBodyCheckInLog | null;
   updateTrainingGoal: (patch: Partial<TrainingGoalProfile>) => void;
+  acceptCycleProposal: (
+    proposal: AiCycleProposal,
+    chosenPhase?: CyclePhaseId,
+    customWeeks?: number,
+  ) => ActiveMesocycle | null;
+  dismissCycleProposal: (proposalId: string) => void;
+  startManualCycle: (
+    phase: CyclePhaseId,
+    plannedWeeks: number,
+    reason?: string,
+  ) => ActiveMesocycle | null;
+  clearActiveCycle: (summaryNote?: string) => void;
   setCycleWeek: (week: CycleWeek) => void;
   advanceToNextCycle: () => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
@@ -1210,10 +1262,14 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             : getLocalTodayIso();
 
           const template = findTemplateById(options?.templateId);
+          const effectiveCycleWeek: CycleWeek =
+            state.activeCycle && state.currentCycleWeek === 6
+              ? 1
+              : state.currentCycleWeek;
           const prescribed = prescribeSession({
             dayKey,
             ...(template ? { template } : {}),
-            cycleWeek: state.currentCycleWeek,
+            cycleWeek: effectiveCycleWeek,
             weightLogs: state.weightLogs,
             baseOneRm: state.userProfile.baseOneRm,
             preferAlternatives: state.settings.preferAlternatives,
@@ -1228,6 +1284,14 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           let finalPrescribed = shouldTrim
             ? applyHighCnsTrim(prescribed)
             : prescribed;
+
+          if (state.activeCycle) {
+            finalPrescribed = applyMesocycleToSession(
+              finalPrescribed,
+              state.activeCycle,
+              dateISO,
+            ).session;
+          }
 
           const lookupTemplateId =
             options?.baseTemplateId ?? finalPrescribed.templateId;
@@ -1634,16 +1698,27 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           };
 
           const sessionTemplate = findTemplateById(session.templateId);
+          const effectiveCycleWeek: CycleWeek =
+            state.activeCycle && session.cycleWeek === 6
+              ? 1
+              : session.cycleWeek;
           let prescribed = prescribeSession({
             dayKey: session.dayKey,
             ...(sessionTemplate ? { template: sessionTemplate } : {}),
-            cycleWeek: session.cycleWeek,
+            cycleWeek: effectiveCycleWeek,
             weightLogs: state.weightLogs,
             baseOneRm: state.userProfile.baseOneRm,
             preferAlternatives: nextPreferAlternatives,
           });
           if (session.cnsTrimApplied) {
             prescribed = applyHighCnsTrim(prescribed);
+          }
+          if (state.activeCycle) {
+            prescribed = applyMesocycleToSession(
+              prescribed,
+              state.activeCycle,
+              session.dateISO,
+            ).session;
           }
 
           const matchedPrescribed = prescribed.exercises.find(
@@ -2377,6 +2452,149 @@ export function createWorkoutStore(customStorage?: Storage | null) {
               sexForBenchmarks: nextSex,
               preferredBlockWeeks: nextWeeks,
             },
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      acceptCycleProposal: (proposal, chosenPhase, customWeeks) => {
+        const targetPhase = chosenPhase ?? proposal.recommendedPhase;
+        const parsedPhase = CyclePhaseIdSchema.safeParse(targetPhase);
+        if (!parsedPhase.success || !proposal.proposalId.trim()) {
+          return null;
+        }
+        const phase = parsedPhase.data;
+        const rawWeeks = customWeeks ?? proposal.plannedWeeks;
+        const plannedWeeks = clamp(
+          Number.isFinite(rawWeeks) ? Math.round(rawWeeks) : proposal.plannedWeeks,
+          1,
+          8,
+        );
+        const todayISO = getLocalTodayIso();
+        const matchedAlt = proposal.alternatives.find(
+          (alt) => alt.phase === phase,
+        );
+        const reason =
+          phase !== proposal.recommendedPhase && matchedAlt
+            ? matchedAlt.title
+            : proposal.title;
+
+        let createdCycle: ActiveMesocycle | null = null;
+
+        commitPersisted((state) => {
+          const nextHistory = state.activeCycle
+            ? [
+                closeActiveCycleToHistory(
+                  state.activeCycle,
+                  todayISO,
+                  `${CYCLE_PHASE_META[phase].label} 전환으로 마감`,
+                ),
+                ...state.cycleHistory,
+              ]
+            : state.cycleHistory;
+
+          const nextCycle: ActiveMesocycle = {
+            id: createSessionId('cycle'),
+            phase,
+            startDateISO: todayISO,
+            plannedWeeks,
+            startedBy: 'ai_proposal',
+            proposalId: proposal.proposalId,
+            reason: reason.trim() || `${CYCLE_PHASE_META[phase].label} 제안 수락`,
+          };
+          createdCycle = nextCycle;
+
+          return {
+            activeCycle: nextCycle,
+            cycleHistory: nextHistory,
+            dismissedCycleProposalIds: state.dismissedCycleProposalIds.filter(
+              (id) => id !== proposal.proposalId,
+            ),
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+
+        return createdCycle;
+      },
+
+      dismissCycleProposal: (proposalId) => {
+        const trimmed = proposalId.trim();
+        if (!trimmed) return;
+        commitPersisted((state) => {
+          if (state.dismissedCycleProposalIds.includes(trimmed)) {
+            return null;
+          }
+          return {
+            dismissedCycleProposalIds: [
+              ...state.dismissedCycleProposalIds,
+              trimmed,
+            ],
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      startManualCycle: (phase, plannedWeeks, reason) => {
+        const parsedPhase = CyclePhaseIdSchema.safeParse(phase);
+        if (!parsedPhase.success) return null;
+        const safePhase = parsedPhase.data;
+        const safeWeeks = clamp(
+          Number.isFinite(plannedWeeks)
+            ? Math.round(plannedWeeks)
+            : CYCLE_PHASE_META[safePhase].defaultWeeks,
+          1,
+          8,
+        );
+        const todayISO = getLocalTodayIso();
+        const trimmedReason =
+          reason?.trim() || `${CYCLE_PHASE_META[safePhase].label} 수동 시작`;
+
+        let createdCycle: ActiveMesocycle | null = null;
+
+        commitPersisted((state) => {
+          const nextHistory = state.activeCycle
+            ? [
+                closeActiveCycleToHistory(
+                  state.activeCycle,
+                  todayISO,
+                  `${CYCLE_PHASE_META[safePhase].label} 전환으로 마감`,
+                ),
+                ...state.cycleHistory,
+              ]
+            : state.cycleHistory;
+
+          const nextCycle: ActiveMesocycle = {
+            id: createSessionId('cycle'),
+            phase: safePhase,
+            startDateISO: todayISO,
+            plannedWeeks: safeWeeks,
+            startedBy: 'manual',
+            reason: trimmedReason,
+          };
+          createdCycle = nextCycle;
+
+          return {
+            activeCycle: nextCycle,
+            cycleHistory: nextHistory,
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+
+        return createdCycle;
+      },
+
+      clearActiveCycle: (summaryNote) => {
+        const todayISO = getLocalTodayIso();
+        commitPersisted((state) => {
+          if (!state.activeCycle) return null;
+          const closed = closeActiveCycleToHistory(
+            state.activeCycle,
+            todayISO,
+            summaryNote?.trim() || '기본 모드로 되돌리기',
+          );
+          return {
+            activeCycle: null,
+            cycleHistory: [closed, ...state.cycleHistory],
             syncMeta: markProfileDirty(state.syncMeta),
           };
         });

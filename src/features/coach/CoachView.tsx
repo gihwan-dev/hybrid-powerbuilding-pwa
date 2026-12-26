@@ -15,6 +15,11 @@ import {
   type CoachRequest,
 } from '../../domain/ai-coach';
 import { TRAINING_GOAL_META } from '../../domain/body-metrics';
+import {
+  CYCLE_PHASE_META,
+  isCycleProposalActive,
+  type CyclePhaseId,
+} from '../../domain/mesocycle';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import {
   isGitHubSyncConfigured,
@@ -23,6 +28,11 @@ import {
 import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
+import {
+  CycleProposalCard,
+  CycleStatusCard,
+  CycleSwitchSheet,
+} from '../mesocycle';
 
 export interface CoachViewProps {
   onOpenSettings: () => void;
@@ -59,6 +69,13 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
   const syncMeta = useWorkoutStore((s) => s.syncMeta);
   const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
   const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
+  const activeCycle = useWorkoutStore((s) => s.activeCycle);
+  const cycleHistory = useWorkoutStore((s) => s.cycleHistory);
+  const dismissedCycleProposalIds = useWorkoutStore(
+    (s) => s.dismissedCycleProposalIds,
+  );
+  const acceptCycleProposal = useWorkoutStore((s) => s.acceptCycleProposal);
+  const dismissCycleProposal = useWorkoutStore((s) => s.dismissCycleProposal);
   const addCoachRequest = useWorkoutStore((s) => s.addCoachRequest);
   const removeCoachRequest = useWorkoutStore((s) => s.removeCoachRequest);
 
@@ -72,11 +89,52 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
   const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
+  const [isCycleSheetOpen, setIsCycleSheetOpen] = useState(false);
   const [submitFeedback, setSubmitFeedback] = useState<{
     tone: 'success' | 'pending';
     text: string;
   } | null>(null);
   const todayISO = getLocalTodayIso();
+
+  const activeProposal = useMemo(() => {
+    const proposal = aiCoachReport?.cycleProposal;
+    if (
+      !isCycleProposalActive(
+        proposal,
+        dismissedCycleProposalIds,
+        activeCycle,
+        todayISO,
+      )
+    ) {
+      return null;
+    }
+    return proposal ?? null;
+  }, [aiCoachReport, dismissedCycleProposalIds, activeCycle, todayISO]);
+
+  const handleAcceptProposal = (
+    chosenPhase?: CyclePhaseId,
+    customWeeks?: number,
+  ) => {
+    if (!activeProposal) return;
+    triggerTapHaptic();
+    const created = acceptCycleProposal(activeProposal, chosenPhase, customWeeks);
+    if (!created) return;
+    showToast(
+      `${CYCLE_PHASE_META[created.phase].label} ${created.plannedWeeks}주 사이클을 시작했어요`,
+    );
+    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
+      void syncManager.pushPendingChanges();
+    }
+  };
+
+  const handleDismissProposal = (proposalId: string) => {
+    triggerTapHaptic();
+    dismissCycleProposal(proposalId);
+    showToast('현재 사이클을 그대로 유지해요');
+    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
+      void syncManager.pushPendingChanges();
+    }
+  };
 
   const isSyncConfigured = useMemo(() => {
     void configVersion;
@@ -277,6 +335,24 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
           </span>
         </button>
       </section>
+
+      {activeProposal ? (
+        <CycleProposalCard
+          proposal={activeProposal}
+          onAccept={handleAcceptProposal}
+          onDismiss={handleDismissProposal}
+        />
+      ) : null}
+
+      <CycleStatusCard
+        activeCycle={activeCycle}
+        todayISO={todayISO}
+        historyCount={cycleHistory.length}
+        onOpenSwitchSheet={() => {
+          triggerTapHaptic();
+          setIsCycleSheetOpen(true);
+        }}
+      />
 
       <section
         aria-label="최신 AI 코칭 리포트"
@@ -625,6 +701,11 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
       <TrainingGoalSheet
         open={isGoalSheetOpen}
         onClose={() => setIsGoalSheetOpen(false)}
+      />
+
+      <CycleSwitchSheet
+        open={isCycleSheetOpen}
+        onClose={() => setIsCycleSheetOpen(false)}
       />
     </main>
   );

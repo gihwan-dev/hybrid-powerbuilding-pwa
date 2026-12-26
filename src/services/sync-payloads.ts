@@ -16,6 +16,10 @@ import {
   calculateCnsFatigue,
   getDayKeyFromIsoDate,
 } from '../domain/fatigue-engine';
+import {
+  ActiveMesocycleSchema,
+  MesocycleHistoryEntrySchema,
+} from '../domain/mesocycle';
 import { getProgram } from '../domain/program';
 import {
   CycleWeekSchema,
@@ -160,6 +164,9 @@ export const ProfileSnapshotFileSchema = z.object({
   preferAlternatives: z.record(z.string(), z.boolean()),
   activeAiPlanRevision: z.string().nullable(),
   dismissedAiPlanRevisions: z.array(z.string()),
+  activeCycle: ActiveMesocycleSchema.nullable().default(null),
+  cycleHistory: z.array(MesocycleHistoryEntrySchema).max(10).default([]),
+  dismissedCycleProposalIds: z.array(z.string()).default([]),
 });
 
 export const CoachRequestsFileSchema = z.object({
@@ -376,6 +383,11 @@ export function buildProfileSnapshotPayload(
     preferAlternatives: { ...state.settings.preferAlternatives },
     activeAiPlanRevision: state.aiPlan?.revision ?? null,
     dismissedAiPlanRevisions: [...state.dismissedAiPlanRevisions],
+    activeCycle: state.activeCycle ? { ...state.activeCycle } : null,
+    cycleHistory: state.cycleHistory.slice(0, 10).map((entry) => ({
+      ...entry,
+    })),
+    dismissedCycleProposalIds: [...state.dismissedCycleProposalIds],
   };
 }
 

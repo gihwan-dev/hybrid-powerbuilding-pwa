@@ -35,6 +35,13 @@ export function MuscleVolumeCard({
   isDeloadWeek,
   ptSummary,
 }: MuscleVolumeCardProps) {
+  const firstSummary = summaries[0];
+  const minSets = firstSummary?.targetMinSets ?? (isDeloadWeek ? 5 : 10);
+  const maxSets = firstSummary?.targetMaxSets ?? (isDeloadWeek ? 7 : 14);
+  const badgeText = isDeloadWeek
+    ? `${minSets}~${maxSets}세트 디로드 권장`
+    : `${minSets}~${maxSets}세트 권장`;
+
   return (
     <section
       aria-label="주간 부위별 볼륨"
@@ -45,7 +52,7 @@ export function MuscleVolumeCard({
           주간 부위별 볼륨
         </h2>
         <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA] tabular-nums">
-          {isDeloadWeek ? '5~7세트 디로드 권장' : '10~14세트 권장'}
+          {badgeText}
         </span>
       </div>
 

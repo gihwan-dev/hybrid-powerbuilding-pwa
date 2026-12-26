@@ -181,8 +181,23 @@ export interface PrescribedExercise {
   progressionReason: string;
   lastSessionSummary: string | null;
   isDeloadAdjusted: boolean;
+  mesocycleBadge?: string;
+  mesocycleReason?: string;
   aiAdjustmentReason?: string;
   aiIntensityNote?: string;
+}
+
+export interface AppliedMesocycleSummary {
+  phase:
+    | 'hypertrophy'
+    | 'strength'
+    | 'functional_conditioning'
+    | 'cut_retention'
+    | 'resensitization_recovery';
+  label: string;
+  currentWeek: number;
+  plannedWeeks: number;
+  isDeloadWeek: boolean;
 }
 
 export interface PrescribedSession {
@@ -193,6 +208,7 @@ export interface PrescribedSession {
   title: string;
   subtitle: string;
   cnsTrimApplied: boolean;
+  appliedMesocycle?: AppliedMesocycleSummary;
   exercises: PrescribedExercise[];
 }
 
