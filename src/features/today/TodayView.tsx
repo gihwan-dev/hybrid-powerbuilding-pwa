@@ -2,6 +2,12 @@ import { ChevronDown, Settings } from 'lucide-react';
 import { useState } from 'react';
 import { BottomSheet, showToast } from '../../components/ui';
 import {
+  applyAiSessionOverride,
+  findMatchingAiSessionOverride,
+  isSessionLockedForAiOverride,
+  resolveAiSuggestedTemplateId,
+} from '../../domain/ai-plan';
+import {
   addIsoDays,
   calculateCnsFatigue,
   getDayKeyFromIsoDate,
@@ -194,8 +200,18 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const liftChoices = useWorkoutStore((s) => s.liftChoices);
   const ptLogs = useWorkoutStore((s) => s.ptLogs);
   const hiitPlans = useWorkoutStore((s) => s.hiitPlans);
+  const aiPlan = useWorkoutStore((s) => s.aiPlan);
+  const dismissedAiPlanRevisions = useWorkoutStore(
+    (s) => s.dismissedAiPlanRevisions,
+  );
   const setHiitPlan = useWorkoutStore((s) => s.setHiitPlan);
   const chooseLiftTemplate = useWorkoutStore((s) => s.chooseLiftTemplate);
+  const dismissAiPlanRevision = useWorkoutStore(
+    (s) => s.dismissAiPlanRevision,
+  );
+  const restoreAiPlanRevision = useWorkoutStore(
+    (s) => s.restoreAiPlanRevision,
+  );
 
   const selectDay = useWorkoutStore((s) => s.selectDay);
   const togglePendingCnsTrim = useWorkoutStore((s) => s.togglePendingCnsTrim);
@@ -272,10 +288,55 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     recoveryLogs,
   });
 
-  const basePrescribed: PrescribedSession = plan.template
+  const baseTemplate = plan.template;
+  const matchedAiOverride =
+    dayDef.kind === 'weight' && aiPlan
+      ? findMatchingAiSessionOverride(aiPlan, {
+          dateISO: selectedDateISO,
+          dayKey: selectedDayKey,
+          ...(baseTemplate ? { templateId: baseTemplate.id } : {}),
+        })
+      : null;
+
+  const isAiLocked = isSessionLockedForAiOverride({
+    dateISO: selectedDateISO,
+    dayKey: selectedDayKey,
+    ...(baseTemplate ? { templateId: baseTemplate.id } : {}),
+    weightLogs,
+    activeSession,
+  });
+  const isAiDismissed = Boolean(
+    aiPlan && dismissedAiPlanRevisions.includes(aiPlan.revision),
+  );
+  const canShowAiBanner = Boolean(
+    dayDef.kind === 'weight' &&
+      aiPlan &&
+      matchedAiOverride &&
+      !isAiLocked &&
+      activeSession?.dateISO !== selectedDateISO,
+  );
+  const isAiApplied = canShowAiBanner && !isAiDismissed;
+
+  const aiSuggestedTemplateId = isAiApplied
+    ? resolveAiSuggestedTemplateId(
+        matchedAiOverride,
+        program,
+        Boolean(liftChoices[selectedDateISO]),
+      )
+    : undefined;
+  const effectiveTemplate = aiSuggestedTemplateId
+    ? (program.templates.find((t) => t.id === aiSuggestedTemplateId) ??
+      baseTemplate)
+    : baseTemplate;
+  const effectiveDayTitle =
+    dayDef.kind === 'weight' && effectiveTemplate
+      ? effectiveTemplate.title
+      : dayDef.title;
+
+  const basePrescribed: PrescribedSession = effectiveTemplate
     ? prescribeSession({
         dayKey: selectedDayKey,
-        template: plan.template,
+        template: effectiveTemplate,
         cycleWeek: currentCycleWeek,
         weightLogs,
         baseOneRm: userProfile.baseOneRm,
@@ -297,9 +358,16 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     currentCycleWeek !== 6 &&
     pendingCnsTrimForDay === selectedDayKey;
 
-  const prescribed = isCnsTrimApplied
+  const cnsAdjustedPrescribed = isCnsTrimApplied
     ? applyHighCnsTrim(basePrescribed)
     : basePrescribed;
+
+  const aiAppliedResult =
+    isAiApplied && matchedAiOverride
+      ? applyAiSessionOverride(cnsAdjustedPrescribed, matchedAiOverride)
+      : null;
+  const prescribed = aiAppliedResult?.session ?? cnsAdjustedPrescribed;
+  const aiChangeHighlights = aiAppliedResult?.changeHighlights ?? [];
 
   const existingWeightLog = weightLogs.find(
     (log) => log.dateISO === selectedDateISO && log.dayKey === selectedDayKey,
@@ -407,7 +475,8 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     startWorkout(selectedDayKey, {
       applyCnsTrim: isCnsTrimApplied,
       dateISO: todayISO,
-      ...(plan.template ? { templateId: plan.template.id } : {}),
+      ...(effectiveTemplate ? { templateId: effectiveTemplate.id } : {}),
+      ...(baseTemplate ? { baseTemplateId: baseTemplate.id } : {}),
     });
   };
 
@@ -490,7 +559,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h1 className="text-[22px] font-bold tracking-tight text-[#191F28]">
-              {dayLabel} {dayDef.title}
+              {dayLabel} {effectiveDayTitle}
             </h1>
             {isPreviewingOtherDay ? (
               <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#4E5968]">
@@ -566,6 +635,95 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </div>
       </section>
 
+      {isAiApplied && aiPlan && matchedAiOverride ? (
+        <section
+          aria-label="AI 루틴 조정"
+          className="rounded-[20px] bg-[#E8F3FF] p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-white px-2.5 py-1 text-[12px] font-bold text-[#1B64DA]">
+                AI 루틴 조정
+              </span>
+              {matchedAiOverride.deload ? (
+                <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#FFF5E6] px-2.5 py-1 text-[12px] font-bold text-[#B45309]">
+                  디로드 제안
+                </span>
+              ) : null}
+            </div>
+            {aiPlan.basedOnLogDate ? (
+              <span className="text-[12px] font-medium text-[#4E5968] tabular-nums">
+                {aiPlan.basedOnLogDate} 기록 반영
+              </span>
+            ) : null}
+          </div>
+
+          <div className="space-y-1">
+            <p className="text-[15px] font-bold leading-snug text-[#191F28]">
+              {aiPlan.summary}
+            </p>
+            <p className="text-[13px] leading-relaxed text-[#4E5968]">
+              {matchedAiOverride.reason}
+            </p>
+            {matchedAiOverride.intensityNote ? (
+              <p className="text-[12px] font-semibold text-[#1B64DA]">
+                {matchedAiOverride.intensityNote}
+              </p>
+            ) : null}
+            {aiPlan.coachingNote ? (
+              <p className="text-[12px] leading-relaxed text-[#4E5968]">
+                {aiPlan.coachingNote}
+              </p>
+            ) : null}
+          </div>
+
+          {aiChangeHighlights.length > 0 ? (
+            <ul className="space-y-1 rounded-[14px] bg-white/80 px-3.5 py-2.5 text-[12px] font-medium text-[#191F28] tabular-nums">
+              {aiChangeHighlights.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => {
+              triggerTapHaptic();
+              dismissAiPlanRevision(aiPlan.revision);
+              showToast('원래 루틴으로 되돌렸어요');
+            }}
+            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-white px-4 text-[14px] font-bold text-[#191F28] hover:bg-[#F8FBFF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            원래 루틴 유지
+          </button>
+        </section>
+      ) : canShowAiBanner && isAiDismissed && aiPlan && matchedAiOverride ? (
+        <section
+          aria-label="AI 루틴 조정 해제됨"
+          className="rounded-[20px] bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-2.5"
+        >
+          <div className="space-y-1">
+            <p className="text-[13px] font-bold text-[#191F28]">
+              원래 루틴을 유지하고 있어요
+            </p>
+            <p className="text-[12px] leading-relaxed text-[#4E5968]">
+              {aiPlan.summary}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              triggerTapHaptic();
+              restoreAiPlanRevision(aiPlan.revision);
+              showToast('AI 루틴 조정을 다시 적용했어요');
+            }}
+            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#1B64DA] hover:bg-[#D5E8FF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            AI 조정 다시 적용
+          </button>
+        </section>
+      ) : null}
+
       {dayDef.kind === 'weight' &&
       cns.shouldSuggestBackoffTrim &&
       currentCycleWeek !== 6 ? (
@@ -622,12 +780,24 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
                     className="flex items-start justify-between gap-3 py-3"
                   >
                     <div className="min-w-0">
-                      <p className="text-[14px] font-semibold leading-snug text-[#191F28]">
-                        {exercise.activeName}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-[14px] font-semibold leading-snug text-[#191F28]">
+                          {exercise.activeName}
+                        </p>
+                        {exercise.aiAdjustmentReason ? (
+                          <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#1B64DA]">
+                            {exercise.progressionBadge}
+                          </span>
+                        ) : null}
+                      </div>
                       <p className="mt-0.5 text-[12px] font-medium text-[#6B7684] tabular-nums">
                         {row.targetText}
                       </p>
+                      {exercise.aiAdjustmentReason ? (
+                        <p className="mt-0.5 text-[12px] leading-snug text-[#1B64DA]">
+                          {exercise.aiAdjustmentReason}
+                        </p>
+                      ) : null}
                     </div>
                     <span className="shrink-0 text-[14px] font-bold text-[#1B64DA] tabular-nums">
                       {row.weightText}

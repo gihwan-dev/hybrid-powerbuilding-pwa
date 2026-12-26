@@ -1,0 +1,215 @@
+import { z } from 'zod';
+import { getDefaultWeekFor } from '../domain/day-plan';
+import { summarizeDietDay } from '../domain/diet';
+import { extractCurrentLiftE1rms } from '../domain/e1rm-engine';
+import {
+  calculateCnsFatigue,
+  getDayKeyFromIsoDate,
+} from '../domain/fatigue-engine';
+import { getProgram } from '../domain/program';
+import {
+  CycleWeekSchema,
+  DayKeySchema,
+  DietCycleConfigSchema,
+  DietDayLogSchema,
+  F45SessionLogSchema,
+  IsoDateSchema,
+  LowerBodyImpactSchema,
+  OneRmMapSchema,
+  PtSessionLogSchema,
+  RecoveryCheckLogSchema,
+  UserProfileSchema,
+  WeekLayoutSchema,
+  WeightSessionLogSchema,
+  type PersistedAppState,
+} from '../store/schemas';
+
+export const AI_PLAN_PATH = 'ai/plan.json';
+
+export function buildDailyLogPath(dateISO: string, deviceId: string): string {
+  return `logs/${dateISO}.${deviceId}.json`;
+}
+
+export function buildProfileSnapshotPath(deviceId: string): string {
+  return `state/profile.${deviceId}.json`;
+}
+
+const MacrosSchema = z.object({
+  kcal: z.number(),
+  proteinG: z.number(),
+  fatG: z.number(),
+  carbG: z.number(),
+});
+
+const DietSyncSummarySchema = z.object({
+  planId: z.string(),
+  planName: z.string(),
+  carbLevel: z.enum(['high', 'medium', 'low']).nullable(),
+  doneMealCount: z.number().int().min(0),
+  totalMealCount: z.number().int().min(0),
+  eaten: MacrosSchema,
+  planned: MacrosSchema,
+  targets: MacrosSchema,
+});
+
+export const DailySyncLogFileSchema = z.object({
+  schemaVersion: z.literal(1),
+  dateISO: IsoDateSchema,
+  dayKey: DayKeySchema,
+  deviceId: z.string().min(1),
+  updatedAt: z.string().min(1),
+  cycleWeek: CycleWeekSchema,
+  programId: z.string().min(1),
+  weightSessions: z.array(WeightSessionLogSchema),
+  f45Session: F45SessionLogSchema.nullable(),
+  ptSession: PtSessionLogSchema.nullable(),
+  recoveryCheck: RecoveryCheckLogSchema.nullable(),
+  diet: z.object({
+    log: DietDayLogSchema.nullable(),
+    summary: DietSyncSummarySchema.nullable(),
+  }),
+  conditionSummary: z.object({
+    cnsScore: z.number(),
+    cnsStatus: z.enum(['optimal', 'caution', 'overload']),
+    shouldSuggestBackoffTrim: z.boolean(),
+    isDeloadWeek: z.boolean(),
+    recoveryCheckedCount: z.number().int().min(0),
+    f45Rpe: z.number().nullable(),
+    f45LowerBodyImpact: LowerBodyImpactSchema.nullable(),
+  }),
+});
+
+export const ProfileSnapshotFileSchema = z.object({
+  schemaVersion: z.literal(1),
+  deviceId: z.string().min(1),
+  updatedAt: z.string().min(1),
+  isDemoMode: z.boolean(),
+  programId: z.string().min(1),
+  currentCycleWeek: CycleWeekSchema,
+  userProfile: UserProfileSchema,
+  currentEstimatedOneRm: OneRmMapSchema,
+  defaultWeekLayout: WeekLayoutSchema,
+  weekLayoutOverrides: z.record(IsoDateSchema, WeekLayoutSchema),
+  dietCycle: DietCycleConfigSchema,
+  preferAlternatives: z.record(z.string(), z.boolean()),
+  activeAiPlanRevision: z.string().nullable(),
+  dismissedAiPlanRevisions: z.array(z.string()),
+});
+
+export type DailySyncLogFile = z.infer<typeof DailySyncLogFileSchema>;
+export type ProfileSnapshotFile = z.infer<typeof ProfileSnapshotFileSchema>;
+
+export function buildDailySyncLogPayload(
+  state: PersistedAppState,
+  dateISO: string,
+  deviceId: string,
+  nowIso: string = new Date().toISOString(),
+): DailySyncLogFile {
+  const dayKey = getDayKeyFromIsoDate(dateISO);
+  const weightSessions = state.weightLogs.filter(
+    (log) => log.dateISO === dateISO,
+  );
+  const f45Session =
+    state.f45Logs.find((log) => log.dateISO === dateISO) ?? null;
+  const ptSession =
+    state.ptLogs.find((log) => log.dateISO === dateISO) ?? null;
+  const recoveryCheck =
+    state.recoveryLogs.find((log) => log.dateISO === dateISO) ?? null;
+  const dietLog =
+    state.dietLogs.find((log) => log.dateISO === dateISO) ?? null;
+
+  const dietSummary = dietLog
+    ? (() => {
+        const summarized = summarizeDietDay(dateISO, dietLog, state.dietCycle);
+        return {
+          planId: summarized.plan.id,
+          planName: summarized.plan.name,
+          carbLevel: summarized.plan.carbLevel ?? null,
+          doneMealCount: summarized.doneMealCount,
+          totalMealCount: summarized.plan.meals.length,
+          eaten: summarized.eaten,
+          planned: summarized.planned,
+          targets: summarized.plan.targets,
+        };
+      })()
+    : null;
+
+  const cns = calculateCnsFatigue({
+    referenceDateISO: dateISO,
+    cycleWeek: state.currentCycleWeek,
+    weightLogs: state.weightLogs,
+    f45Logs: state.f45Logs,
+    recoveryLogs: state.recoveryLogs,
+  });
+
+  return {
+    schemaVersion: 1,
+    dateISO,
+    dayKey,
+    deviceId,
+    updatedAt: nowIso,
+    cycleWeek: state.currentCycleWeek,
+    programId: state.programId,
+    weightSessions,
+    f45Session,
+    ptSession,
+    recoveryCheck,
+    diet: {
+      log: dietLog,
+      summary: dietSummary,
+    },
+    conditionSummary: {
+      cnsScore: cns.score,
+      cnsStatus: cns.status,
+      shouldSuggestBackoffTrim: cns.shouldSuggestBackoffTrim,
+      isDeloadWeek: state.currentCycleWeek === 6,
+      recoveryCheckedCount: recoveryCheck?.checkedItemIds.length ?? 0,
+      f45Rpe: f45Session?.rpe ?? null,
+      f45LowerBodyImpact: f45Session?.lowerBodyImpact ?? null,
+    },
+  };
+}
+
+/**
+ * Builds an explicitly whitelisted profile snapshot for state/profile.<deviceId>.json.
+ * Never includes GitHub PAT, sync credentials, or personal API keys.
+ */
+export function buildProfileSnapshotPayload(
+  state: PersistedAppState,
+  deviceId: string,
+  nowIso: string = new Date().toISOString(),
+): ProfileSnapshotFile {
+  const program = getProgram(state.programId);
+  const defaultWeekLayout = getDefaultWeekFor(program, {
+    customDefaultWeeks: state.customDefaultWeeks,
+  });
+  const currentEstimatedOneRm = extractCurrentLiftE1rms(
+    state.weightLogs,
+    state.userProfile.baseOneRm,
+  );
+
+  return {
+    schemaVersion: 1,
+    deviceId,
+    updatedAt: nowIso,
+    isDemoMode: state.isDemoMode,
+    programId: state.programId,
+    currentCycleWeek: state.currentCycleWeek,
+    userProfile: {
+      heightCm: state.userProfile.heightCm,
+      weightKg: state.userProfile.weightKg,
+      bodyFatPct: state.userProfile.bodyFatPct,
+      baseOneRm: { ...state.userProfile.baseOneRm },
+    },
+    currentEstimatedOneRm,
+    defaultWeekLayout,
+    weekLayoutOverrides: { ...state.weekLayoutOverrides },
+    dietCycle: {
+      startDateISO: state.dietCycle.startDateISO,
+      weekOverride: state.dietCycle.weekOverride,
+    },
+    preferAlternatives: { ...state.settings.preferAlternatives },
+    activeAiPlanRevision: state.aiPlan?.revision ?? null,
+    dismissedAiPlanRevisions: [...state.dismissedAiPlanRevisions],
+  };
+}

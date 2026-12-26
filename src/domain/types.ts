@@ -181,6 +181,8 @@ export interface PrescribedExercise {
   progressionReason: string;
   lastSessionSummary: string | null;
   isDeloadAdjusted: boolean;
+  aiAdjustmentReason?: string;
+  aiIntensityNote?: string;
 }
 
 export interface PrescribedSession {
