@@ -1,5 +1,6 @@
 import { addIsoDays, parseIsoDateToUtcDays } from './fatigue-engine';
 import { clamp } from './math';
+import { getMesocycleVolumeBand, type CyclePhaseId } from './mesocycle';
 import {
   DAY_ORDER,
   MUSCLE_GROUP_LABELS,
@@ -42,13 +43,25 @@ export interface CalculateWeeklyMuscleVolumeInput {
   weekStartISO: string;
   weightLogs: WeightSessionLog[];
   cycleWeek?: CycleWeek;
+  activeCyclePhase?: CyclePhaseId | null;
+  isCycleDeloadWeek?: boolean;
+  targetVolumeBand?: { min: number; max: number };
 }
 
 export function calculateWeeklyMuscleVolume(
   input: CalculateWeeklyMuscleVolumeInput,
 ): MuscleVolumeSummary[] {
-  const { weekStartISO, weightLogs, cycleWeek = 1 } = input;
-  const isDeloadWeek = cycleWeek === 6;
+  const {
+    weekStartISO,
+    weightLogs,
+    cycleWeek = 1,
+    activeCyclePhase = null,
+    isCycleDeloadWeek = false,
+    targetVolumeBand,
+  } = input;
+  const isDeloadWeek = activeCyclePhase
+    ? activeCyclePhase === 'resensitization_recovery' || isCycleDeloadWeek
+    : cycleWeek === 6;
   const weekEndISO = addIsoDays(weekStartISO, 6);
   const startDays = parseIsoDateToUtcDays(weekStartISO);
   const endDays = parseIsoDateToUtcDays(weekEndISO);
@@ -110,14 +123,24 @@ export function calculateWeeklyMuscleVolume(
     }
   }
 
+  const resolvedBand = targetVolumeBand
+    ? targetVolumeBand
+    : activeCyclePhase
+      ? getMesocycleVolumeBand(activeCyclePhase, isCycleDeloadWeek)
+      : null;
+
   return MUSCLE_GROUP_ORDER.map((muscleGroup) => {
     const baseTarget = WEEKLY_VOLUME_TARGETS[muscleGroup];
-    const targetMinSets = isDeloadWeek
-      ? Math.max(1, Math.round(baseTarget.min * 0.5))
-      : baseTarget.min;
-    const targetMaxSets = isDeloadWeek
-      ? Math.max(2, Math.round(baseTarget.max * 0.5))
-      : baseTarget.max;
+    const targetMinSets = resolvedBand
+      ? resolvedBand.min
+      : isDeloadWeek
+        ? Math.max(1, Math.round(baseTarget.min * 0.5))
+        : baseTarget.min;
+    const targetMaxSets = resolvedBand
+      ? resolvedBand.max
+      : isDeloadWeek
+        ? Math.max(2, Math.round(baseTarget.max * 0.5))
+        : baseTarget.max;
     const completedSets = roundVolumeSets(completedByMuscle[muscleGroup]);
     const plannedSets = roundVolumeSets(plannedByMuscle[muscleGroup]);
 

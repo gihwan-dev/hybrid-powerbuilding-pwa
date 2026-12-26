@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { AiCycleProposalSchema } from './mesocycle';
 
 const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -59,6 +60,7 @@ export const AiCoachReportSchema = z.object({
   actionItems: z.array(z.string().min(1)).default([]),
   handledRequestIds: z.array(z.string().min(1)).default([]),
   replyToRequests: z.array(AiCoachRequestReplySchema).default([]),
+  cycleProposal: AiCycleProposalSchema.optional(),
 });
 
 export type CoachRequest = z.infer<typeof CoachRequestSchema>;

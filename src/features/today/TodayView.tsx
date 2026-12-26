@@ -26,6 +26,10 @@ import {
   findRecentHiitMoves,
   type HiitPlan,
 } from '../../domain/hiit-builder';
+import {
+  applyMesocycleToSession,
+  getMesocycleProgress,
+} from '../../domain/mesocycle';
 import { getProgram } from '../../domain/program';
 import { applyHighCnsTrim, prescribeSession } from '../../domain/progression-engine';
 import { DAY_ORDER, ROUTINE_DAYS } from '../../domain/routine-model-a';
@@ -38,6 +42,7 @@ import type {
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
+import { CycleSwitchSheet } from '../mesocycle';
 import { DayStrip } from './DayStrip';
 import { F45CheckinSheet } from './F45CheckinSheet';
 import { HiitBuilderSheet } from './HiitBuilderSheet';
@@ -204,6 +209,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const hiitPlans = useWorkoutStore((s) => s.hiitPlans);
   const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
   const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
+  const activeCycle = useWorkoutStore((s) => s.activeCycle);
   const aiPlan = useWorkoutStore((s) => s.aiPlan);
   const dismissedAiPlanRevisions = useWorkoutStore(
     (s) => s.dismissedAiPlanRevisions,
@@ -242,6 +248,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   const [isWeekSheetOpen, setIsWeekSheetOpen] = useState(false);
   const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
   const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
+  const [isCycleSheetOpen, setIsCycleSheetOpen] = useState(false);
 
   const todayISO = getLocalTodayIso();
   const actualTodayKey = getDayKeyFromIsoDate(todayISO);
@@ -286,9 +293,20 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     ? hiitPlans[selectedDateISO]
     : undefined;
 
+  const activeCycleProgress = activeCycle
+    ? getMesocycleProgress(activeCycle, todayISO)
+    : null;
+  const effectiveCycleWeek =
+    activeCycle && currentCycleWeek === 6 ? 1 : currentCycleWeek;
+  const effectiveCycleWeekForCns = activeCycle
+    ? activeCycleProgress?.isDeloadWeek
+      ? 6
+      : effectiveCycleWeek
+    : currentCycleWeek;
+
   const cns = calculateCnsFatigue({
     referenceDateISO: todayISO,
-    cycleWeek: currentCycleWeek,
+    cycleWeek: effectiveCycleWeekForCns,
     weightLogs,
     f45Logs,
     recoveryLogs,
@@ -343,7 +361,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     ? prescribeSession({
         dayKey: selectedDayKey,
         template: effectiveTemplate,
-        cycleWeek: currentCycleWeek,
+        cycleWeek: effectiveCycleWeek,
         weightLogs,
         baseOneRm: userProfile.baseOneRm,
         preferAlternatives: settings.preferAlternatives,
@@ -352,21 +370,28 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         dayKey: selectedDayKey,
         title: dayDef.title,
         subtitle: dayDef.subtitle,
-        cycleWeek: currentCycleWeek,
-        isDeloadWeek: currentCycleWeek === 6,
+        cycleWeek: effectiveCycleWeek,
+        isDeloadWeek: effectiveCycleWeek === 6,
         cnsTrimApplied: false,
         exercises: [],
       };
 
+  const mesocycleAppliedResult =
+    dayDef.kind === 'weight' && activeCycle
+      ? applyMesocycleToSession(basePrescribed, activeCycle, todayISO)
+      : null;
+  const mesocycleAdjustedPrescribed =
+    mesocycleAppliedResult?.session ?? basePrescribed;
+
   const isCnsTrimApplied =
     dayDef.kind === 'weight' &&
     cns.shouldSuggestBackoffTrim &&
-    currentCycleWeek !== 6 &&
+    !mesocycleAdjustedPrescribed.isDeloadWeek &&
     pendingCnsTrimForDay === selectedDayKey;
 
   const cnsAdjustedPrescribed = isCnsTrimApplied
-    ? applyHighCnsTrim(basePrescribed)
-    : basePrescribed;
+    ? applyHighCnsTrim(mesocycleAdjustedPrescribed)
+    : mesocycleAdjustedPrescribed;
 
   const aiAppliedResult =
     isAiApplied && matchedAiOverride
@@ -496,11 +521,25 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))]">
       <header className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="inline-flex min-h-8 shrink-0 items-center whitespace-nowrap rounded-full bg-white px-3 py-1 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] tabular-nums">
-            {currentCycleWeek === 6
-              ? '6주차 디로딩 주간'
-              : `${currentCycleWeek}주차 (6주 주기)`}
-          </span>
+          {activeCycle && activeCycleProgress ? (
+            <button
+              type="button"
+              onClick={() => {
+                triggerTapHaptic();
+                setIsCycleSheetOpen(true);
+              }}
+              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-full bg-white px-3 py-1 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] tabular-nums hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              {activeCycleProgress.shortLabel} {activeCycleProgress.currentWeek}
+              주차 / {activeCycleProgress.plannedWeeks}주
+            </button>
+          ) : (
+            <span className="inline-flex min-h-8 shrink-0 items-center whitespace-nowrap rounded-full bg-white px-3 py-1 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] tabular-nums">
+              {currentCycleWeek === 6
+                ? '6주차 디로딩 주간'
+                : `${currentCycleWeek}주차 (6주 주기)`}
+            </span>
+          )}
 
           {isDemoMode ? (
             <button
@@ -587,7 +626,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </button>
       </section>
 
-      {currentCycleWeek === 6 ? (
+      {!activeCycle && currentCycleWeek === 6 ? (
         <section className="rounded-[20px] bg-[#E8F3FF] p-5 space-y-3">
           <p className="text-[14px] font-semibold leading-relaxed text-[#191F28]">
             6주차 디로딩 주간이에요. 중량은 유지하고 세트 수만 절반으로 줄여요.
@@ -659,12 +698,20 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
           <p className="text-[17px] font-bold leading-snug text-[#191F28] tabular-nums">
             {missionText}
           </p>
-          <div>
+          <div className="flex flex-wrap items-center gap-1.5">
             <span
               className={`inline-flex items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold tabular-nums ${statusPillClass}`}
             >
               {statusPillLabel}
             </span>
+            {dayDef.kind === 'weight' &&
+            prescribed.appliedMesocycle &&
+            !existingWeightLog ? (
+              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1 text-[12px] font-bold text-[#4E5968] tabular-nums">
+                {prescribed.appliedMesocycle.label}{' '}
+                {prescribed.appliedMesocycle.currentWeek}주차
+              </span>
+            ) : null}
           </div>
         </div>
 
@@ -780,7 +827,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
 
       {dayDef.kind === 'weight' &&
       cns.shouldSuggestBackoffTrim &&
-      currentCycleWeek !== 6 ? (
+      !mesocycleAdjustedPrescribed.isDeloadWeek ? (
         <section className="rounded-[20px] bg-[#FFF5E6] p-5 space-y-3">
           <p className="text-[14px] font-semibold leading-relaxed text-[#191F28]">
             피로도가 높아요. 백오프 1세트를 줄일까요?
@@ -842,6 +889,10 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
                           <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#1B64DA]">
                             {exercise.progressionBadge}
                           </span>
+                        ) : exercise.mesocycleBadge ? (
+                          <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-2 py-0.5 text-[11px] font-bold text-[#4E5968]">
+                            {exercise.mesocycleBadge}
+                          </span>
                         ) : null}
                       </div>
                       <p className="mt-0.5 text-[12px] font-medium text-[#6B7684] tabular-nums">
@@ -850,6 +901,10 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
                       {exercise.aiAdjustmentReason ? (
                         <p className="mt-0.5 text-[12px] leading-snug text-[#1B64DA]">
                           {exercise.aiAdjustmentReason}
+                        </p>
+                      ) : exercise.mesocycleReason ? (
+                        <p className="mt-0.5 text-[12px] leading-snug text-[#4E5968]">
+                          {exercise.mesocycleReason}
                         </p>
                       ) : null}
                     </div>
@@ -1085,6 +1140,11 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
       <TrainingGoalSheet
         open={isGoalSheetOpen}
         onClose={() => setIsGoalSheetOpen(false)}
+      />
+
+      <CycleSwitchSheet
+        open={isCycleSheetOpen}
+        onClose={() => setIsCycleSheetOpen(false)}
       />
 
       <BottomSheet

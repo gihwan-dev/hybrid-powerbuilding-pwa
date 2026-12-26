@@ -5,6 +5,7 @@ export * from './demo-seed';
 export * from './e1rm-engine';
 export * from './fatigue-engine';
 export * from './math';
+export * from './mesocycle';
 export * from './plate-calculator';
 export * from './progression-engine';
 export * from './routine-model-a';

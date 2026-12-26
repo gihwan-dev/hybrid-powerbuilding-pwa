@@ -14,6 +14,10 @@ import {
   TrainingGoalProfileSchema,
 } from '../domain/body-metrics';
 import {
+  ActiveMesocycleSchema,
+  MesocycleHistoryEntrySchema,
+} from '../domain/mesocycle';
+import {
   CUSTOM_MEAL_LIMITS,
   CUSTOM_MEAL_NAME_MAX,
   DEFAULT_DIET_CYCLE_CONFIG,
@@ -403,6 +407,9 @@ export const PersistedAppStateSchema = z.object({
   syncMeta: SyncMetaSchema.default(DEFAULT_SYNC_META),
   trainingGoal: TrainingGoalProfileSchema.default(DEFAULT_TRAINING_GOAL_PROFILE),
   bodyCheckInLogs: z.record(IsoDateSchema, DailyBodyCheckInLogSchema).default({}),
+  activeCycle: ActiveMesocycleSchema.nullable().default(null),
+  cycleHistory: z.array(MesocycleHistoryEntrySchema).default([]),
+  dismissedCycleProposalIds: z.array(z.string()).default([]),
 });
 
 export {
@@ -424,6 +431,29 @@ export type {
   ReadinessData,
   TrainingGoalProfile,
 } from '../domain/body-metrics';
+
+export {
+  ActiveMesocycleSchema,
+  AiCycleAlternativeSchema,
+  AiCycleProposalSchema,
+  AiCycleWeeklyAdjustmentsSchema,
+  CYCLE_PHASE_META,
+  CYCLE_PHASE_ORDER,
+  CyclePhaseIdSchema,
+  MesocycleHistoryEntrySchema,
+  MesocycleStartedBySchema,
+} from '../domain/mesocycle';
+export type {
+  ActiveMesocycle,
+  AiCycleAlternative,
+  AiCycleProposal,
+  AiCycleWeeklyAdjustments,
+  CyclePhaseDefinition,
+  CyclePhaseId,
+  MesocycleHistoryEntry,
+  MesocycleProgress,
+  MesocycleStartedBy,
+} from '../domain/mesocycle';
 
 export {
   AiCoachReportSchema,
