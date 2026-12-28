@@ -20,11 +20,16 @@ import {
   isCycleProposalActive,
   type CyclePhaseId,
 } from '../../domain/mesocycle';
+import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import {
   isGitHubSyncConfigured,
   loadGitHubSyncConfig,
 } from '../../services/github-sync-storage';
+import {
+  relaySyncManager,
+  useRelaySyncUiStore,
+} from '../../services/relay-sync-manager';
 import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
@@ -79,9 +84,13 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
   const addCoachRequest = useWorkoutStore((s) => s.addCoachRequest);
   const removeCoachRequest = useWorkoutStore((s) => s.removeCoachRequest);
 
-  const isSyncing = useSyncUiStore((s) => s.isSyncing);
+  const isGitHubSyncing = useSyncUiStore((s) => s.isSyncing);
   const configVersion = useSyncUiStore((s) => s.configVersion);
+  const isRelayPaired = useRelaySyncUiStore((s) => s.isPaired);
+  const isRelaySyncing = useRelaySyncUiStore((s) => s.isSyncing);
+  const isSyncing = isGitHubSyncing || isRelaySyncing;
 
+  const isDesktop = useIsDesktop();
   const { triggerTapHaptic } = useSoundHaptics();
 
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
@@ -145,8 +154,8 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
 
   const isSyncConfigured = useMemo(() => {
     void configVersion;
-    return isGitHubSyncConfigured(loadGitHubSyncConfig());
-  }, [configVersion, syncMeta.lastPullAt, syncMeta.lastPushAt]);
+    return isRelayPaired || isGitHubSyncConfigured(loadGitHubSyncConfig());
+  }, [configVersion, isRelayPaired, syncMeta.lastPullAt, syncMeta.lastPushAt]);
 
   const sortedRecentRequests = useMemo(() => {
     return [...coachRequests]
@@ -184,6 +193,20 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
 
   const handleRefreshSync = async () => {
     triggerTapHaptic();
+    if (isRelayPaired) {
+      const result = await relaySyncManager.syncNow();
+      if (result.ok) {
+        if (result.aiCoachUpdated) {
+          showToast('최신 AI 코칭 리포트를 불러왔어요');
+        } else {
+          showToast('허브 동기화를 마쳤어요');
+        }
+      } else {
+        showToast(result.error ?? '동기화를 완료하지 못했어요');
+      }
+      return;
+    }
+
     if (!isGitHubSyncConfigured(loadGitHubSyncConfig())) {
       onOpenSettings();
       return;
@@ -215,6 +238,29 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
 
     setSelectedTags([]);
     setNoteDraft('');
+
+    if (isRelayPaired) {
+      setIsSubmitting(true);
+      try {
+        const syncResult = await relaySyncManager.syncNow();
+        if (syncResult.ok) {
+          setSubmitFeedback({
+            tone: 'success',
+            text: '요청을 저장하고 데스크톱 허브로 전달했어요.',
+          });
+          showToast('코치에게 요청을 전달했어요');
+        } else {
+          setSubmitFeedback({
+            tone: 'pending',
+            text: '기기에 먼저 저장했어요. 온라인이 되면 허브로 자동 전달돼요.',
+          });
+          showToast('기기에 저장했어요. 나중에 자동으로 전달돼요');
+        }
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
 
     const configuredNow = isGitHubSyncConfigured(loadGitHubSyncConfig());
     if (!configuredNow) {
@@ -258,10 +304,10 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
   };
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))]">
+    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-6xl lg:space-y-6 lg:px-8 lg:py-8">
       <header className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <h1 className="text-[22px] font-bold tracking-tight text-[#191F28]">
+          <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
             AI 코치
           </h1>
           <p className="mt-0.5 text-[13px] font-medium text-[#4E5968]">
@@ -284,16 +330,21 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
             <span className="whitespace-nowrap">새로고침</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="설정 열기"
-            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            <Settings className="h-5 w-5" aria-hidden="true" />
-          </button>
+          {!isDesktop ? (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="설정 열기"
+              className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              <Settings className="h-5 w-5" aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
       </header>
+
+      <div className="space-y-4 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:space-y-0">
+        <div className="space-y-4 lg:col-span-7">
 
       <section
         aria-label="코치 참고용 신체 체크인 및 목적"
@@ -536,6 +587,9 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
         )}
       </section>
 
+        </div>
+
+        <div className="space-y-4 lg:col-span-5">
       <section
         aria-label="코치에게 상태와 요청 남기기"
         className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5"
@@ -699,6 +753,8 @@ export function CoachView({ onOpenSettings }: CoachViewProps) {
           )}
         </div>
       </section>
+        </div>
+      </div>
 
       <BodyCheckInSheet
         open={isBodyCheckInOpen}

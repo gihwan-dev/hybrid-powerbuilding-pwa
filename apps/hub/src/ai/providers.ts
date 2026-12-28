@@ -240,12 +240,12 @@ export function buildProviderInvocation(
 
   if (config.provider === 'agy') {
     // agy 1.6.4 expects the prompt as the value of --print=<prompt> (not stdin in text mode)
+    // and warns when --mode plan is combined with --disable-slash-commands, so use --sandbox.
     const args = [
       '--output-format',
       'text',
       '--disable-slash-commands',
-      '--mode',
-      'plan',
+      '--sandbox',
     ];
     if (model) {
       args.push('--model', model);

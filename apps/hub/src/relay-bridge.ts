@@ -790,6 +790,7 @@ export class RelayBridge {
     this.lastError = null;
     this.reconnectSuppressed = false;
     this.reconnectAttempt = 0;
+    this.connectionState = 'disconnected';
 
     return {
       hubId: data.hubId,

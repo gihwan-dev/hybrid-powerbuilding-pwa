@@ -176,11 +176,12 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
       samplePrompt,
       { homeDir: dir, currentPath: '', nodeExecPath: process.execPath },
     );
-    // H1: agy binds prompt via --print=<prompt> at the end with no trailing flags and stdinInput: null
+    // H1: agy binds prompt via --print=<prompt> at the end with --sandbox (no --mode plan warning) and stdinInput: null
     expect(agyInv.stdinInput).toBeNull();
     expect(agyInv.args).toContain('--output-format');
-    expect(agyInv.args).toContain('--mode');
-    expect(agyInv.args).toContain('plan');
+    expect(agyInv.args).toContain('--disable-slash-commands');
+    expect(agyInv.args).toContain('--sandbox');
+    expect(agyInv.args).not.toContain('--mode');
     expect(agyInv.args).toContain('--model');
     expect(agyInv.args).toContain('gemini-2.5-pro');
     expect(agyInv.args[agyInv.args.length - 1]).toBe(
@@ -776,6 +777,58 @@ process.stdout.write(JSON.stringify(${JSON.stringify(validOutput)}));
     expect(db.listAiRuns(10)).toHaveLength(1);
 
     queue.stop();
+    db.close();
+  });
+
+  it('skips relayBridge.syncNow() when aborted right before post-completion sync', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const validOutput = makeValidAiPayload();
+    const syncNowSpy = vi.fn();
+
+    let pipelineRef: AiPipeline | null = null;
+    const origComplete = db.completeAiRun.bind(db);
+    vi.spyOn(db, 'completeAiRun').mockImplementation((id, result) => {
+      const done = origComplete(id, result);
+      pipelineRef?.abortActiveRun();
+      return done;
+    });
+
+    const pipeline = new AiPipeline({
+      db,
+      relayBridge: {
+        getStatus: () => ({
+          relayUrl: 'https://relay.example.test',
+          state: 'connected',
+          connected: true,
+          lastSyncAt: null,
+          lastError: null,
+          authError: null,
+          reconnectAttempt: 0,
+        }),
+        syncNow: syncNowSpy,
+      } as never,
+      cliRunner: async () => ({
+        stdout: JSON.stringify(validOutput),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 10,
+      }),
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+    pipelineRef = pipeline;
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const result = await pipeline.run('manual');
+    expect(result.ok).toBe(true);
+    expect(syncNowSpy).not.toHaveBeenCalled();
+    expect(db.countPendingOutbound()).toBe(2);
+
     db.close();
   });
 });

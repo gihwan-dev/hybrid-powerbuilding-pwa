@@ -1201,6 +1201,9 @@ export interface WorkoutStoreActions {
     aiCoachFailed?: boolean,
   ) => void;
   clearSyncError: () => void;
+  applyRelayStatePatch: (
+    updater: (state: PersistedAppState) => Partial<PersistedAppState> | null,
+  ) => void;
   exportBackupJson: () => string;
   importBackupJson: (
     rawJson: string,
@@ -2855,6 +2858,10 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             },
           };
         });
+      },
+
+      applyRelayStatePatch: (updater) => {
+        commitPersisted((state) => updater(state));
       },
 
       exportBackupJson: () => {

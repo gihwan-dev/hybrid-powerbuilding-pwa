@@ -493,6 +493,7 @@ export class AiPipeline {
       })!;
 
       if (
+        !runController.signal.aborted &&
         this.relayBridge &&
         this.relayBridge.getStatus().state !== 'unconfigured'
       ) {
