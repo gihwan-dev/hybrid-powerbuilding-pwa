@@ -287,6 +287,24 @@ describe('HubDatabase (SQLite WAL)', () => {
       'local-rev',
     );
 
+    // Different timezone offset representing the exact same instant must NOT overwrite local snapshot
+    db.applyPulledEvents([
+      {
+        serverSeq: 55,
+        eventId: 'evt_remote_plan_same_instant_kst',
+        deviceId: 'other-hub',
+        entityType: 'ai_plan',
+        entityKey: 'current',
+        payload: { schemaVersion: 1, revision: 'remote-same-instant-kst' },
+        deleted: false,
+        clientUpdatedAt: '2026-04-14T19:00:00.000+09:00',
+        receivedAt: '2026-04-14T10:00:02.000Z',
+      },
+    ]);
+    expect(db.getSnapshot('ai_plan', 'current')?.latestEventId).toBe(
+      'evt_local_plan_same_ts',
+    );
+
     // Strictly newer pulled event supersedes unpushed local snapshot
     db.applyPulledEvents([
       {

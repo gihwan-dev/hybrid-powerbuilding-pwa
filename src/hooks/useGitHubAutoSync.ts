@@ -1,6 +1,14 @@
 import { useEffect, useRef } from 'react';
+import {
+  isRelaySyncConfigured,
+  loadRelaySyncConfig,
+} from '../services/relay-sync-storage';
 import { syncManager } from '../services/sync-manager';
 import { useWorkoutStore } from '../store/workout-store';
+
+function isRelayPrimaryChannel(): boolean {
+  return isRelaySyncConfigured(loadRelaySyncConfig());
+}
 
 export function useGitHubAutoSync(): void {
   const completedSessionId = useWorkoutStore(
@@ -9,19 +17,23 @@ export function useGitHubAutoSync(): void {
   const lastPushedSessionIdRef = useRef<string | null>(completedSessionId);
 
   useEffect(() => {
-    void syncManager.pullAiPlan({ force: false });
+    if (!isRelayPrimaryChannel()) {
+      void syncManager.pullAiPlan({ force: false });
+    }
 
     const handleFocus = () => {
+      if (isRelayPrimaryChannel()) return;
       void syncManager.pullAiPlan({ force: false });
     };
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && !isRelayPrimaryChannel()) {
         void syncManager.pullAiPlan({ force: false });
       }
     };
 
     const handleOnline = () => {
+      if (isRelayPrimaryChannel()) return;
       const meta = useWorkoutStore.getState().syncMeta;
       if (
         meta.pendingLogDates.length > 0 ||
@@ -48,6 +60,7 @@ export function useGitHubAutoSync(): void {
     if (!completedSessionId) return;
     if (lastPushedSessionIdRef.current === completedSessionId) return;
     lastPushedSessionIdRef.current = completedSessionId;
+    if (isRelayPrimaryChannel()) return;
 
     void syncManager.pushPendingChanges();
   }, [completedSessionId]);

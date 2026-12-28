@@ -39,6 +39,7 @@ import type {
   PrescribedSession,
   TrainingProgram,
 } from '../../domain/types';
+import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
@@ -236,6 +237,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
     (s) => s.resetToLiveCleanState,
   );
 
+  const isDesktop = useIsDesktop();
   const { unlockAudio, triggerTapHaptic } = useSoundHaptics();
 
   const [isRoutineOpen, setIsRoutineOpen] = useState(false);
@@ -518,7 +520,7 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
   };
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))]">
+    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-5xl lg:space-y-6 lg:px-8 lg:py-8">
       <header className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {activeCycle && activeCycleProgress ? (
@@ -552,15 +554,20 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
           ) : null}
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          aria-label="설정 열기"
-          className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-        >
-          <Settings className="h-5 w-5" aria-hidden="true" />
-        </button>
+        {!isDesktop ? (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="설정 열기"
+            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            <Settings className="h-5 w-5" aria-hidden="true" />
+          </button>
+        ) : null}
       </header>
+
+      <div className="space-y-4 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:space-y-0">
+        <div className="space-y-4 lg:col-span-7">
 
       <DayStrip
         todayISO={todayISO}
@@ -825,6 +832,9 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
         </section>
       ) : null}
 
+        </div>
+
+        <div className="space-y-4 lg:col-span-5">
       {dayDef.kind === 'weight' &&
       cns.shouldSuggestBackoffTrim &&
       !mesocycleAdjustedPrescribed.isDeloadWeek ? (
@@ -1061,6 +1071,8 @@ export function TodayView({ onOpenSettings }: TodayViewProps) {
             오늘 회복 체크하기
           </button>
         )}
+      </div>
+        </div>
       </div>
 
       <F45CheckinSheet

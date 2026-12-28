@@ -204,6 +204,15 @@ function parseJsonObject(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+function isTimestampStrictlyNewer(incoming: string, existing: string): boolean {
+  const incomingMs = Date.parse(incoming);
+  const existingMs = Date.parse(existing);
+  if (Number.isFinite(incomingMs) && Number.isFinite(existingMs)) {
+    return incomingMs > existingMs;
+  }
+  return incoming > existing;
+}
+
 function extractSortableKey(record: Record<string, unknown>, fallback: string): string {
   const dateISO = typeof record.dateISO === 'string' ? record.dateISO : '';
   const createdAt = typeof record.createdAt === 'string' ? record.createdAt : '';
@@ -535,7 +544,10 @@ export class HubDatabase {
       shouldUpdate = true;
     } else {
       // Incoming pulled event vs unpushed local snapshot: require strictly newer timestamp
-      shouldUpdate = params.updatedAt > existing.updated_at;
+      shouldUpdate = isTimestampStrictlyNewer(
+        params.updatedAt,
+        existing.updated_at,
+      );
     }
 
     if (!shouldUpdate) return;

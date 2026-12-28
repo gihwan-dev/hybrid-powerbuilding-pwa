@@ -471,9 +471,10 @@ describe('RelayBridge', () => {
     expect(pullAttempts).toBe(1);
     expect(FakeWebSocket.instances.length).toBe(0);
 
-    // Re-bootstrap clears auth error and explicit start() connects cleanly
+    // Re-bootstrap clears auth error and resets connectionState to disconnected before start()
     await bridge.bootstrapHub();
     expect(bridge.getStatus().authError).toBeNull();
+    expect(bridge.getStatus().state).toBe('disconnected');
     bridge.start();
     await waitForCondition(() => FakeWebSocket.instances.length === 1);
     const ws1 = FakeWebSocket.instances[0]!;

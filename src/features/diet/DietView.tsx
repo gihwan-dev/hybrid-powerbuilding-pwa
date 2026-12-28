@@ -23,6 +23,7 @@ import {
 } from '../../domain/diet';
 import { DAY_ORDER, ROUTINE_DAYS } from '../../domain/routine-model-a';
 import type { DayKey } from '../../domain/types';
+import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { CustomMealSheet } from './CustomMealSheet';
@@ -127,6 +128,7 @@ export function DietView({ onOpenSettings }: DietViewProps) {
   const setDietCycleWeekOverride = useWorkoutStore(
     (s) => s.setDietCycleWeekOverride,
   );
+  const isDesktop = useIsDesktop();
   const { triggerTapHaptic } = useSoundHaptics();
   const [swapTarget, setSwapTarget] = useState<SwapTarget | null>(null);
   const [customTarget, setCustomTarget] = useState<Meal | null>(null);
@@ -203,20 +205,25 @@ export function DietView({ onOpenSettings }: DietViewProps) {
   }
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))]">
+    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-6xl lg:space-y-6 lg:px-8 lg:py-8">
       <header className="flex items-center justify-between gap-2">
-        <h1 className="text-[22px] font-bold tracking-tight text-[#191F28]">
+        <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
           식단
         </h1>
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          aria-label="설정 열기"
-          className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-        >
-          <Settings className="h-5 w-5" aria-hidden="true" />
-        </button>
+        {!isDesktop ? (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="설정 열기"
+            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+          >
+            <Settings className="h-5 w-5" aria-hidden="true" />
+          </button>
+        ) : null}
       </header>
+
+      <div className="space-y-4 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:space-y-0">
+        <div className="space-y-4 lg:col-span-5">
 
       <section
         aria-label="2주 탄수 사이클링 일정"
@@ -412,6 +419,9 @@ export function DietView({ onOpenSettings }: DietViewProps) {
         </p>
       </section>
 
+        </div>
+
+        <div className="space-y-4 lg:col-span-7">
       {plan.meals.map((meal) => {
         const state = activeLog?.meals[meal.id];
         const picks = state?.picks ?? {};
@@ -571,6 +581,8 @@ export function DietView({ onOpenSettings }: DietViewProps) {
           ))}
         </ul>
       </section>
+        </div>
+      </div>
 
       <BottomSheet
         open={swapTarget !== null}

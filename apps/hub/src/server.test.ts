@@ -337,10 +337,12 @@ process.stdout.write(JSON.stringify({
       const statusBody = JSON.parse(statusText) as {
         hubDeviceId: string;
         pendingOutboundCount: number;
+        totalSyncEvents: number;
         lastAiRun: { status: string } | null;
       };
       expect(statusBody.hubDeviceId).toBe('hub-primary');
       expect(statusBody.pendingOutboundCount).toBe(0);
+      expect(statusBody.totalSyncEvents).toBeGreaterThanOrEqual(2);
       expect(statusBody.lastAiRun?.status).toBe('succeeded');
 
       // Static SPA fallback

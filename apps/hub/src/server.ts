@@ -404,6 +404,7 @@ export class HubHttpServer {
             activeAiRun: this.db.getActiveAiRun(),
             lastAiRun: this.db.getLastAiRun(),
             pendingOutboundCount: this.db.countPendingOutbound(),
+            totalSyncEvents: this.db.countAllSyncEvents(),
           },
           cors.headers,
         );

@@ -1,4 +1,5 @@
 import {
+  ChevronDown,
   Download,
   ExternalLink,
   RefreshCw,
@@ -6,6 +7,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { normalizePairingCode } from '@liftlog/sync-protocol';
 import { BottomSheet, NumberStepper, showToast } from '../../components/ui';
 import type { CycleWeek } from '../../domain/types';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
@@ -22,6 +24,16 @@ import {
   otaUpdater,
   useOtaUiStore,
 } from '../../services/ota-updater';
+import {
+  relaySyncManager,
+  useRelaySyncUiStore,
+} from '../../services/relay-sync-manager';
+import {
+  inferDefaultDeviceName,
+  isRelaySyncConfigured,
+  loadRelaySyncConfig,
+  validateRelayUrl,
+} from '../../services/relay-sync-storage';
 import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 
@@ -106,6 +118,21 @@ export function SettingsDrawer({
   const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
   const bumpConfigVersion = useSyncUiStore((s) => s.bumpConfigVersion);
 
+  const relayConnectionState = useRelaySyncUiStore((s) => s.connectionState);
+  const isRelayPaired = useRelaySyncUiStore((s) => s.isPaired);
+  const isRelaySyncing = useRelaySyncUiStore((s) => s.isSyncing);
+  const relayPendingCount = useRelaySyncUiStore((s) => s.pendingCount);
+  const relayLastSyncAt = useRelaySyncUiStore((s) => s.lastSyncAt);
+  const relayLastError = useRelaySyncUiStore((s) => s.lastError);
+  const relayConnectedUrl = useRelaySyncUiStore((s) => s.relayUrl);
+  const relayConnectedDeviceName = useRelaySyncUiStore((s) => s.deviceName);
+  const pendingPairingPrefill = useRelaySyncUiStore(
+    (s) => s.pendingPairingPrefill,
+  );
+  const setPendingPairingPrefill = useRelaySyncUiStore(
+    (s) => s.setPendingPairingPrefill,
+  );
+
   const otaIsNative = useOtaUiStore((s) => s.isNative);
   const otaStatus = useOtaUiStore((s) => s.status);
   const otaNativeVersion = useOtaUiStore((s) => s.nativeVersion);
@@ -122,6 +149,20 @@ export function SettingsDrawer({
   const [isApplyingOta, setIsApplyingOta] = useState(false);
 
   const [confirmLiveReset, setConfirmLiveReset] = useState(false);
+  const [relayUrlDraft, setRelayUrlDraft] = useState(
+    () => loadRelaySyncConfig().relayUrl,
+  );
+  const [pairingCodeDraft, setPairingCodeDraft] = useState('');
+  const [deviceNameDraft, setDeviceNameDraft] = useState(
+    () => loadRelaySyncConfig().deviceName || inferDefaultDeviceName(),
+  );
+  const [isPairingSubmitting, setIsPairingSubmitting] = useState(false);
+  const [fromExternalPairingLink, setFromExternalPairingLink] = useState(false);
+  const [alreadyPairedLinkNotice, setAlreadyPairedLinkNotice] = useState(false);
+  const [relayFeedback, setRelayFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [syncDraft, setSyncDraft] = useState<GitHubSyncConfig>(() =>
     loadGitHubSyncConfig(),
   );
@@ -139,18 +180,53 @@ export function SettingsDrawer({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setConfirmLiveReset(false);
-      setBackupFeedback(null);
-      setSyncFeedback(null);
-      const loaded = loadGitHubSyncConfig();
-      setSyncDraft(loaded);
-      setIsSyncSaved(isGitHubSyncConfigured(loaded));
-      if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
-        void otaUpdater.refreshCurrentVersion();
-      }
+    if (!open) {
+      setFromExternalPairingLink(false);
+      setAlreadyPairedLinkNotice(false);
+      return;
+    }
+
+    setConfirmLiveReset(false);
+    setBackupFeedback(null);
+    setSyncFeedback(null);
+    setRelayFeedback(null);
+    useRelaySyncUiStore.getState().syncFromStorage();
+    const loadedRelay = loadRelaySyncConfig();
+    setDeviceNameDraft(loadedRelay.deviceName || inferDefaultDeviceName());
+    setRelayUrlDraft((prev) => loadedRelay.relayUrl || prev);
+
+    const loaded = loadGitHubSyncConfig();
+    setSyncDraft(loaded);
+    setIsSyncSaved(isGitHubSyncConfigured(loaded));
+    if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
+      void otaUpdater.refreshCurrentVersion();
     }
   }, [open, otaIsNative, otaNativeVersion, otaNativeVersionError]);
+
+  useEffect(() => {
+    if (!open || !pendingPairingPrefill) return;
+    const loadedRelay = loadRelaySyncConfig();
+    const currentlyPaired = isRelaySyncConfigured(loadedRelay);
+
+    if (currentlyPaired) {
+      // Protect existing hub connection from being silently overwritten by an external link
+      setAlreadyPairedLinkNotice(true);
+      setFromExternalPairingLink(false);
+      setRelayUrlDraft(loadedRelay.relayUrl);
+    } else {
+      setAlreadyPairedLinkNotice(false);
+      setFromExternalPairingLink(
+        Boolean(pendingPairingPrefill.fromExternalLink ?? true),
+      );
+      if (pendingPairingPrefill.relayUrl) {
+        setRelayUrlDraft(pendingPairingPrefill.relayUrl);
+      }
+      if (pendingPairingPrefill.code) {
+        setPairingCodeDraft(pendingPairingPrefill.code);
+      }
+    }
+    setPendingPairingPrefill(null);
+  }, [open, pendingPairingPrefill, setPendingPairingPrefill]);
 
   const hasLiveLogs =
     !isDemoMode &&
@@ -229,6 +305,134 @@ export function SettingsDrawer({
     }
     return '아직 확인하지 않았어요';
   })();
+
+  const normalizedPairingCode = normalizePairingCode(pairingCodeDraft).slice(0, 6);
+  const canSubmitPairing =
+    !isPairingSubmitting &&
+    relayUrlDraft.trim().length > 0 &&
+    normalizedPairingCode.length === 6;
+
+  const relayStatusBadge = (() => {
+    if (relayConnectionState === 'reauth_required') {
+      return {
+        label: '재연결 필요',
+        className: 'bg-[#FFEBEE] text-[#C92A2A]',
+      };
+    }
+    if (!isRelayPaired) {
+      return {
+        label: '연결 안 됨',
+        className: 'bg-[#F2F4F6] text-[#4E5968]',
+      };
+    }
+    if (relayConnectionState === 'connected') {
+      return {
+        label: '실시간 연결됨',
+        className: 'bg-[#E8FAF0] text-[#027A48]',
+      };
+    }
+    if (
+      isRelaySyncing ||
+      relayConnectionState === 'syncing' ||
+      relayConnectionState === 'connecting'
+    ) {
+      return {
+        label: '동기화 중',
+        className: 'bg-[#E8F3FF] text-[#1B64DA]',
+      };
+    }
+    if (relayConnectionState === 'offline') {
+      return {
+        label: '오프라인 대기',
+        className: 'bg-[#FFF5E6] text-[#B45309]',
+      };
+    }
+    return {
+      label: '연결됨',
+      className: 'bg-[#E8FAF0] text-[#027A48]',
+    };
+  })();
+
+  const handlePairWithRelay = async () => {
+    triggerTapHaptic();
+    const urlCheck = validateRelayUrl(relayUrlDraft);
+    if (!urlCheck.ok) {
+      setRelayFeedback({ tone: 'error', text: urlCheck.error });
+      return;
+    }
+    if (normalizedPairingCode.length !== 6) {
+      setRelayFeedback({
+        tone: 'error',
+        text: '6자리 페어링 코드를 모두 입력해 주세요.',
+      });
+      return;
+    }
+
+    setIsPairingSubmitting(true);
+    setRelayFeedback(null);
+    try {
+      const result = await relaySyncManager.pairWithCode({
+        relayUrl: urlCheck.url,
+        code: normalizedPairingCode,
+        deviceName: deviceNameDraft.trim() || inferDefaultDeviceName(),
+      });
+      if (result.ok) {
+        setPairingCodeDraft('');
+        setRelayUrlDraft(urlCheck.url);
+        setFromExternalPairingLink(false);
+        setAlreadyPairedLinkNotice(false);
+        setRelayFeedback({
+          tone: 'success',
+          text: '데스크톱 허브와 연결하고 기존 기록 동기화를 마쳤어요.',
+        });
+        showToast('허브와 연결했어요');
+      } else {
+        if (result.paired) {
+          setPairingCodeDraft('');
+          setRelayUrlDraft(urlCheck.url);
+          setFromExternalPairingLink(false);
+        }
+        setRelayFeedback({
+          tone: 'error',
+          text: result.error ?? '허브 연결에 실패했어요. 코드를 다시 확인해 주세요.',
+        });
+      }
+    } finally {
+      setIsPairingSubmitting(false);
+    }
+  };
+
+  const handleRelaySyncNow = async () => {
+    triggerTapHaptic();
+    setRelayFeedback(null);
+    const result = await relaySyncManager.syncNow();
+    if (result.ok) {
+      const aiNote =
+        result.aiPlanUpdated || result.aiCoachUpdated
+          ? ' 최신 AI 코칭을 반영했어요.'
+          : '';
+      setRelayFeedback({
+        tone: 'success',
+        text: `허브 동기화를 마쳤어요.${aiNote}`,
+      });
+      showToast('허브 동기화를 완료했어요');
+    } else if (result.error) {
+      setRelayFeedback({ tone: 'error', text: result.error });
+    }
+  };
+
+  const handleDisconnectRelay = () => {
+    triggerTapHaptic();
+    relaySyncManager.disconnect();
+    setPairingCodeDraft('');
+    setFromExternalPairingLink(false);
+    setAlreadyPairedLinkNotice(false);
+    setRelayFeedback({
+      tone: 'success',
+      text: '허브 연결을 해제하고 기기 토큰을 삭제했어요.',
+    });
+    showToast('허브 연결을 해제했어요');
+  };
 
   const handleTestGitHubConnection = async () => {
     triggerTapHaptic();
@@ -688,23 +892,232 @@ export function SettingsDrawer({
           </div>
         </section>
 
-        <section className="space-y-4 py-5" aria-label="GitHub 동기화 설정">
+        <section className="space-y-4 py-5" aria-label="허브 연결 설정">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[16px] font-bold text-[#191F28]">
-              GitHub 동기화
-            </h3>
+            <div>
+              <h3 className="text-[16px] font-bold text-[#191F28]">
+                허브 연결 (6자리 페어링 코드)
+              </h3>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[#6B7684]">
+                데스크톱 허브에서 발급한 코드로 모바일과 실시간 동기화해요
+              </p>
+            </div>
             <span
-              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${
-                isSyncing
-                  ? 'bg-[#E8F3FF] text-[#1B64DA]'
-                  : isSyncSaved
-                    ? 'bg-[#E8FAF0] text-[#027A48]'
-                    : 'bg-[#F2F4F6] text-[#4E5968]'
-              }`}
+              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${relayStatusBadge.className}`}
             >
-              {isSyncing ? '동기화 중' : isSyncSaved ? '연결됨' : '연결 안 됨'}
+              {relayStatusBadge.label}
             </span>
           </div>
+
+          {relayConnectionState === 'reauth_required' ? (
+            <p
+              role="alert"
+              className="rounded-[14px] bg-[#FFEBEE] px-4 py-3 text-[13px] font-semibold leading-relaxed text-[#C92A2A]"
+            >
+              기기 연결이 해제됐어요. 데스크톱 허브에서 새 6자리 코드를 발급해 다시 연결해 주세요.
+            </p>
+          ) : null}
+
+          {alreadyPairedLinkNotice ? (
+            <p
+              role="alert"
+              className="rounded-[14px] bg-[#FFF5E6] px-4 py-3 text-[13px] font-semibold leading-relaxed text-[#B45309]"
+            >
+              이미 다른 허브에 연결되어 있어요. 새 링크로 바꾸려면 먼저 연결을 해제해 주세요.
+            </p>
+          ) : null}
+
+          {!isRelayPaired && fromExternalPairingLink ? (
+            <p
+              role="status"
+              className="rounded-[14px] bg-[#FFF5E6] px-4 py-3 text-[13px] font-semibold leading-relaxed text-[#B45309]"
+            >
+              외부 페어링 링크에서 입력된 주소예요. 본인의 Relay 도메인이 맞는지 확인한 뒤 연결해 주세요.
+            </p>
+          ) : null}
+
+          {isRelayPaired ? (
+            <div className="space-y-3">
+              <div className="space-y-1.5 rounded-[16px] bg-[#F2F4F6] px-4 py-3.5 text-[13px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">연결 기기</span>
+                  <span className="font-semibold text-[#191F28]">
+                    {relayConnectedDeviceName || '내 기기'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">Relay 주소</span>
+                  <span className="max-w-[200px] truncate font-semibold text-[#191F28]">
+                    {relayConnectedUrl}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">마지막 동기화</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {formatLocalTimestamp(relayLastSyncAt)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">대기 중인 이벤트</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {relayPendingCount}건
+                  </span>
+                </div>
+                {relayLastError ? (
+                  <p className="pt-1 text-[12px] font-semibold text-[#C92A2A]">
+                    {relayLastError}
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={isRelaySyncing}
+                  onClick={() => void handleRelaySyncNow()}
+                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 shrink-0 ${isRelaySyncing ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>지금 동기화</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRelaySyncing}
+                  onClick={handleDisconnectRelay}
+                  className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#4E5968] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  연결 해제
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="relay-sync-url"
+                  className="block text-[14px] font-semibold text-[#191F28]"
+                >
+                  Relay 주소
+                </label>
+                <input
+                  id="relay-sync-url"
+                  type="url"
+                  value={relayUrlDraft}
+                  onChange={(event) => setRelayUrlDraft(event.target.value)}
+                  placeholder="https://relay.example.workers.dev"
+                  autoComplete="off"
+                  className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="relay-pairing-code"
+                    className="block text-[14px] font-semibold text-[#191F28]"
+                  >
+                    6자리 페어링 코드
+                  </label>
+                  <input
+                    id="relay-pairing-code"
+                    type="text"
+                    inputMode="text"
+                    maxLength={20}
+                    value={pairingCodeDraft}
+                    onChange={(event) =>
+                      setPairingCodeDraft(
+                        normalizePairingCode(event.target.value).slice(0, 6),
+                      )
+                    }
+                    placeholder="AB23CD"
+                    autoComplete="off"
+                    className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 font-mono text-base font-bold tracking-[0.2em] text-[#191F28] placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="relay-device-name"
+                    className="block text-[14px] font-semibold text-[#191F28]"
+                  >
+                    기기 이름
+                  </label>
+                  <input
+                    id="relay-device-name"
+                    type="text"
+                    maxLength={80}
+                    value={deviceNameDraft}
+                    onChange={(event) => setDeviceNameDraft(event.target.value)}
+                    placeholder="내 스마트폰"
+                    autoComplete="off"
+                    className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!canSubmitPairing}
+                onClick={() => void handlePairWithRelay()}
+                className="min-h-[52px] w-full cursor-pointer rounded-[14px] bg-[#1B64DA] px-4 text-[15px] font-bold text-white hover:bg-[#1552B8] disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              >
+                {isPairingSubmitting ? '연결하고 동기화하는 중...' : '연결하기'}
+              </button>
+
+              <p className="text-[12px] leading-relaxed text-[#6B7684]">
+                기기 인증 토큰은 이 브라우저의 분리된 로컬 저장소에만 보관되며 JSON 백업이나 동기화 데이터에는 포함되지 않아요.
+              </p>
+            </div>
+          )}
+
+          {relayFeedback ? (
+            <p
+              role={relayFeedback.tone === 'error' ? 'alert' : 'status'}
+              className={`rounded-[14px] px-4 py-3 text-[13px] font-semibold ${
+                relayFeedback.tone === 'error'
+                  ? 'bg-[#FFEBEE] text-[#C92A2A]'
+                  : 'bg-[#E8FAF0] text-[#027A48]'
+              }`}
+            >
+              {relayFeedback.text}
+            </p>
+          ) : null}
+        </section>
+
+        <section className="py-5" aria-label="GitHub 동기화 설정">
+          <details className="group space-y-4">
+            <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-2 rounded-[14px] bg-[#F8FAFC] px-4 py-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]">
+              <div className="flex min-w-0 items-center gap-2">
+                <ChevronDown
+                  className="h-4 w-4 shrink-0 text-[#4E5968] transition-transform duration-150 group-open:rotate-180"
+                  aria-hidden="true"
+                />
+                <span className="text-[15px] font-bold text-[#191F28]">
+                  고급 / 기존 GitHub 동기화
+                </span>
+              </div>
+              <span
+                className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${
+                  isSyncing
+                    ? 'bg-[#E8F3FF] text-[#1B64DA]'
+                    : isSyncSaved
+                      ? 'bg-[#E8FAF0] text-[#027A48]'
+                      : 'bg-[#F2F4F6] text-[#4E5968]'
+                }`}
+              >
+                {isSyncing ? '동기화 중' : isSyncSaved ? '연결됨' : '연결 안 됨'}
+              </span>
+            </summary>
+
+            <div className="space-y-4 pt-1">
+              {isRelayPaired ? (
+                <p className="rounded-[12px] bg-[#E8F3FF] px-3.5 py-2.5 text-[12px] font-semibold leading-relaxed text-[#1B64DA]">
+                  허브 Relay가 기본 동기화 채널로 동작 중이에요. 기존 GitHub 동기화는 수동 백업이나 호환 용도로만 유지돼요.
+                </p>
+              ) : null}
 
           <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-4 py-3 text-[13px]">
             <div className="flex items-center justify-between gap-2">
@@ -881,6 +1294,8 @@ export function SettingsDrawer({
               {syncFeedback.text}
             </p>
           ) : null}
+            </div>
+          </details>
         </section>
 
         <section className="space-y-3 py-5" aria-label="앱 업데이트 설정">
