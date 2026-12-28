@@ -1,3 +1,11 @@
+import {
+  IsoDateSchema,
+  JOINT_PAIN_AREA_ORDER,
+  JointPainAreaSchema,
+  JointPainEntrySchema,
+  type JointPainArea,
+  type JointPainEntry,
+} from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import { extractCurrentLiftE1rms } from './e1rm-engine';
 import { parseIsoDateToUtcDays } from './fatigue-engine';
@@ -27,22 +35,9 @@ export interface TrainingGoalProfile {
   preferredBlockWeeks: PreferredBlockWeeks;
 }
 
-export type JointPainArea =
-  | 'knee'
-  | 'lower_back'
-  | 'shoulder'
-  | 'elbow'
-  | 'hip'
-  | 'wrist'
-  | 'ankle';
+export type { JointPainArea, JointPainEntry };
 
 export type JointPainSafetyLevel = 'mild' | 'modify' | 'stop';
-
-export interface JointPainEntry {
-  area: JointPainArea;
-  score: number;
-  note?: string;
-}
 
 export interface BodyCheckInData {
   weightKg?: number;
@@ -127,15 +122,7 @@ export const DEFAULT_TRAINING_GOAL_PROFILE: TrainingGoalProfile = {
   preferredBlockWeeks: 4,
 };
 
-export const JOINT_PAIN_AREA_ORDER: readonly JointPainArea[] = [
-  'knee',
-  'lower_back',
-  'shoulder',
-  'elbow',
-  'hip',
-  'wrist',
-  'ankle',
-];
+export { JOINT_PAIN_AREA_ORDER };
 
 export const JOINT_PAIN_AREA_LABELS: Record<JointPainArea, string> = {
   knee: '무릎',
@@ -173,21 +160,7 @@ const MuscleGroupIdSchema = z.enum([
   'functional_core',
 ]) satisfies z.ZodType<MuscleGroupId>;
 
-const IsoDateCheckSchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .refine((value) => {
-    const [yStr, mStr, dStr] = value.split('-');
-    const year = Number(yStr);
-    const month = Number(mStr);
-    const day = Number(dStr);
-    const date = new Date(Date.UTC(year, month - 1, day));
-    return (
-      date.getUTCFullYear() === year &&
-      date.getUTCMonth() === month - 1 &&
-      date.getUTCDate() === day
-    );
-  }, '유효한 날짜 형식(YYYY-MM-DD)이 아니에요');
+const IsoDateCheckSchema = IsoDateSchema;
 
 export const TrainingGoalPrimarySchema = z.enum([
   'hypertrophy',
@@ -215,21 +188,7 @@ export const TrainingGoalProfileSchema = z.object({
   preferredBlockWeeks: PreferredBlockWeeksSchema.default(4),
 }) satisfies z.ZodType<TrainingGoalProfile, z.ZodTypeDef, unknown>;
 
-export const JointPainAreaSchema = z.enum([
-  'knee',
-  'lower_back',
-  'shoulder',
-  'elbow',
-  'hip',
-  'wrist',
-  'ankle',
-]) satisfies z.ZodType<JointPainArea>;
-
-export const JointPainEntrySchema = z.object({
-  area: JointPainAreaSchema,
-  score: z.number().int().min(0).max(10),
-  note: z.string().max(200).optional(),
-}) satisfies z.ZodType<JointPainEntry>;
+export { JointPainAreaSchema, JointPainEntrySchema };
 
 export const BodyCheckInDataSchema = z.object({
   weightKg: z

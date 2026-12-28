@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AiCoachReportSchema,
+  AiCycleProposalSchema,
+  AiPipelineOutputSchema,
+  AiPlanSchema,
   CLIENT_WRITABLE_ENTITY_TYPES,
   DeviceSummarySchema,
   HUB_ONLY_ENTITY_TYPES,
@@ -321,5 +325,65 @@ describe('sync, pairing, device, and websocket Zod schemas', () => {
       latestSeq: 42,
       originDeviceId: 'android-1',
     });
+  });
+
+  it('validates shared single-source-of-truth AI plan, coach, and cycleProposal schemas', () => {
+    const validPlan = AiPlanSchema.parse({
+      schemaVersion: 1,
+      revision: 'rev-1',
+      generatedAt: NOW_ISO,
+      basedOnLogDate: '2026-12-28',
+      summary: '강도를 유지해요',
+      sessionOverrides: [],
+    });
+
+    const validProposal = AiCycleProposalSchema.parse({
+      proposalId: 'prop-1',
+      createdAt: NOW_ISO,
+      recommendedPhase: 'strength',
+      plannedWeeks: 4,
+      title: '스트렝스 전환',
+      weeklyAdjustments: {
+        repRange: '1~5회',
+        rirTarget: 'RIR 1~3',
+        volumeBand: '8~12세트',
+        hiitPerWeek: '주 0~1회',
+        dietAlignment: '유지 식단',
+      },
+    });
+
+    const validCoach = AiCoachReportSchema.parse({
+      schemaVersion: 1,
+      revision: 'coach-1',
+      generatedAt: NOW_ISO,
+      basedOnLogDate: '2026-12-28',
+      headline: '회복이 안정적이에요',
+      sections: {
+        training: '볼륨이 적절해요',
+        recovery: '수면이 충분해요',
+        nextFocus: '다음 세션 집중',
+      },
+      cycleProposal: validProposal,
+    });
+
+    expect(
+      AiPipelineOutputSchema.safeParse({
+        aiPlan: validPlan,
+        aiCoach: validCoach,
+      }).success,
+    ).toBe(true);
+
+    // Missing hiitPerWeek must fail validation consistently across client and hub
+    expect(
+      AiCycleProposalSchema.safeParse({
+        ...validProposal,
+        weeklyAdjustments: {
+          repRange: '1~5회',
+          rirTarget: 'RIR 1~3',
+          volumeBand: '8~12세트',
+          dietAlignment: '유지 식단',
+        },
+      }).success,
+    ).toBe(false);
   });
 });

@@ -22,6 +22,7 @@
     "@capacitor/haptics": "^7.0.5",
     "@capacitor/status-bar": "^7.0.6",
     "@capgo/capacitor-updater": "^7.54.14",
+    "@liftlog/sync-protocol": "*",
     "framer-motion": "^12.0.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
