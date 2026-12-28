@@ -109,6 +109,7 @@ export function SettingsDrawer({
   const otaIsNative = useOtaUiStore((s) => s.isNative);
   const otaStatus = useOtaUiStore((s) => s.status);
   const otaNativeVersion = useOtaUiStore((s) => s.nativeVersion);
+  const otaNativeVersionError = useOtaUiStore((s) => s.nativeVersionError);
   const otaBundleVersion = useOtaUiStore((s) => s.bundleVersion);
   const otaMinNativeVersion = useOtaUiStore((s) => s.minNativeVersion);
   const otaReleaseUrl = useOtaUiStore((s) => s.releaseUrl);
@@ -145,11 +146,11 @@ export function SettingsDrawer({
       const loaded = loadGitHubSyncConfig();
       setSyncDraft(loaded);
       setIsSyncSaved(isGitHubSyncConfigured(loaded));
-      if (otaIsNative && !otaNativeVersion) {
+      if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
         void otaUpdater.refreshCurrentVersion();
       }
     }
-  }, [open, otaIsNative, otaNativeVersion]);
+  }, [open, otaIsNative, otaNativeVersion, otaNativeVersionError]);
 
   const hasLiveLogs =
     !isDemoMode &&
@@ -900,7 +901,11 @@ export function SettingsDrawer({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#4E5968]">네이티브 버전</span>
                   <span className="font-semibold text-[#191F28] tabular-nums">
-                    {otaNativeVersion ? `v${otaNativeVersion}` : '확인 중'}
+                    {otaNativeVersion
+                      ? `v${otaNativeVersion}`
+                      : otaNativeVersionError || otaStatus === 'error'
+                        ? '확인 실패'
+                        : '확인 중'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
@@ -962,7 +967,7 @@ export function SettingsDrawer({
                   type="button"
                   disabled={otaBusy || isApplyingOta}
                   onClick={() => void handleCheckOtaUpdate()}
-                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="inline-flex min-h-12 min-w-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
                 >
                   <RefreshCw
                     className={`h-4 w-4 shrink-0 ${otaBusy ? 'animate-spin' : ''}`}
@@ -976,7 +981,7 @@ export function SettingsDrawer({
                     type="button"
                     disabled={isApplyingOta || Boolean(activeSession)}
                     onClick={() => void handleApplyOtaUpdate()}
-                    className="inline-flex min-h-12 cursor-pointer items-center justify-center rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                    className="inline-flex min-h-12 min-w-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
                   >
                     {isApplyingOta ? '적용 중...' : '지금 적용'}
                   </button>

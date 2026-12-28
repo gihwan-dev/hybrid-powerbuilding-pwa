@@ -43,7 +43,22 @@ function createZipFromDirectory(sourceDir, zipFilePath) {
   try {
     execFileSync(
       'zip',
-      ['-r', '-q', zipFilePath, '.', '-x', 'ota/*', '-x', '*.DS_Store', '-x', '__MACOSX/*'],
+      [
+        '-r',
+        '-q',
+        zipFilePath,
+        '.',
+        '-x',
+        'ota/*',
+        '-x',
+        'sw.js',
+        '-x',
+        'workbox-*.js',
+        '-x',
+        '*.DS_Store',
+        '-x',
+        '__MACOSX/*',
+      ],
       { cwd: sourceDir, stdio: 'pipe' },
     );
     return;
@@ -64,6 +79,8 @@ function createZipFromDirectory(sourceDir, zipFilePath) {
     '    dirs[:] = [d for d in sorted(dirs) if not (rel_root == "." and d == "ota") and d != "__MACOSX"]',
     '    for name in sorted(files):',
     '      if name == ".DS_Store":',
+    '        continue',
+    '      if rel_root == "." and (name == "sw.js" or (name.startswith("workbox-") and name.endswith(".js"))):',
     '        continue',
     '      full = os.path.join(root, name)',
     '      arc = name if rel_root == "." else os.path.join(rel_root, name)',

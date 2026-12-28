@@ -106,19 +106,50 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
     expect(within(otaSection).getAllByText('v1.1.0.16').length).toBeGreaterThanOrEqual(2);
     expect(within(otaSection).getByText('v1.1.0.17')).toBeInTheDocument();
 
-    fireEvent.click(
-      within(otaSection).getByRole('button', { name: '업데이트 확인' }),
-    );
+    const checkBtn = within(otaSection).getByRole('button', {
+      name: '업데이트 확인',
+    });
+    const applyBtn = within(otaSection).getByRole('button', {
+      name: '지금 적용',
+    });
+    expect(checkBtn.className).toContain('min-w-0');
+    expect(checkBtn.className).toContain('whitespace-nowrap');
+    expect(applyBtn.className).toContain('min-w-0');
+    expect(applyBtn.className).toContain('whitespace-nowrap');
+
+    fireEvent.click(checkBtn);
     await waitFor(() => {
       expect(checkSpy).toHaveBeenCalledWith({ force: true });
     });
 
-    fireEvent.click(
-      within(otaSection).getByRole('button', { name: '지금 적용' }),
-    );
+    fireEvent.click(applyBtn);
     await waitFor(() => {
       expect(applySpy).toHaveBeenCalledTimes(1);
     });
+
+    assertCleanCopyAndStyling(container);
+  });
+
+  it('M1: displays 확인 실패 instead of 확인 중 when native version cannot be read', () => {
+    useOtaUiStore.getState().reset({
+      isNative: true,
+      status: 'error',
+      nativeVersion: null,
+      nativeVersionError: true,
+      bundleVersion: '1.1.0.16',
+      lastError: '네이티브 앱 버전을 확인하지 못했어요.',
+    });
+
+    const { container } = render(
+      <SettingsDrawer open onClose={() => undefined} />,
+    );
+
+    const otaSection = screen.getByLabelText('앱 업데이트 설정');
+    expect(within(otaSection).getAllByText('확인 실패').length).toBeGreaterThanOrEqual(2);
+    expect(within(otaSection).queryByText('확인 중')).not.toBeInTheDocument();
+    expect(
+      within(otaSection).queryByText('APK 업데이트 필요'),
+    ).not.toBeInTheDocument();
 
     assertCleanCopyAndStyling(container);
   });

@@ -71,6 +71,16 @@ describe('scripts/build-ota-bundle.mjs', () => {
       'console.log("liftlog ota test");',
       'utf8',
     );
+    fs.writeFileSync(
+      path.join(distDir, 'sw.js'),
+      'self.addEventListener("fetch", () => {});',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(distDir, 'workbox-2ff6bd68.js'),
+      '/* workbox runtime */',
+      'utf8',
+    );
 
     const stdout = execFileSync(
       'node',
@@ -106,6 +116,8 @@ describe('scripts/build-ota-bundle.mjs', () => {
     const entries = listZipEntries(expectedZipPath);
     expect(entries).toContain('index.html');
     expect(entries).toContain('assets/index.js');
+    expect(entries).not.toContain('sw.js');
+    expect(entries.some((entry) => entry.startsWith('workbox-'))).toBe(false);
 
     const actualSha256 = createHash('sha256')
       .update(fs.readFileSync(expectedZipPath))
