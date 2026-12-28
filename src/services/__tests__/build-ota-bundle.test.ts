@@ -56,7 +56,7 @@ afterEach(() => {
 });
 
 describe('scripts/build-ota-bundle.mjs', () => {
-  it('packages root index.html into bundle-<version>.zip and generates latest.json with matching SHA-256', () => {
+  it('packages root index.html into ota-bundle-<version>.zip and generates latest.json with GitHub Releases URL and matching SHA-256', () => {
     const workDir = createTempDir();
     const distDir = path.join(workDir, 'dist');
     const outDir = path.join(workDir, 'ota-out');
@@ -105,7 +105,7 @@ describe('scripts/build-ota-bundle.mjs', () => {
       manifestPath: string;
       checksum: string;
     };
-    const expectedZipPath = path.join(outDir, 'bundle-1.1.0.17.zip');
+    const expectedZipPath = path.join(outDir, 'ota-bundle-1.1.0.17.zip');
     const expectedManifestPath = path.join(outDir, 'latest.json');
 
     expect(summary.zipFilePath).toBe(expectedZipPath);
@@ -130,13 +130,53 @@ describe('scripts/build-ota-bundle.mjs', () => {
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data.version).toBe('1.1.0.17');
-      expect(parsed.data.minNativeVersion).toBe('1.1.0.16');
+      expect(parsed.data.minNativeVersion).toBe('1.1.0.17');
       expect(parsed.data.checksum).toBe(actualSha256);
+      expect(parsed.data.checksum).toMatch(/^[0-9a-f]{64}$/);
       expect(parsed.data.bundleUrl).toBe(
-        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.17.zip',
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
       );
       expect(parsed.data.releaseUrl).toBe(
         'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.17',
+      );
+    }
+  });
+
+  it('supports explicit --base-url override while keeping ota-bundle-<version>.zip filename', () => {
+    const workDir = createTempDir();
+    const distDir = path.join(workDir, 'dist');
+    const outDir = path.join(workDir, 'ota-out');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(distDir, 'index.html'),
+      '<!doctype html><html><body></body></html>',
+      'utf8',
+    );
+
+    execFileSync(
+      'node',
+      [
+        SCRIPT_PATH,
+        '--dist-dir',
+        distDir,
+        '--out-dir',
+        outDir,
+        '--version',
+        '1.1.0.18',
+        '--base-url',
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.18/',
+      ],
+      { encoding: 'utf8' },
+    );
+
+    const manifestJson = JSON.parse(
+      fs.readFileSync(path.join(outDir, 'latest.json'), 'utf8'),
+    );
+    const parsed = OtaManifestSchema.safeParse(manifestJson);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.bundleUrl).toBe(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.18/ota-bundle-1.1.0.18.zip',
       );
     }
   });

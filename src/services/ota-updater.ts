@@ -17,7 +17,7 @@ import packageJson from '../../package.json';
 import { useWorkoutStore } from '../store/workout-store';
 
 export const DEFAULT_OTA_MANIFEST_URL =
-  'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/latest.json';
+  'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json';
 
 export const DEFAULT_OTA_RELEASE_URL =
   'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/latest';
@@ -28,47 +28,106 @@ export const FALLBACK_PACKAGE_VERSION = packageJson.version;
 
 export const FAILED_OTA_VERSIONS_STORAGE_KEY = 'liftlog_ota_failed_versions_v1';
 
-const OTA_ASSET_PATH_PREFIX = '/hybrid-powerbuilding-pwa/ota/';
-const OTA_RELEASE_PATH_PREFIX = '/gihwan-dev/hybrid-powerbuilding-pwa/releases/';
+const OTA_MANIFEST_ORIGIN = 'https://raw.githubusercontent.com';
+const OTA_MANIFEST_PATH_PREFIX =
+  '/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/';
+const OTA_GITHUB_ORIGIN = 'https://github.com';
+const OTA_BUNDLE_PATH_PREFIX =
+  '/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/';
+const OTA_RELEASE_PATH_PREFIX =
+  '/gihwan-dev/hybrid-powerbuilding-pwa/releases/';
 const MAX_STORED_FAILED_VERSIONS = 20;
 
 const NUMERIC_VERSION_REGEX = /^\d+(?:\.\d+)*$/;
 const SHA256_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
 
-export function isTrustedOtaAssetUrl(rawUrl: string): boolean {
+function hasUnsafePath(rawUrl: string, parsed: URL): boolean {
+  const normalizedInput = rawUrl.trim();
+  const afterScheme = normalizedInput.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+  const pathStart = afterScheme.indexOf('/');
+  const rawPath =
+    pathStart >= 0
+      ? (afterScheme.slice(pathStart).split(/[?#]/, 1)[0] ?? '')
+      : '';
+
+  if (
+    rawPath.includes('..') ||
+    rawPath.includes('\\') ||
+    parsed.pathname.includes('..') ||
+    parsed.pathname.includes('\\')
+  ) {
+    return true;
+  }
+
+  try {
+    const decodedRaw = decodeURIComponent(rawPath);
+    const decodedParsed = decodeURIComponent(parsed.pathname);
+    if (
+      decodedRaw.includes('..') ||
+      decodedRaw.includes('\\') ||
+      decodedParsed.includes('..') ||
+      decodedParsed.includes('\\')
+    ) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+
+  return false;
+}
+
+function isTrustedHttpsPrefixUrl(
+  rawUrl: string,
+  expectedOrigin: string,
+  expectedPathPrefix: string,
+): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
+    if (parsed.origin !== expectedOrigin) return false;
+    if (hasUnsafePath(rawUrl, parsed)) return false;
 
     return (
-      parsed.origin === 'https://gihwan-dev.github.io' &&
-      parsed.pathname.startsWith(OTA_ASSET_PATH_PREFIX) &&
-      parsed.pathname.length > OTA_ASSET_PATH_PREFIX.length
+      parsed.pathname.startsWith(expectedPathPrefix) &&
+      parsed.pathname.length > expectedPathPrefix.length
     );
   } catch {
     return false;
   }
+}
+
+export function isTrustedOtaManifestUrl(rawUrl: string): boolean {
+  return isTrustedHttpsPrefixUrl(
+    rawUrl,
+    OTA_MANIFEST_ORIGIN,
+    OTA_MANIFEST_PATH_PREFIX,
+  );
+}
+
+export function isTrustedOtaBundleUrl(rawUrl: string): boolean {
+  return isTrustedHttpsPrefixUrl(
+    rawUrl,
+    OTA_GITHUB_ORIGIN,
+    OTA_BUNDLE_PATH_PREFIX,
+  );
 }
 
 export function isTrustedOtaReleaseUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') return false;
-    if (parsed.username || parsed.password) return false;
-
-    return (
-      parsed.origin === 'https://github.com' &&
-      parsed.pathname.startsWith(OTA_RELEASE_PATH_PREFIX) &&
-      parsed.pathname.length > OTA_RELEASE_PATH_PREFIX.length
-    );
-  } catch {
-    return false;
-  }
+  return isTrustedHttpsPrefixUrl(
+    rawUrl,
+    OTA_GITHUB_ORIGIN,
+    OTA_RELEASE_PATH_PREFIX,
+  );
 }
 
 export function isTrustedOtaUrl(rawUrl: string): boolean {
-  return isTrustedOtaAssetUrl(rawUrl) || isTrustedOtaReleaseUrl(rawUrl);
+  return (
+    isTrustedOtaManifestUrl(rawUrl) ||
+    isTrustedOtaBundleUrl(rawUrl) ||
+    isTrustedOtaReleaseUrl(rawUrl)
+  );
 }
 
 export const OtaManifestSchema = z.object({
@@ -82,7 +141,7 @@ export const OtaManifestSchema = z.object({
   bundleUrl: z
     .string()
     .url('유효한 URL 형식이어야 해요')
-    .refine(isTrustedOtaAssetUrl, {
+    .refine(isTrustedOtaBundleUrl, {
       message: '신뢰된 OTA 번들 HTTPS 경로만 허용돼요',
     }),
   checksum: z
@@ -713,7 +772,7 @@ export function createOtaUpdater(options: OtaUpdaterOptions = {}) {
 
     let manifest: OtaManifest;
     try {
-      if (!isTrustedOtaAssetUrl(manifestUrl)) {
+      if (!isTrustedOtaManifestUrl(manifestUrl)) {
         throw new Error('신뢰된 업데이트 주소가 아니에요.');
       }
       const response = await fetchImpl(buildCacheBustedUrl(manifestUrl, nowMs), {

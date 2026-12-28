@@ -10,7 +10,8 @@ import {
   createOtaUpdater,
   DEFAULT_OTA_CHECK_COOLDOWN_MS,
   DEFAULT_OTA_MANIFEST_URL,
-  isTrustedOtaAssetUrl,
+  isTrustedOtaBundleUrl,
+  isTrustedOtaManifestUrl,
   isTrustedOtaReleaseUrl,
   OtaManifestSchema,
   parseAppVersion,
@@ -46,14 +47,14 @@ function createMemoryStorage(): Storage {
 function makeManifest(overrides: Record<string, unknown> = {}) {
   return {
     schemaVersion: 1,
-    version: '1.1.0.17',
-    minNativeVersion: '1.1.0.16',
+    version: '1.1.0.18',
+    minNativeVersion: '1.1.0.17',
     bundleUrl:
-      'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.17.zip',
+      'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.18/ota-bundle-1.1.0.18.zip',
     checksum: VALID_CHECKSUM,
     publishedAt: '2026-12-28T06:00:00Z',
     releaseUrl:
-      'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.17',
+      'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.18',
     notes: 'UI 개선 및 버그 수정',
     ...overrides,
   };
@@ -61,8 +62,8 @@ function makeManifest(overrides: Record<string, unknown> = {}) {
 
 function makeBundle(overrides: Partial<BundleInfo> = {}): BundleInfo {
   return {
-    id: 'bundle-id-17',
-    version: '1.1.0.17',
+    id: 'bundle-id-18',
+    version: '1.1.0.18',
     downloaded: '2026-12-28T06:01:00Z',
     checksum: VALID_CHECKSUM,
     status: 'success',
@@ -76,7 +77,7 @@ function createMockUpdater(options: {
   failedUpdate?: UpdateFailedEvent | null;
 } = {}) {
   const currentResult = options.currentResult ?? {
-    native: '1.1.0.16',
+    native: '1.1.0.17',
     bundle: makeBundle({ id: 'builtin', version: 'builtin', checksum: '' }),
   };
   let failedOnce = options.failedUpdate ?? null;
@@ -134,48 +135,150 @@ describe('parseAppVersion and compareAppVersions', () => {
   });
 });
 
-describe('M2: strict OTA asset and release URL validation + OtaManifestSchema', () => {
-  it('restricts OTA asset URLs to /hybrid-powerbuilding-pwa/ota/ on gihwan-dev.github.io', () => {
+describe('M2: strict OTA manifest, bundle, and release URL validation + OtaManifestSchema', () => {
+  it('uses raw.githubusercontent.com ota-manifest branch as default manifest URL', () => {
+    expect(DEFAULT_OTA_MANIFEST_URL).toBe(
+      'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
+    );
+    expect(isTrustedOtaManifestUrl(DEFAULT_OTA_MANIFEST_URL)).toBe(true);
+  });
+
+  it('restricts OTA manifest URLs to /gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/ on raw.githubusercontent.com', () => {
     expect(
-      isTrustedOtaAssetUrl(
-        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.16.zip',
-      ),
-    ).toBe(true);
-    expect(
-      isTrustedOtaAssetUrl(
-        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/latest.json',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
       ),
     ).toBe(true);
 
-    // Reject other repos, wrong paths, HTTP, spoofed subdomains, traversal, release host
+    // Reject other branches, other repos/owners, prefix-only, traversal, userinfo, HTTP, spoofed host, old github.io, github releases
     expect(
-      isTrustedOtaAssetUrl(
-        'https://gihwan-dev.github.io/other-repo/ota/bundle-1.1.0.16.zip',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/main/latest.json',
       ),
     ).toBe(false);
     expect(
-      isTrustedOtaAssetUrl(
-        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/index.html',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/other-repo/ota-manifest/latest.json',
       ),
     ).toBe(false);
     expect(
-      isTrustedOtaAssetUrl(
-        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/../../other/bundle.zip',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/other-owner/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
       ),
     ).toBe(false);
     expect(
-      isTrustedOtaAssetUrl(
-        'http://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.16.zip',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/',
       ),
     ).toBe(false);
     expect(
-      isTrustedOtaAssetUrl(
-        'https://gihwan-dev.github.io.evil.com/hybrid-powerbuilding-pwa/ota/bundle.zip',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/../../main/latest.json',
       ),
     ).toBe(false);
     expect(
-      isTrustedOtaAssetUrl(
-        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.16',
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/sub/../latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/%2e%2e/main/latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaManifestUrl(
+        'https://user:pass@raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaManifestUrl(
+        'http://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaManifestUrl(
+        'https://raw.githubusercontent.com.evil.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaManifestUrl(
+        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaManifestUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+  });
+
+  it('restricts OTA bundle URLs to /gihwan-dev/hybrid-powerbuilding-pwa/releases/download/ on github.com', () => {
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(true);
+
+    // Reject other repos/owners, non-download paths, traversal, userinfo, HTTP, spoofed host, raw host, old github.io
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/other-repo/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/other-owner/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.17',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/../../other/ota-bundle.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/../v1.1.0.18/ota-bundle-1.1.0.18.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/%2e%2e/tag/v1.1.0.17',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://token@github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'http://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://github.com.evil.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download/v1.1.0.17/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/ota-bundle-1.1.0.17.zip',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaBundleUrl(
+        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.17.zip',
       ),
     ).toBe(false);
   });
@@ -183,7 +286,7 @@ describe('M2: strict OTA asset and release URL validation + OtaManifestSchema', 
   it('restricts releaseUrl to /gihwan-dev/hybrid-powerbuilding-pwa/releases/ on github.com', () => {
     expect(
       isTrustedOtaReleaseUrl(
-        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.16',
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.17',
       ),
     ).toBe(true);
     expect(
@@ -192,10 +295,15 @@ describe('M2: strict OTA asset and release URL validation + OtaManifestSchema', 
       ),
     ).toBe(true);
 
-    // Reject other repos under gihwan-dev, non-release paths, traversal, and github.io
+    // Reject other repos/owners, non-release paths, traversal, userinfo, HTTP, raw host, and github.io
     expect(
       isTrustedOtaReleaseUrl(
-        'https://github.com/gihwan-dev/other-repo/releases/tag/v1.1.0.16',
+        'https://github.com/gihwan-dev/other-repo/releases/tag/v1.1.0.17',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaReleaseUrl(
+        'https://github.com/other-owner/hybrid-powerbuilding-pwa/releases/tag/v1.1.0.17',
       ),
     ).toBe(false);
     expect(
@@ -210,12 +318,27 @@ describe('M2: strict OTA asset and release URL validation + OtaManifestSchema', 
     ).toBe(false);
     expect(
       isTrustedOtaReleaseUrl(
-        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.16.zip',
+        'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/%2e%2e/issues/1',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaReleaseUrl(
+        'https://user@github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/latest',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaReleaseUrl(
+        'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/latest.json',
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedOtaReleaseUrl(
+        'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.17.zip',
       ),
     ).toBe(false);
   });
 
-  it('validates manifest schema, checksum format, and rejects cross-repo URLs', () => {
+  it('validates manifest schema, checksum format, and rejects untrusted or cross-repo URLs', () => {
     const upperChecksum = 'ABCDEF'.repeat(10) + '1234';
     const parsed = OtaManifestSchema.safeParse(
       makeManifest({ checksum: upperChecksum }),
@@ -234,7 +357,24 @@ describe('M2: strict OTA asset and release URL validation + OtaManifestSchema', 
     expect(
       OtaManifestSchema.safeParse(
         makeManifest({
-          bundleUrl: 'https://gihwan-dev.github.io/other-repo/ota/bundle.zip',
+          bundleUrl:
+            'https://github.com/gihwan-dev/other-repo/releases/download/v1.1.0.18/ota-bundle-1.1.0.18.zip',
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      OtaManifestSchema.safeParse(
+        makeManifest({
+          bundleUrl:
+            'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/bundle-1.1.0.18.zip',
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      OtaManifestSchema.safeParse(
+        makeManifest({
+          bundleUrl:
+            'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/ota-manifest/ota-bundle-1.1.0.18.zip',
         }),
       ).success,
     ).toBe(false);
@@ -242,10 +382,39 @@ describe('M2: strict OTA asset and release URL validation + OtaManifestSchema', 
       OtaManifestSchema.safeParse(
         makeManifest({
           releaseUrl:
-            'https://github.com/gihwan-dev/other-repo/releases/tag/v1.1.0.17',
+            'https://github.com/gihwan-dev/other-repo/releases/tag/v1.1.0.18',
         }),
       ).success,
     ).toBe(false);
+  });
+
+  it('blocks manifest fetch when manifestUrl points to another branch, repo, or legacy github.io host', async () => {
+    const untrustedUrls = [
+      'https://raw.githubusercontent.com/gihwan-dev/hybrid-powerbuilding-pwa/main/latest.json',
+      'https://raw.githubusercontent.com/gihwan-dev/other-repo/ota-manifest/latest.json',
+      'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota/latest.json',
+    ];
+
+    for (const manifestUrl of untrustedUrls) {
+      const adapter = createMockUpdater();
+      const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
+      const fetchImpl = makeJsonFetch(makeManifest());
+      const ota = createOtaUpdater({
+        updater: adapter,
+        isNativePlatform: () => true,
+        fetchImpl,
+        manifestUrl,
+        buildAppVersion: '1.1.0.17',
+        uiStore,
+        storage: createMemoryStorage(),
+      });
+
+      const res = await ota.checkForUpdates({ force: true });
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe('error');
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(adapter.download).not.toHaveBeenCalled();
+    }
   });
 });
 
@@ -282,8 +451,8 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
 
   it('H2: auto-applies a newer local pending bundle on cold start when idle (!hasActiveSession)', async () => {
     const pendingBundle = makeBundle({
-      id: 'local-pending-17',
-      version: '1.1.0.17',
+      id: 'local-pending-18',
+      version: '1.1.0.18',
       status: 'success',
     });
     const adapter = createMockUpdater({
@@ -294,7 +463,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     const ota = createOtaUpdater({
       updater: adapter,
       isNativePlatform: () => true,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       hasActiveSession: () => false,
       uiStore,
       storage: createMemoryStorage(),
@@ -302,15 +471,15 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
 
     const bootResult = await ota.notifyAppReady();
     expect(bootResult.ok).toBe(true);
-    expect(bootResult.autoAppliedVersion).toBe('1.1.0.17');
+    expect(bootResult.autoAppliedVersion).toBe('1.1.0.18');
     expect(adapter.notifyAppReady).toHaveBeenCalledTimes(1);
-    expect(adapter.set).toHaveBeenCalledWith({ id: 'local-pending-17' });
+    expect(adapter.set).toHaveBeenCalledWith({ id: 'local-pending-18' });
   });
 
   it('H2: defers cold-start auto-apply when an active workout is restored and keeps readyBundle available offline', async () => {
     const pendingBundle = makeBundle({
-      id: 'local-pending-17',
-      version: '1.1.0.17',
+      id: 'local-pending-18',
+      version: '1.1.0.18',
       status: 'pending',
     });
     const adapter = createMockUpdater({
@@ -322,7 +491,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
       updater: adapter,
       isNativePlatform: () => true,
       isOnline: () => false,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       hasActiveSession: () => true,
       uiStore,
       storage: createMemoryStorage(),
@@ -331,34 +500,34 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     const bootResult = await ota.notifyAppReady();
     expect(bootResult.ok).toBe(true);
     expect(bootResult.autoAppliedVersion).toBeUndefined();
-    expect(bootResult.restoredReadyBundle?.id).toBe('local-pending-17');
+    expect(bootResult.restoredReadyBundle?.id).toBe('local-pending-18');
     expect(adapter.set).not.toHaveBeenCalled();
     expect(uiStore.getState().status).toBe('ready');
-    expect(uiStore.getState().readyBundle?.version).toBe('1.1.0.17');
+    expect(uiStore.getState().readyBundle?.version).toBe('1.1.0.18');
 
     // Offline check preserves the locally restored ready bundle
     const offlineCheck = await ota.checkForUpdates({ force: false });
     expect(offlineCheck.status).toBe('ready');
-    expect(uiStore.getState().readyBundle?.id).toBe('local-pending-17');
+    expect(uiStore.getState().readyBundle?.id).toBe('local-pending-18');
   });
 
   it('H1: reuses an already-downloaded local bundle from list() without re-downloading', async () => {
     const existingLocal = makeBundle({
-      id: 'already-downloaded-17',
-      version: '1.1.0.17',
+      id: 'already-downloaded-18',
+      version: '1.1.0.18',
       status: 'success',
     });
     const adapter = createMockUpdater({
       bundles: [existingLocal],
     });
     const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
-    const fetchImpl = makeJsonFetch(makeManifest({ version: '1.1.0.17' }));
+    const fetchImpl = makeJsonFetch(makeManifest({ version: '1.1.0.18' }));
 
     const ota = createOtaUpdater({
       updater: adapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       uiStore,
       storage: createMemoryStorage(),
     });
@@ -366,7 +535,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     const result = await ota.checkForUpdates({ force: false });
     expect(result.ok).toBe(true);
     expect(result.status).toBe('ready');
-    expect(result.readyBundle?.id).toBe('already-downloaded-17');
+    expect(result.readyBundle?.id).toBe('already-downloaded-18');
     expect(adapter.list).toHaveBeenCalled();
     expect(adapter.download).not.toHaveBeenCalled();
     expect(adapter.set).not.toHaveBeenCalled();
@@ -375,8 +544,8 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
   it('H1: blocks re-downloading or auto-applying a version that previously failed/rolled back', async () => {
     const sharedStorage = createMemoryStorage();
     const failedBundle = makeBundle({
-      id: 'failed-17',
-      version: '1.1.0.17',
+      id: 'failed-18',
+      version: '1.1.0.18',
       status: 'error',
     });
     const adapter = createMockUpdater({
@@ -384,13 +553,13 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
       failedUpdate: { bundle: failedBundle },
     });
     const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
-    const fetchImpl = makeJsonFetch(makeManifest({ version: '1.1.0.17' }));
+    const fetchImpl = makeJsonFetch(makeManifest({ version: '1.1.0.18' }));
 
     const ota = createOtaUpdater({
       updater: adapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       hasActiveSession: () => false,
       uiStore,
       storage: sharedStorage,
@@ -402,7 +571,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     expect(adapter.set).not.toHaveBeenCalled();
 
     // Even on a second app instance (after Capgo's getFailedUpdate() cleared & autoDeleteFailed removed the bundle),
-    // persisted failure history prevents infinite re-download of 1.1.0.17.
+    // persisted failure history prevents infinite re-download of 1.1.0.18.
     const nextBootAdapter = createMockUpdater({
       bundles: [],
       failedUpdate: null,
@@ -412,7 +581,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
       updater: nextBootAdapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       uiStore: nextStore,
       storage: sharedStorage,
     });
@@ -430,14 +599,14 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     adapter.current.mockRejectedValue(new Error('plugin unavailable'));
     const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
     const fetchImpl = makeJsonFetch(
-      makeManifest({ version: '1.1.0.17', minNativeVersion: '1.1.0.16' }),
+      makeManifest({ version: '1.1.0.18', minNativeVersion: '1.1.0.17' }),
     );
 
     const ota = createOtaUpdater({
       updater: adapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       uiStore,
       storage: createMemoryStorage(),
     });
@@ -457,14 +626,14 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
   it('guards against incompatible native APK version (minNativeVersion) without downloading', async () => {
     const adapter = createMockUpdater({
       currentResult: {
-        native: '1.1.0.15',
+        native: '1.1.0.16',
         bundle: makeBundle({ id: 'builtin', version: 'builtin', checksum: '' }),
       },
     });
     const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
     const manifest = makeManifest({
-      version: '1.1.0.17',
-      minNativeVersion: '1.1.0.16',
+      version: '1.1.0.18',
+      minNativeVersion: '1.1.0.17',
     });
     const fetchImpl = makeJsonFetch(manifest);
 
@@ -472,7 +641,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
       updater: adapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.15',
+      buildAppVersion: '1.1.0.16',
       uiStore,
       storage: createMemoryStorage(),
     });
@@ -483,15 +652,15 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     expect(adapter.download).not.toHaveBeenCalled();
     expect(adapter.set).not.toHaveBeenCalled();
     expect(uiStore.getState().releaseUrl).toBe(manifest.releaseUrl);
-    expect(uiStore.getState().minNativeVersion).toBe('1.1.0.16');
+    expect(uiStore.getState().minNativeVersion).toBe('1.1.0.17');
   });
 
   it('downloads without auto-reloading, and applies via set() only on explicit applyReadyUpdate() when idle', async () => {
     const adapter = createMockUpdater();
     const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
     const manifest = makeManifest({
-      version: '1.1.0.17',
-      minNativeVersion: '1.1.0.16',
+      version: '1.1.0.18',
+      minNativeVersion: '1.1.0.17',
     });
     const fetchImpl = makeJsonFetch(manifest);
     let workoutInProgress = true;
@@ -500,7 +669,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
       updater: adapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       hasActiveSession: () => workoutInProgress,
       uiStore,
       storage: createMemoryStorage(),
@@ -515,7 +684,7 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     );
     expect(adapter.download).toHaveBeenCalledWith({
       url: manifest.bundleUrl,
-      version: '1.1.0.17',
+      version: '1.1.0.18',
       checksum: VALID_CHECKSUM,
     });
     expect(adapter.set).not.toHaveBeenCalled();
@@ -530,8 +699,8 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
     workoutInProgress = false;
     const applied = await ota.applyReadyUpdate();
     expect(applied.ok).toBe(true);
-    expect(applied.appliedVersion).toBe('1.1.0.17');
-    expect(adapter.set).toHaveBeenCalledWith({ id: 'bundle-id-17' });
+    expect(applied.appliedVersion).toBe('1.1.0.18');
+    expect(adapter.set).toHaveBeenCalledWith({ id: 'bundle-id-18' });
   });
 
   it('L2: promotes force flag when a manual check arrives during an in-flight auto check', async () => {
@@ -577,19 +746,19 @@ describe('createOtaUpdater (H1, H2, M1, L2)', () => {
   it('enforces 30-minute cooldown for automatic checks while allowing forced manual checks', async () => {
     const adapter = createMockUpdater({
       currentResult: {
-        native: '1.1.0.16',
-        bundle: makeBundle({ id: 'b16', version: '1.1.0.16' }),
+        native: '1.1.0.17',
+        bundle: makeBundle({ id: 'b17', version: '1.1.0.17' }),
       },
     });
     const uiStore = createOtaUiStore({ isNative: true, status: 'idle' });
-    const fetchImpl = makeJsonFetch(makeManifest({ version: '1.1.0.16' }));
+    const fetchImpl = makeJsonFetch(makeManifest({ version: '1.1.0.17' }));
     let now = 1_700_000_000_000;
 
     const ota = createOtaUpdater({
       updater: adapter,
       isNativePlatform: () => true,
       fetchImpl,
-      buildAppVersion: '1.1.0.16',
+      buildAppVersion: '1.1.0.17',
       nowMs: () => now,
       uiStore,
       storage: createMemoryStorage(),
