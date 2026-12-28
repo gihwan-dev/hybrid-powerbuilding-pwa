@@ -37,13 +37,40 @@ jobs:
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
+      # Use the same <package.json version>.<run number> scheme as the Android APK job
+      # so OTA bundles and APK releases always share identical 4-part versions.
+      - name: Compute build version
+        id: version
+        run: |
+          BASE=$(node -p "require('./package.json').version")
+          RUN=${{ github.run_number }}
+          echo "version=$BASE.$RUN" >> "$GITHUB_OUTPUT"
+
+      # Capacitor Android WebView loads OTA bundles from local root, never the GitHub Pages subpath.
+      - name: Build Capacitor OTA bundle (root relative base path)
+        env:
+          VITE_BASE_PATH: ./
+          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm run build
+          node scripts/build-ota-bundle.mjs \
+            --dist-dir dist \
+            --out-dir ota-dist \
+            --version "${{ steps.version.outputs.version }}"
+
       - name: Build PWA for GitHub Pages subpath
         env:
           VITE_BASE_PATH: /hybrid-powerbuilding-pwa/
+          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
         run: npm run build
 
-      - name: Copy SPA 404 fallback
-        run: cp dist/index.html dist/404.html
+      - name: Copy SPA 404 fallback and stage OTA artifacts
+        run: |
+          cp dist/index.html dist/404.html
+          mkdir -p dist/ota
+          cp -R ota-dist/. dist/ota/
+          test -f "dist/ota/latest.json"
+          test -f "dist/ota/bundle-${{ steps.version.outputs.version }}.zip"
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -98,6 +125,9 @@ jobs:
           echo "code=$((100 + RUN))" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies and build web bundle
+        env:
+          VITE_BASE_PATH: ./
+          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
         run: npm ci && npm run build && npx cap sync android
 
       - name: Decode release keystore
