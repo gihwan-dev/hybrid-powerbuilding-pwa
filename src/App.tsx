@@ -10,13 +10,14 @@ import { Toast } from './components/ui';
 import { CoachView } from './features/coach';
 import { DashboardView } from './features/dashboard';
 import { DietView } from './features/diet';
-import { SettingsDrawer } from './features/settings';
+import { OtaUpdateBanner, SettingsDrawer } from './features/settings';
 import {
   SessionCompleteView,
   TodayView,
   WorkoutSessionOverlay,
 } from './features/today';
 import { useGitHubAutoSync } from './hooks/useGitHubAutoSync';
+import { useOtaAutoUpdate } from './hooks/useOtaAutoUpdate';
 import { useWorkoutStore } from './store/workout-store';
 
 type AppTab = 'today' | 'diet' | 'dashboard' | 'coach';
@@ -53,6 +54,7 @@ export default function App() {
   );
 
   useGitHubAutoSync();
+  useOtaAutoUpdate();
 
   useEffect(() => {
     const handleBeforeInstallPrompt = (event: Event) => {
@@ -104,6 +106,7 @@ export default function App() {
       >
         <div className="mx-auto flex w-full max-w-4xl items-start justify-center gap-8 lg:px-6">
           <div className="w-full max-w-md min-w-0 flex-1">
+            {!lastCompletedSummary ? <OtaUpdateBanner /> : null}
             {lastCompletedSummary ? (
               <SessionCompleteView
                 summary={lastCompletedSummary}

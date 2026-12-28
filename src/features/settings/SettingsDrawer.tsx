@@ -1,4 +1,10 @@
-import { Download, RefreshCw, Smartphone, Upload } from 'lucide-react';
+import {
+  Download,
+  ExternalLink,
+  RefreshCw,
+  Smartphone,
+  Upload,
+} from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { BottomSheet, NumberStepper, showToast } from '../../components/ui';
 import type { CycleWeek } from '../../domain/types';
@@ -11,6 +17,11 @@ import {
   saveGitHubSyncConfig,
   type GitHubSyncConfig,
 } from '../../services/github-sync-storage';
+import {
+  DEFAULT_OTA_RELEASE_URL,
+  otaUpdater,
+  useOtaUiStore,
+} from '../../services/ota-updater';
 import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 
@@ -78,6 +89,7 @@ export function SettingsDrawer({
   const aiPlan = useWorkoutStore((s) => s.aiPlan);
   const aiCoachReport = useWorkoutStore((s) => s.aiCoachReport);
   const syncMeta = useWorkoutStore((s) => s.syncMeta);
+  const activeSession = useWorkoutStore((s) => s.activeSession);
 
   const loadDemoData = useWorkoutStore((s) => s.loadDemoData);
   const resetToLiveCleanState = useWorkoutStore((s) => s.resetToLiveCleanState);
@@ -94,7 +106,20 @@ export function SettingsDrawer({
   const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
   const bumpConfigVersion = useSyncUiStore((s) => s.bumpConfigVersion);
 
+  const otaIsNative = useOtaUiStore((s) => s.isNative);
+  const otaStatus = useOtaUiStore((s) => s.status);
+  const otaNativeVersion = useOtaUiStore((s) => s.nativeVersion);
+  const otaNativeVersionError = useOtaUiStore((s) => s.nativeVersionError);
+  const otaBundleVersion = useOtaUiStore((s) => s.bundleVersion);
+  const otaMinNativeVersion = useOtaUiStore((s) => s.minNativeVersion);
+  const otaReleaseUrl = useOtaUiStore((s) => s.releaseUrl);
+  const otaReadyBundle = useOtaUiStore((s) => s.readyBundle);
+  const otaLastCheckedAt = useOtaUiStore((s) => s.lastCheckedAt);
+  const otaLastError = useOtaUiStore((s) => s.lastError);
+
   const { triggerTapHaptic } = useSoundHaptics();
+
+  const [isApplyingOta, setIsApplyingOta] = useState(false);
 
   const [confirmLiveReset, setConfirmLiveReset] = useState(false);
   const [syncDraft, setSyncDraft] = useState<GitHubSyncConfig>(() =>
@@ -121,8 +146,11 @@ export function SettingsDrawer({
       const loaded = loadGitHubSyncConfig();
       setSyncDraft(loaded);
       setIsSyncSaved(isGitHubSyncConfigured(loaded));
+      if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
+        void otaUpdater.refreshCurrentVersion();
+      }
     }
-  }, [open]);
+  }, [open, otaIsNative, otaNativeVersion, otaNativeVersionError]);
 
   const hasLiveLogs =
     !isDemoMode &&
@@ -296,6 +324,81 @@ export function SettingsDrawer({
       text: '연결을 해제하고 로컬 PAT를 삭제했어요.',
     });
     showToast('GitHub 연결을 해제했어요');
+  };
+
+  const otaBusy = otaStatus === 'checking' || otaStatus === 'downloading';
+
+  const otaBadge = (() => {
+    if (!otaIsNative) {
+      return {
+        label: '웹 앱 자동 업데이트 중',
+        className: 'bg-[#E8F3FF] text-[#1B64DA]',
+      };
+    }
+    if (otaStatus === 'checking') {
+      return { label: '확인 중', className: 'bg-[#E8F3FF] text-[#1B64DA]' };
+    }
+    if (otaStatus === 'downloading') {
+      return {
+        label: '다운로드 중',
+        className: 'bg-[#E8F3FF] text-[#1B64DA]',
+      };
+    }
+    if (otaStatus === 'ready') {
+      return {
+        label: '업데이트 준비됨',
+        className: 'bg-[#E8FAF0] text-[#027A48]',
+      };
+    }
+    if (otaStatus === 'native_update_required') {
+      return {
+        label: 'APK 업데이트 필요',
+        className: 'bg-[#FFF4E5] text-[#B45309]',
+      };
+    }
+    if (otaStatus === 'error') {
+      return {
+        label: '확인 실패',
+        className: 'bg-[#FFEBEE] text-[#C92A2A]',
+      };
+    }
+    if (otaStatus === 'up_to_date') {
+      return {
+        label: '최신 버전',
+        className: 'bg-[#E8FAF0] text-[#027A48]',
+      };
+    }
+    return {
+      label: '최신 버전',
+      className: 'bg-[#F2F4F6] text-[#4E5968]',
+    };
+  })();
+
+  const handleCheckOtaUpdate = async () => {
+    triggerTapHaptic();
+    const result = await otaUpdater.checkForUpdates({ force: true });
+    if (result.status === 'ready' && result.readyBundle) {
+      showToast(`새 버전(v${result.readyBundle.version})이 준비됐어요`);
+    } else if (result.status === 'up_to_date') {
+      showToast('최신 버전을 사용 중이에요');
+    } else if (result.status === 'native_update_required') {
+      showToast('새 APK 설치가 필요해요');
+    } else if (!result.ok && result.error) {
+      showToast(result.error);
+    }
+  };
+
+  const handleApplyOtaUpdate = async () => {
+    triggerTapHaptic();
+    setIsApplyingOta(true);
+    try {
+      const result = await otaUpdater.applyReadyUpdate();
+      if (!result.ok && result.error) {
+        showToast(result.error);
+      }
+    } finally {
+      setIsApplyingOta(false);
+    }
   };
 
   const handleExportBackup = () => {
@@ -777,6 +880,132 @@ export function SettingsDrawer({
             >
               {syncFeedback.text}
             </p>
+          ) : null}
+        </section>
+
+        <section className="space-y-3 py-5" aria-label="앱 업데이트 설정">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[16px] font-bold text-[#191F28]">
+              앱 업데이트
+            </h3>
+            <span
+              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${otaBadge.className}`}
+            >
+              {otaBadge.label}
+            </span>
+          </div>
+
+          <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-4 py-3 text-[13px]">
+            {otaIsNative ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">네이티브 버전</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {otaNativeVersion
+                      ? `v${otaNativeVersion}`
+                      : otaNativeVersionError || otaStatus === 'error'
+                        ? '확인 실패'
+                        : '확인 중'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">번들 버전</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    v{otaBundleVersion}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">마지막 확인</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {formatLocalTimestamp(otaLastCheckedAt)}
+                  </span>
+                </div>
+                {otaReadyBundle ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#4E5968]">준비된 버전</span>
+                    <span className="font-semibold text-[#027A48] tabular-nums">
+                      v{otaReadyBundle.version}
+                    </span>
+                  </div>
+                ) : null}
+                {otaStatus === 'native_update_required' &&
+                otaMinNativeVersion ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#4E5968]">필요한 APK</span>
+                    <span className="font-semibold text-[#B45309] tabular-nums">
+                      v{otaMinNativeVersion} 이상
+                    </span>
+                  </div>
+                ) : null}
+                {otaLastError ? (
+                  <p className="pt-1 text-[12px] font-semibold text-[#C92A2A]">
+                    {otaLastError}
+                  </p>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">현재 버전</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    v{otaBundleVersion}
+                  </span>
+                </div>
+                <p className="pt-1 text-[12px] leading-relaxed text-[#4E5968]">
+                  웹 환경에서는 새 버전이 배포될 때마다 자동으로 최신 화면이 반영돼요.
+                </p>
+              </>
+            )}
+          </div>
+
+          {otaIsNative ? (
+            <div className="space-y-2">
+              <div
+                className={`grid gap-2 ${otaReadyBundle ? 'grid-cols-2' : 'grid-cols-1'}`}
+              >
+                <button
+                  type="button"
+                  disabled={otaBusy || isApplyingOta}
+                  onClick={() => void handleCheckOtaUpdate()}
+                  className="inline-flex min-h-12 min-w-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 shrink-0 ${otaBusy ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{otaBusy ? '확인 중...' : '업데이트 확인'}</span>
+                </button>
+
+                {otaReadyBundle ? (
+                  <button
+                    type="button"
+                    disabled={isApplyingOta || Boolean(activeSession)}
+                    onClick={() => void handleApplyOtaUpdate()}
+                    className="inline-flex min-h-12 min-w-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  >
+                    {isApplyingOta ? '적용 중...' : '지금 적용'}
+                  </button>
+                ) : null}
+              </div>
+
+              {otaReadyBundle && activeSession ? (
+                <p className="text-[12px] leading-relaxed text-[#4E5968]">
+                  운동 진행 중에는 운동을 마친 뒤 업데이트를 적용할 수 있어요.
+                </p>
+              ) : null}
+
+              {otaStatus === 'native_update_required' ? (
+                <a
+                  href={otaReleaseUrl ?? DEFAULT_OTA_RELEASE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-[14px] bg-[#FFF4E5] px-4 text-[14px] font-bold text-[#B45309] hover:bg-[#FFE8C8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>릴리스 페이지에서 새 APK 받기</span>
+                </a>
+              ) : null}
+            </div>
           ) : null}
         </section>
 

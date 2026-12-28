@@ -5,6 +5,11 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App';
 import './index.css';
+import { notifyOtaAppReady } from './services/ota-updater';
+
+// Notify CapacitorUpdater immediately on native boot before any network calls
+// so the 10-second rollback watchdog confirms the active bundle is healthy.
+void notifyOtaAppReady();
 
 async function configureNativeStatusBar(): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;

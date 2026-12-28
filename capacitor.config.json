@@ -11,6 +11,12 @@
       "overlaysWebView": false,
       "style": "LIGHT",
       "backgroundColor": "#F2F4F6"
+    },
+    "CapacitorUpdater": {
+      "autoUpdate": false,
+      "resetWhenUpdate": true,
+      "appReadyTimeout": 10000,
+      "statsUrl": ""
     }
   }
 }

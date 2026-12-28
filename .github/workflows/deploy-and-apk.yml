@@ -12,12 +12,9 @@ permissions:
   id-token: write
 
 jobs:
-  deploy-pwa:
-    name: Deploy GitHub Pages PWA
+  test-and-typecheck:
+    name: Run Tests & Typecheck
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,30 +34,9 @@ jobs:
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
-      - name: Build PWA for GitHub Pages subpath
-        env:
-          VITE_BASE_PATH: /hybrid-powerbuilding-pwa/
-        run: npm run build
-
-      - name: Copy SPA 404 fallback
-        run: cp dist/index.html dist/404.html
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-        with:
-          enablement: true
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
   build-android-apk:
     name: Build Signed Android APK
+    needs: test-and-typecheck
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -98,6 +74,9 @@ jobs:
           echo "code=$((100 + RUN))" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies and build web bundle
+        env:
+          VITE_BASE_PATH: ./
+          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
         run: npm ci && npm run build && npx cap sync android
 
       - name: Decode release keystore
@@ -159,3 +138,72 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           files: power-hybrid-release.apk
+
+  deploy-pwa:
+    name: Deploy GitHub Pages PWA
+    needs: build-android-apk
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Use the same <package.json version>.<run number> scheme as the Android APK job
+      # so OTA bundles and APK releases always share identical 4-part versions.
+      - name: Compute build version
+        id: version
+        run: |
+          BASE=$(node -p "require('./package.json').version")
+          RUN=${{ github.run_number }}
+          echo "version=$BASE.$RUN" >> "$GITHUB_OUTPUT"
+
+      # Capacitor Android WebView loads OTA bundles from local root, never the GitHub Pages subpath.
+      - name: Build Capacitor OTA bundle (root relative base path)
+        env:
+          VITE_BASE_PATH: ./
+          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm run build
+          node scripts/build-ota-bundle.mjs \
+            --dist-dir dist \
+            --out-dir ota-dist \
+            --version "${{ steps.version.outputs.version }}"
+
+      - name: Build PWA for GitHub Pages subpath
+        env:
+          VITE_BASE_PATH: /hybrid-powerbuilding-pwa/
+          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
+        run: npm run build
+
+      - name: Copy SPA 404 fallback and stage OTA artifacts
+        run: |
+          cp dist/index.html dist/404.html
+          mkdir -p dist/ota
+          cp -R ota-dist/. dist/ota/
+          test -f "dist/ota/latest.json"
+          test -f "dist/ota/bundle-${{ steps.version.outputs.version }}.zip"
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
