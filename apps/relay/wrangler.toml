@@ -1,0 +1,14 @@
+name = "liftlog-sync-relay"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[[durable_objects.bindings]]
+name = "LIFTLOG_HUB"
+class_name = "LiftlogHubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LiftlogHubDO"]
+
+[vars]
+HUB_ID = "primary"
