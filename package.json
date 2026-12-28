@@ -3,11 +3,17 @@
   "private": true,
   "version": "1.1.0",
   "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
+    "typecheck:all": "npm run typecheck && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
+    "test:all": "npm test && npm test --workspaces --if-present",
     "test:watch": "vitest"
   },
   "dependencies": {
