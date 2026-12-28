@@ -1,0 +1,20 @@
+{
+  "name": "@liftlog/hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node scripts/build-hub.mjs",
+    "start": "npm run build && node dist/index.mjs",
+    "install-launchd": "node scripts/install-launchd.mjs"
+  },
+  "dependencies": {
+    "@liftlog/sync-protocol": "*",
+    "zod": "^3.24.0"
+  }
+}

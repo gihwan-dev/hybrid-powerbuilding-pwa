@@ -1,4 +1,21 @@
-import { z } from 'zod';
+import {
+  ActiveMesocycleSchema,
+  AiCycleAlternativeSchema,
+  AiCycleProposalSchema,
+  AiCycleWeeklyAdjustmentsSchema,
+  CYCLE_PHASE_ORDER,
+  CyclePhaseIdSchema,
+  ISO_DATE_PATTERN,
+  MesocycleHistoryEntrySchema,
+  MesocycleStartedBySchema,
+  type ActiveMesocycle,
+  type AiCycleAlternative,
+  type AiCycleProposal,
+  type AiCycleWeeklyAdjustments,
+  type CyclePhaseId,
+  type MesocycleHistoryEntry,
+  type MesocycleStartedBy,
+} from '@liftlog/sync-protocol';
 import { addIsoDays, diffIsoDays } from './fatigue-engine';
 import {
   clamp,
@@ -14,101 +31,27 @@ import type {
   ProgressionTone,
 } from './types';
 
-const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/;
+const isoDatePattern = ISO_DATE_PATTERN;
 
-const MesocycleIsoDateSchema = z
-  .string()
-  .regex(isoDatePattern)
-  .refine((value) => {
-    const [yStr, mStr, dStr] = value.split('-');
-    const year = Number(yStr);
-    const month = Number(mStr);
-    const day = Number(dStr);
-    const date = new Date(Date.UTC(year, month - 1, day));
-    return (
-      date.getUTCFullYear() === year &&
-      date.getUTCMonth() === month - 1 &&
-      date.getUTCDate() === day
-    );
-  }, '유효한 날짜 형식(YYYY-MM-DD)이 아니에요');
-
-export const CYCLE_PHASE_ORDER = [
-  'hypertrophy',
-  'strength',
-  'functional_conditioning',
-  'cut_retention',
-  'resensitization_recovery',
-] as const;
-
-export type CyclePhaseId = (typeof CYCLE_PHASE_ORDER)[number];
-
-export type MesocycleStartedBy = 'default' | 'manual' | 'ai_proposal';
-
-export const CyclePhaseIdSchema = z.enum(
+export {
   CYCLE_PHASE_ORDER,
-) satisfies z.ZodType<CyclePhaseId>;
-
-export const MesocycleStartedBySchema = z.enum([
-  'default',
-  'manual',
-  'ai_proposal',
-]) satisfies z.ZodType<MesocycleStartedBy>;
-
-export const ActiveMesocycleSchema = z.object({
-  id: z.string().min(1),
-  phase: CyclePhaseIdSchema,
-  startDateISO: MesocycleIsoDateSchema,
-  plannedWeeks: z.number().int().min(1).max(8),
-  startedBy: MesocycleStartedBySchema,
-  proposalId: z.string().min(1).optional(),
-  reason: z.string().min(1),
-});
-
-export const MesocycleHistoryEntrySchema = z.object({
-  id: z.string().min(1),
-  phase: CyclePhaseIdSchema,
-  startDateISO: MesocycleIsoDateSchema,
-  endDateISO: MesocycleIsoDateSchema,
-  plannedWeeks: z.number().int().min(1).max(8),
-  completedWeeks: z.number().int().min(0).max(52),
-  proposalId: z.string().min(1).optional(),
-  summaryNote: z.string().optional(),
-});
-
-export const AiCycleWeeklyAdjustmentsSchema = z.object({
-  repRange: z.string().min(1),
-  rirTarget: z.string().min(1),
-  volumeBand: z.string().min(1),
-  hiitPerWeek: z.string().min(1),
-  dietAlignment: z.string().min(1),
-});
-
-export const AiCycleAlternativeSchema = z.object({
-  phase: CyclePhaseIdSchema,
-  title: z.string().min(1),
-  whenToPick: z.string().min(1),
-});
-
-export const AiCycleProposalSchema = z.object({
-  proposalId: z.string().min(1),
-  createdAt: z.string().min(1),
-  recommendedPhase: CyclePhaseIdSchema,
-  plannedWeeks: z.number().int().min(1).max(8),
-  title: z.string().min(1),
-  rationaleMetrics: z.array(z.string().min(1)).default([]),
-  weeklyAdjustments: AiCycleWeeklyAdjustmentsSchema,
-  alternatives: z.array(AiCycleAlternativeSchema).default([]),
-  cautionNote: z.string().nullish(),
-  expiresAt: z.string().nullish(),
-});
-
-export type ActiveMesocycle = z.infer<typeof ActiveMesocycleSchema>;
-export type MesocycleHistoryEntry = z.infer<typeof MesocycleHistoryEntrySchema>;
-export type AiCycleWeeklyAdjustments = z.infer<
-  typeof AiCycleWeeklyAdjustmentsSchema
->;
-export type AiCycleAlternative = z.infer<typeof AiCycleAlternativeSchema>;
-export type AiCycleProposal = z.infer<typeof AiCycleProposalSchema>;
+  CyclePhaseIdSchema,
+  MesocycleStartedBySchema,
+  ActiveMesocycleSchema,
+  MesocycleHistoryEntrySchema,
+  AiCycleWeeklyAdjustmentsSchema,
+  AiCycleAlternativeSchema,
+  AiCycleProposalSchema,
+};
+export type {
+  CyclePhaseId,
+  MesocycleStartedBy,
+  ActiveMesocycle,
+  MesocycleHistoryEntry,
+  AiCycleWeeklyAdjustments,
+  AiCycleAlternative,
+  AiCycleProposal,
+};
 
 export interface CyclePhaseDefinition {
   id: CyclePhaseId;

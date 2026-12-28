@@ -1,0 +1,271 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AiPipeline, type AiPipelineOptions } from './ai/pipeline';
+import { AiRunQueue } from './ai/queue';
+import {
+  FileCredentialsStore,
+  type CredentialsStore,
+} from './credentials';
+import { HubDatabase, resolveHubDataDir } from './db';
+import {
+  RelayBridge,
+  type RelayBridgeOptions,
+} from './relay-bridge';
+import {
+  DEFAULT_HUB_PORT,
+  HUB_HOST,
+  HubHttpServer,
+  type HubHttpServerOptions,
+} from './server';
+
+export interface CreateHubDaemonOptions {
+  dataDir?: string;
+  dbPath?: string;
+  credentials?: CredentialsStore;
+  relayUrl?: string;
+  hubDeviceId?: string;
+  port?: number;
+  staticDir?: string | null;
+  autoConnectRelay?: boolean;
+  relayOptions?: Partial<RelayBridgeOptions>;
+  pipelineOptions?: Partial<AiPipelineOptions>;
+  serverOptions?: Partial<HubHttpServerOptions>;
+}
+
+export interface HubDaemon {
+  readonly db: HubDatabase;
+  readonly credentials: CredentialsStore;
+  readonly relayBridge: RelayBridge;
+  readonly aiPipeline: AiPipeline;
+  readonly aiQueue: AiRunQueue;
+  readonly server: HubHttpServer;
+  start(): Promise<{ host: typeof HUB_HOST; port: number; url: string }>;
+  stop(): Promise<void>;
+}
+
+function resolveDefaultStaticDir(): string | null {
+  const envDir = process.env.LIFTLOG_HUB_STATIC_DIR?.trim();
+  if (envDir) {
+    return path.resolve(envDir);
+  }
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidate = path.resolve(moduleDir, '..', '..', '..', 'dist');
+  if (fs.existsSync(path.join(candidate, 'index.html'))) {
+    return candidate;
+  }
+  return null;
+}
+
+export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
+  const dataDir = options?.dataDir ?? resolveHubDataDir();
+  const db = new HubDatabase({
+    ...(options?.dbPath ? { dbPath: options.dbPath } : { dataDir }),
+  });
+  db.recoverInterruptedRuns();
+
+  if (options?.hubDeviceId?.trim()) {
+    db.setHubDeviceId(options.hubDeviceId.trim());
+  }
+
+  const credentials =
+    options?.credentials ??
+    new FileCredentialsStore({
+      filePath: path.join(dataDir, 'credentials.json'),
+    });
+
+  let aiQueueRef: AiRunQueue | null = null;
+
+  const relayBridge = new RelayBridge({
+    db,
+    credentials,
+    relayUrl: options?.relayUrl ?? process.env.LIFTLOG_RELAY_URL,
+    ...options?.relayOptions,
+    onNewEvents: (events) => {
+      options?.relayOptions?.onNewEvents?.(events);
+      aiQueueRef?.onIncomingEvents(events);
+    },
+  });
+
+  const aiPipeline = new AiPipeline({
+    db,
+    credentials,
+    relayBridge,
+    ...options?.pipelineOptions,
+  });
+
+  const aiQueue = new AiRunQueue({
+    db,
+    pipeline: aiPipeline,
+  });
+  aiQueueRef = aiQueue;
+
+  const parsedEnvPort = Number(process.env.LIFTLOG_HUB_PORT);
+  const port =
+    options?.port ??
+    (Number.isSafeInteger(parsedEnvPort) && parsedEnvPort > 0
+      ? parsedEnvPort
+      : DEFAULT_HUB_PORT);
+
+  const staticDir =
+    options?.staticDir !== undefined
+      ? options.staticDir
+      : resolveDefaultStaticDir();
+
+  const server = new HubHttpServer({
+    db,
+    relayBridge,
+    aiQueue,
+    port,
+    staticDir,
+    ...options?.serverOptions,
+  });
+
+  const autoConnectRelay = options?.autoConnectRelay ?? true;
+
+  return {
+    db,
+    credentials,
+    relayBridge,
+    aiPipeline,
+    aiQueue,
+    server,
+    async start() {
+      const addr = await server.listen();
+      if (autoConnectRelay) {
+        relayBridge.start();
+      }
+      return addr;
+    },
+    async stop() {
+      await server.close();
+      relayBridge.stop();
+      await aiQueue.stopAndWait();
+      db.close();
+    },
+  };
+}
+
+export {
+  FileCredentialsStore,
+  MemoryCredentialsStore,
+  type CredentialsStore,
+} from './credentials';
+export {
+  AI_PROVIDERS,
+  AiProviderSchema,
+  CONTROL_CHAR_REGEX,
+  DEFAULT_AI_PROVIDER,
+  DEFAULT_DEBOUNCE_MS,
+  DEFAULT_HUB_DEVICE_ID,
+  HubDatabase,
+  SAFE_MODEL_NAME_REGEX,
+  assertMetaKeyNotSecret,
+  resolveHubDataDir,
+  validateCustomCommand,
+  validateModelName,
+  type AiProvider,
+  type AiRunRecord,
+  type AiRunStatus,
+  type EntitySnapshotRecord,
+  type HubAiConfig,
+  type HubOverviewSnapshot,
+  type LocalSyncEventRecord,
+} from './db';
+export {
+  DEFAULT_FETCH_TIMEOUT_MS,
+  DEFAULT_PING_INTERVAL_MS,
+  DEFAULT_PULL_LIMIT,
+  DEFAULT_RECONNECT_DELAYS_MS,
+  RelayBridge,
+  RelayHttpError,
+  WS_CLOSE_CODE_REVOKED,
+  WS_CLOSE_CODE_TOKEN_ROTATED,
+  type RelayBridgeOptions,
+  type RelayBridgeStatus,
+  type RelayConnectionState,
+  type RelaySyncResult,
+} from './relay-bridge';
+export {
+  DEFAULT_HUB_PORT,
+  HUB_HOST,
+  HubHttpServer,
+  isAllowedLocalHost,
+  isAllowedLocalOrigin,
+  type HubHttpServerOptions,
+} from './server';
+export {
+  AiPipeline,
+  buildCoachingPrompt,
+  extractJsonFromCliOutput,
+  type AiPipelineOptions,
+  type AiPipelineRunResult,
+} from './ai/pipeline';
+export {
+  DEFAULT_AI_TIMEOUT_MS,
+  DEFAULT_KILL_GRACE_MS,
+  buildAugmentedPath,
+  buildAugmentedPathDirs,
+  buildProviderInvocation,
+  detectAvailableProviders,
+  resolveExecutablePath,
+  runCliProcess,
+  sanitizeChildProcessEnv,
+  type CliInvocation,
+  type ProviderAvailability,
+  type RunCliOptions,
+  type RunCliResult,
+} from './ai/providers';
+export {
+  AUTO_AI_TRIGGER_ENTITY_TYPES,
+  AiRunAlreadyActiveError,
+  AiRunQueue,
+  type AiRunQueueOptions,
+} from './ai/queue';
+export {
+  SAFETY_GATE_ACTION_ITEM,
+  SAFETY_GATE_COACH_NOTICE_PREFIX,
+  applySafetyGate,
+  evaluateJointPainRisk14d,
+  type JointPainRiskAssessment,
+  type SafetyGateResult,
+} from './ai/safety-gate';
+export {
+  deepSanitizeStrings,
+  redactSecrets,
+  sanitizeForbiddenPunctuation,
+} from './ai/sanitize';
+
+const entryArg = process.argv[1];
+const isMainModule =
+  typeof entryArg === 'string' &&
+  path.resolve(entryArg) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  const daemon = createHubDaemon({
+    hubDeviceId: process.env.LIFTLOG_HUB_DEVICE_ID,
+  });
+
+  const shutdown = (): void => {
+    void daemon.stop().finally(() => {
+      process.exit(0);
+    });
+  };
+
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
+  void daemon
+    .start()
+    .then((addr) => {
+      process.stdout.write(
+        `LiftLog Hub daemon listening on ${addr.url} (db: ${daemon.db.dbPath})\n`,
+      );
+    })
+    .catch((error) => {
+      process.stderr.write(
+        `Failed to start LiftLog Hub daemon: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exit(1);
+    });
+}

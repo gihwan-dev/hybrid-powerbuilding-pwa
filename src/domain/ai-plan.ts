@@ -1,4 +1,15 @@
-import { z } from 'zod';
+import {
+  AiExerciseOverrideSchema,
+  AiPlanFetchStatusSchema,
+  AiPlanSchema,
+  AiSessionOverrideSchema,
+  SyncMetaSchema,
+  type AiExerciseOverride,
+  type AiPlan,
+  type AiPlanFetchStatus,
+  type AiSessionOverride,
+  type SyncMeta,
+} from '@liftlog/sync-protocol';
 import { clamp, roundToGymIncrement } from './math';
 import { findExerciseById } from './routine-model-a';
 import type {
@@ -10,104 +21,20 @@ import type {
   WeightSessionLog,
 } from './types';
 
-const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/;
-
-const AiIsoDateSchema = z
-  .string()
-  .regex(isoDatePattern)
-  .refine((value) => {
-    const [yStr, mStr, dStr] = value.split('-');
-    const year = Number(yStr);
-    const month = Number(mStr);
-    const day = Number(dStr);
-    const date = new Date(Date.UTC(year, month - 1, day));
-    return (
-      date.getUTCFullYear() === year &&
-      date.getUTCMonth() === month - 1 &&
-      date.getUTCDate() === day
-    );
-  }, '유효한 날짜 형식(YYYY-MM-DD)이 아니에요');
-
-const AiDayKeySchema = z.enum([
-  'mon',
-  'tue',
-  'wed',
-  'thu',
-  'fri',
-  'sat',
-  'sun',
-]) satisfies z.ZodType<DayKey>;
-
-export const AiExerciseOverrideSchema = z.object({
-  exerciseId: z.string().min(1),
-  weightKg: z.number().finite().min(0).optional(),
-  weightDeltaKg: z.number().finite().optional(),
-  sets: z.number().int().min(1).max(12).optional(),
-  reps: z.number().int().min(1).max(100).optional(),
-  repsMin: z.number().int().min(1).max(100).optional(),
-  repsMax: z.number().int().min(1).max(100).optional(),
-  rpe: z.number().finite().min(1).max(10).optional(),
-  targetRirMin: z.number().finite().min(0).max(10).optional(),
-  targetRirMax: z.number().finite().min(0).max(10).optional(),
-  useAlternative: z.boolean().optional(),
-  replaceExerciseId: z.string().min(1).optional(),
-  exerciseName: z.string().min(1).optional(),
-  deload: z.boolean().optional(),
-  intensityNote: z.string().optional(),
-  reason: z.string().min(1),
-});
-
-export const AiSessionOverrideSchema = z
-  .object({
-    targetDateISO: AiIsoDateSchema.optional(),
-    dayKey: AiDayKeySchema.optional(),
-    templateId: z.string().min(1).optional(),
-    suggestedTemplateId: z.string().min(1).optional(),
-    deload: z.boolean().optional(),
-    intensityNote: z.string().optional(),
-    reason: z.string().min(1),
-    exerciseOverrides: z.array(AiExerciseOverrideSchema).default([]),
-  })
-  .refine(
-    (item) => Boolean(item.targetDateISO || item.dayKey || item.templateId),
-    'targetDateISO, dayKey, templateId 중 하나 이상이 필요해요',
-  );
-
-export const AiPlanSchema = z.object({
-  schemaVersion: z.literal(1),
-  revision: z.string().min(1),
-  generatedAt: z.string().min(1),
-  basedOnLogDate: AiIsoDateSchema.nullable(),
-  summary: z.string().min(1),
-  coachingNote: z.string().optional(),
-  sessionOverrides: z.array(AiSessionOverrideSchema).default([]),
-});
-
-export const AiPlanFetchStatusSchema = z.enum([
-  'none',
-  'loaded',
-  'not_found',
-  'error',
-]);
-
-export const SyncMetaSchema = z.object({
-  pendingLogDates: z.array(AiIsoDateSchema).default([]),
-  pendingRequestDates: z.array(AiIsoDateSchema).default([]),
-  profileDirty: z.boolean().default(false),
-  lastPushAt: z.string().nullable().default(null),
-  lastPullAt: z.string().nullable().default(null),
-  lastAiPlanAppliedAt: z.string().nullable().default(null),
-  lastAiPlanStatus: AiPlanFetchStatusSchema.default('none'),
-  lastAiCoachAppliedAt: z.string().nullable().default(null),
-  lastAiCoachStatus: AiPlanFetchStatusSchema.default('none'),
-  lastError: z.string().nullable().default(null),
-});
-
-export type AiExerciseOverride = z.infer<typeof AiExerciseOverrideSchema>;
-export type AiSessionOverride = z.infer<typeof AiSessionOverrideSchema>;
-export type AiPlan = z.infer<typeof AiPlanSchema>;
-export type AiPlanFetchStatus = z.infer<typeof AiPlanFetchStatusSchema>;
-export type SyncMeta = z.infer<typeof SyncMetaSchema>;
+export {
+  AiExerciseOverrideSchema,
+  AiSessionOverrideSchema,
+  AiPlanSchema,
+  AiPlanFetchStatusSchema,
+  SyncMetaSchema,
+};
+export type {
+  AiExerciseOverride,
+  AiSessionOverride,
+  AiPlan,
+  AiPlanFetchStatus,
+  SyncMeta,
+};
 
 export const DEFAULT_SYNC_META: SyncMeta = {
   pendingLogDates: [],
