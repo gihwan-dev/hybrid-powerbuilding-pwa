@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -346,6 +347,103 @@ process.stdout.write(JSON.stringify({
       const spaRes = await fetch(`${addr.url}/coach/history`);
       expect(spaRes.status).toBe(200);
       expect(await spaRes.text()).toContain('LiftLog Desktop UI');
+
+      // M2: Reject leading-hyphen model and control chars in customCommand
+      const hyphenModelRes = await fetch(`${addr.url}/api/ai/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: '--yolo' }),
+      });
+      expect(hyphenModelRes.status).toBe(400);
+
+      const ctrlCmdRes = await fetch(`${addr.url}/api/ai/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'custom',
+          customCommand: ['node', 'bad\u0000arg'],
+        }),
+      });
+      expect(ctrlCmdRes.status).toBe(400);
+
+      // L1: Block spoofed Host header (DNS rebinding protection)
+      const spoofHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: HUB_HOST,
+            port: addr.port,
+            path: '/api/health',
+            method: 'GET',
+            headers: { Host: 'evil.rebind.example' },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(spoofHostStatus).toBe(403);
+
+      // L1: Block encoded path traversal (/%2e%2e/) and symlink escape
+      const secretOutside = path.join(dir, 'outside-secret.txt');
+      fs.writeFileSync(secretOutside, 'TOP_SECRET', 'utf8');
+      fs.symlinkSync(secretOutside, path.join(staticDir, 'escape-link.txt'));
+
+      const traversalStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: HUB_HOST,
+            port: addr.port,
+            path: '/%2e%2e/outside-secret.txt',
+            method: 'GET',
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(traversalStatus).toBe(403);
+
+      const symlinkRes = await fetch(`${addr.url}/escape-link.txt`);
+      expect(symlinkRes.status).toBe(403);
+
+      // L1: Enforce 64 KiB JSON body limit with 413 and Connection: close
+      const oversizedPayload = JSON.stringify({
+        trigger: 'a'.repeat(70 * 1024),
+      });
+      const oversizedResult = await new Promise<{
+        status: number;
+        connection: string | undefined;
+      }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: HUB_HOST,
+            port: addr.port,
+            path: '/api/ai/run',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': String(Buffer.byteLength(oversizedPayload)),
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve({
+              status: res.statusCode ?? 0,
+              connection: res.headers.connection,
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(oversizedPayload);
+      });
+      expect(oversizedResult.status).toBe(413);
+      expect(oversizedResult.connection?.toLowerCase()).toBe('close');
     } finally {
       await server.close();
       aiQueue.stop();

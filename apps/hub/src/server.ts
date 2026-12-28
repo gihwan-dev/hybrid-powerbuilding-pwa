@@ -11,7 +11,13 @@ import {
   type ProviderAvailability,
 } from './ai/providers';
 import { AiRunAlreadyActiveError, type AiRunQueue } from './ai/queue';
-import { AI_PROVIDERS, type HubAiConfig, type HubDatabase } from './db';
+import {
+  AI_PROVIDERS,
+  CONTROL_CHAR_REGEX,
+  SAFE_MODEL_NAME_REGEX,
+  type HubAiConfig,
+  type HubDatabase,
+} from './db';
 import { RelayHttpError, type RelayBridge } from './relay-bridge';
 
 export const HUB_HOST = '127.0.0.1' as const;
@@ -21,12 +27,31 @@ export const MAX_LOCAL_JSON_BODY_BYTES = 64 * 1024; // 64 KiB
 const ALLOWED_LOCAL_ORIGIN_REGEX =
   /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/i;
 
+const ALLOWED_LOCAL_HOST_REGEX = /^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/i;
+
 const UpdateAiConfigBodySchema = z
   .object({
     provider: z.enum(AI_PROVIDERS).optional(),
-    model: z.string().trim().max(120).nullable().optional(),
+    model: z
+      .string()
+      .trim()
+      .regex(
+        SAFE_MODEL_NAME_REGEX,
+        'Model name must start with an alphanumeric character and exclude leading hyphens or control characters',
+      )
+      .nullable()
+      .optional(),
     customCommand: z
-      .array(z.string().trim().min(1).max(512))
+      .array(
+        z
+          .string()
+          .refine(
+            (arg) => !CONTROL_CHAR_REGEX.test(arg),
+            'Command arguments must not contain null bytes or control characters',
+          )
+          .transform((arg) => arg.trim())
+          .refine((arg) => arg.length > 0 && arg.length <= 512, 'Invalid command argument length'),
+      )
       .min(1)
       .max(32)
       .nullable()
@@ -76,6 +101,10 @@ export function isAllowedLocalOrigin(origin: string): boolean {
   return ALLOWED_LOCAL_ORIGIN_REGEX.test(origin.trim());
 }
 
+export function isAllowedLocalHost(host: string): boolean {
+  return ALLOWED_LOCAL_HOST_REGEX.test(host.trim());
+}
+
 function sendJson(
   res: http.ServerResponse,
   status: number,
@@ -99,11 +128,15 @@ function sendError(
   extraHeaders?: Record<string, string>,
   details?: unknown,
 ): void {
+  const headers: Record<string, string> = {
+    ...extraHeaders,
+    ...(status === 413 ? { Connection: 'close' } : {}),
+  };
   sendJson(
     res,
     status,
     details === undefined ? { error, code } : { error, code, details },
-    extraHeaders,
+    headers,
   );
 }
 
@@ -281,6 +314,19 @@ export class HubHttpServer {
     const method = (req.method ?? 'GET').toUpperCase();
     const cors = this.buildCorsHeaders(req);
 
+    // Defend against DNS rebinding attacks by allowing only loopback Host headers
+    const hostHeader = req.headers.host;
+    if (hostHeader !== undefined && !isAllowedLocalHost(hostHeader)) {
+      sendError(
+        res,
+        403,
+        'host_denied',
+        'Host header is not allowed; only localhost and 127.0.0.1 are permitted',
+        cors.headers,
+      );
+      return;
+    }
+
     if (!cors.allowed) {
       sendError(
         res,
@@ -348,6 +394,7 @@ export class HubHttpServer {
             relayUrl: relayStatus.relayUrl,
             relayConnected: relayStatus.connected,
             relayState: relayStatus.state,
+            relayAuthError: relayStatus.authError,
             lastSyncAt: relayStatus.lastSyncAt,
             lastSyncError: relayStatus.lastError,
             lastPulledSeq: this.db.getLastPulledSeq(),
@@ -590,7 +637,9 @@ export class HubHttpServer {
         const trigger = parsed.data.trigger ?? 'manual';
         try {
           if (parsed.data.async) {
-            this.aiQueue.startManualAsync(trigger);
+            void this.aiQueue.startManualAsync(trigger).catch(() => {
+              // Background manual run errors are recorded in ai_runs
+            });
             sendJson(
               res,
               202,
@@ -661,7 +710,8 @@ export class HubHttpServer {
       }
 
       if (this.staticDir && (method === 'GET' || method === 'HEAD')) {
-        this.serveStaticFile(pathname, method, res, cors.headers);
+        const rawPath = (req.url ?? '/').split('?')[0] ?? '/';
+        this.serveStaticFile(rawPath, pathname, method, res, cors.headers);
         return;
       }
 
@@ -688,15 +738,21 @@ export class HubHttpServer {
   }
 
   private serveStaticFile(
-    rawPathname: string,
+    rawRequestPath: string,
+    normalizedPathname: string,
     method: string,
     res: http.ServerResponse,
     corsHeaders: Record<string, string>,
   ): void {
     const rootDir = this.staticDir!;
+    if (/(?:^|[\\/])(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:[\\/]|$)/i.test(rawRequestPath)) {
+      sendError(res, 403, 'forbidden_path', 'Path traversal denied', corsHeaders);
+      return;
+    }
+
     let decodedPath: string;
     try {
-      decodedPath = decodeURIComponent(rawPathname);
+      decodedPath = decodeURIComponent(normalizedPathname);
     } catch {
       sendError(res, 400, 'invalid_path', 'Invalid static path', corsHeaders);
       return;
@@ -739,6 +795,23 @@ export class HubHttpServer {
     }
 
     if (!fileToServe) {
+      sendError(res, 404, 'not_found', 'Static asset not found', corsHeaders);
+      return;
+    }
+
+    // Block symlinks resolving outside staticDir
+    try {
+      const realRoot = fs.realpathSync(rootDir);
+      const realFile = fs.realpathSync(fileToServe);
+      if (
+        realFile !== realRoot &&
+        !realFile.startsWith(`${realRoot}${path.sep}`)
+      ) {
+        sendError(res, 403, 'forbidden_path', 'Symlink traversal denied', corsHeaders);
+        return;
+      }
+      fileToServe = realFile;
+    } catch {
       sendError(res, 404, 'not_found', 'Static asset not found', corsHeaders);
       return;
     }

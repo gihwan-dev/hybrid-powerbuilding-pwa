@@ -208,4 +208,117 @@ describe('HubDatabase (SQLite WAL)', () => {
 
     db.close();
   });
+
+  it('redacts secrets in failAiRun and validates model/customCommand strictly (M1, M2)', () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+
+    // M2: reject leading-hyphen model and control chars in customCommand
+    expect(() => db.setAiConfig({ model: '--yolo' })).toThrow();
+    expect(() => db.setAiConfig({ model: '-m bad' })).toThrow();
+    expect(() =>
+      db.setAiConfig({
+        provider: 'custom',
+        customCommand: ['node', 'script\x00.mjs'],
+      }),
+    ).toThrow();
+    expect(() =>
+      db.setAiConfig({
+        provider: 'custom',
+        customCommand: ['node', 'bad\narg'],
+      }),
+    ).toThrow();
+
+    const validCfg = db.setAiConfig({ model: 'gemini-2.5-pro' });
+    expect(validCfg.model).toBe('gemini-2.5-pro');
+
+    // M1: redact secret patterns in ai_runs.error_message
+    db.createAiRun({
+      id: 'airun_secret_err',
+      trigger: 'manual',
+      provider: 'agy',
+      startedAt: '2026-04-10T10:00:00.000Z',
+      basedOnSeq: 1,
+    });
+    const failed = db.failAiRun('airun_secret_err', {
+      finishedAt: '2026-04-10T10:00:05.000Z',
+      errorMessage:
+        'Auth failed: Bearer abcdef1234567890 sk-secret1234567890 github_pat_1234567890abcdef ghp_1234567890abcdef',
+    });
+    expect(failed?.errorMessage).not.toContain('abcdef1234567890');
+    expect(failed?.errorMessage).not.toContain('sk-secret1234567890');
+    expect(failed?.errorMessage).not.toContain('github_pat_1234567890abcdef');
+    expect(failed?.errorMessage).not.toContain('ghp_1234567890abcdef');
+    expect(failed?.errorMessage).toContain('[REDACTED]');
+
+    db.close();
+  });
+
+  it('preserves unpushed local snapshot on equal-timestamp pull and updates snapshot via markEventsPushed (M3)', () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const sameTs = '2026-04-14T10:00:00.000Z';
+
+    db.recordLocalEvent({
+      eventId: 'evt_local_plan_same_ts',
+      entityType: 'ai_plan',
+      entityKey: 'current',
+      payload: { schemaVersion: 1, revision: 'local-rev' },
+      clientUpdatedAt: sameTs,
+    });
+
+    // Pulled event with identical timestamp must NOT clobber unpushed local snapshot
+    db.applyPulledEvents([
+      {
+        serverSeq: 5,
+        eventId: 'evt_remote_plan_same_ts',
+        deviceId: 'other-hub',
+        entityType: 'ai_plan',
+        entityKey: 'current',
+        payload: { schemaVersion: 1, revision: 'remote-same-ts' },
+        deleted: false,
+        clientUpdatedAt: sameTs,
+        receivedAt: '2026-04-14T10:00:01.000Z',
+      },
+    ]);
+
+    expect(db.getSnapshot('ai_plan', 'current')?.latestEventId).toBe(
+      'evt_local_plan_same_ts',
+    );
+    expect(db.getSnapshot('ai_plan', 'current')?.payload?.revision).toBe(
+      'local-rev',
+    );
+
+    // Strictly newer pulled event supersedes unpushed local snapshot
+    db.applyPulledEvents([
+      {
+        serverSeq: 6,
+        eventId: 'evt_remote_plan_newer',
+        deviceId: 'other-hub',
+        entityType: 'ai_plan',
+        entityKey: 'current',
+        payload: { schemaVersion: 1, revision: 'remote-newer' },
+        deleted: false,
+        clientUpdatedAt: '2026-04-14T10:05:00.000Z',
+        receivedAt: '2026-04-14T10:05:01.000Z',
+      },
+    ]);
+    expect(db.getSnapshot('ai_plan', 'current')?.latestEventId).toBe(
+      'evt_remote_plan_newer',
+    );
+
+    // When local event is pushed and receives a higher serverSeq (10 > 6),
+    // markEventsPushed reconciles entity_snapshots via upsertSnapshotIfNewer
+    db.markEventsPushed([
+      {
+        eventId: 'evt_local_plan_same_ts',
+        serverSeq: 10,
+        duplicate: false,
+      },
+    ]);
+    const reconciled = db.getSnapshot('ai_plan', 'current');
+    expect(reconciled?.latestEventId).toBe('evt_local_plan_same_ts');
+    expect(reconciled?.latestServerSeq).toBe(10);
+    expect(reconciled?.payload?.revision).toBe('local-rev');
+
+    db.close();
+  });
 });

@@ -89,6 +89,7 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
 
   const aiPipeline = new AiPipeline({
     db,
+    credentials,
     relayBridge,
     ...options?.pipelineOptions,
   });
@@ -137,9 +138,9 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
       return addr;
     },
     async stop() {
-      aiQueue.stop();
-      relayBridge.stop();
       await server.close();
+      relayBridge.stop();
+      await aiQueue.stopAndWait();
       db.close();
     },
   };
@@ -153,12 +154,16 @@ export {
 export {
   AI_PROVIDERS,
   AiProviderSchema,
+  CONTROL_CHAR_REGEX,
   DEFAULT_AI_PROVIDER,
   DEFAULT_DEBOUNCE_MS,
   DEFAULT_HUB_DEVICE_ID,
   HubDatabase,
+  SAFE_MODEL_NAME_REGEX,
   assertMetaKeyNotSecret,
   resolveHubDataDir,
+  validateCustomCommand,
+  validateModelName,
   type AiProvider,
   type AiRunRecord,
   type AiRunStatus,
@@ -168,11 +173,14 @@ export {
   type LocalSyncEventRecord,
 } from './db';
 export {
+  DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_PULL_LIMIT,
   DEFAULT_RECONNECT_DELAYS_MS,
   RelayBridge,
   RelayHttpError,
+  WS_CLOSE_CODE_REVOKED,
+  WS_CLOSE_CODE_TOKEN_ROTATED,
   type RelayBridgeOptions,
   type RelayBridgeStatus,
   type RelayConnectionState,
@@ -182,6 +190,7 @@ export {
   DEFAULT_HUB_PORT,
   HUB_HOST,
   HubHttpServer,
+  isAllowedLocalHost,
   isAllowedLocalOrigin,
   type HubHttpServerOptions,
 } from './server';
@@ -201,6 +210,7 @@ export {
   detectAvailableProviders,
   resolveExecutablePath,
   runCliProcess,
+  sanitizeChildProcessEnv,
   type CliInvocation,
   type ProviderAvailability,
   type RunCliOptions,
@@ -213,6 +223,8 @@ export {
   type AiRunQueueOptions,
 } from './ai/queue';
 export {
+  SAFETY_GATE_ACTION_ITEM,
+  SAFETY_GATE_COACH_NOTICE_PREFIX,
   applySafetyGate,
   evaluateJointPainRisk14d,
   type JointPainRiskAssessment,
@@ -220,6 +232,7 @@ export {
 } from './ai/safety-gate';
 export {
   deepSanitizeStrings,
+  redactSecrets,
   sanitizeForbiddenPunctuation,
 } from './ai/sanitize';
 

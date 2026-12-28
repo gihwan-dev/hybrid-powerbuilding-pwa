@@ -4,6 +4,7 @@ import {
   assertNoSecretKeysInPayload,
   type AiPipelineOutput,
 } from '@liftlog/sync-protocol';
+import type { CredentialsStore } from '../credentials';
 import type { AiRunRecord, HubDatabase, HubOverviewSnapshot } from '../db';
 import type { RelayBridge } from '../relay-bridge';
 import {
@@ -14,14 +15,14 @@ import {
   type RunCliResult,
 } from './providers';
 import { applySafetyGate } from './safety-gate';
-import { deepSanitizeStrings } from './sanitize';
+import { deepSanitizeStrings, redactSecrets } from './sanitize';
 
 export interface AiPipelineOptions {
   db: HubDatabase;
+  credentials?: CredentialsStore | null;
   relayBridge?: RelayBridge | null;
   cliRunner?: (
     invocation: CliInvocation,
-    prompt: string,
     options?: RunCliOptions,
   ) => Promise<RunCliResult>;
   cliOptions?: RunCliOptions;
@@ -43,9 +44,71 @@ export interface AiPipelineRunResult {
   error?: string;
 }
 
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasExpectedCoachingKeys(obj: Record<string, unknown>): boolean {
+  return 'aiPlan' in obj && 'aiCoach' in obj;
+}
+
+function collectBalancedJsonObjects(text: string): Array<Record<string, unknown>> {
+  const results: Array<Record<string, unknown>> = [];
+
+  for (let start = 0; start < text.length; start += 1) {
+    if (text[start] !== '{') continue;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          const slice = text.slice(start, i + 1);
+          try {
+            const parsed = JSON.parse(slice) as unknown;
+            if (isPlainJsonObject(parsed)) {
+              results.push(parsed);
+              if (hasExpectedCoachingKeys(parsed)) {
+                return results;
+              }
+              // Advance past the parsed object so we don't re-scan nested objects first
+              start = i;
+            }
+          } catch {
+            // Invalid brace snippet (e.g. log preamble like opts={foo:bar}); keep scanning
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
 /**
- * Extracts a JSON object from CLI stdout, supporting raw JSON, markdown fenced JSON,
- * or an embedded top-level JSON object surrounded by explanatory text.
+ * Extracts a JSON object from CLI stdout by inspecting direct JSON, all fenced
+ * markdown code blocks, and all balanced `{ ... }` candidates, preferring an
+ * object containing both `aiPlan` and `aiCoach`.
  */
 export function extractJsonFromCliOutput(rawStdout: string): unknown {
   const trimmed = rawStdout.trim();
@@ -53,57 +116,57 @@ export function extractJsonFromCliOutput(rawStdout: string): unknown {
     throw new Error('AI CLI returned empty stdout');
   }
 
+  const candidates: Array<Record<string, unknown>> = [];
+
+  // 1. Direct JSON parse
   try {
-    return JSON.parse(trimmed);
+    const direct = JSON.parse(trimmed) as unknown;
+    if (isPlainJsonObject(direct)) {
+      if (hasExpectedCoachingKeys(direct)) {
+        return direct;
+      }
+      candidates.push(direct);
+    }
   } catch {
     // Fall through to fenced / balanced extraction
   }
 
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  if (fenceMatch && fenceMatch[1]) {
+  // 2. Scan all fenced code blocks
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  for (const match of trimmed.matchAll(fenceRegex)) {
+    const inner = match[1]?.trim();
+    if (!inner) continue;
     try {
-      return JSON.parse(fenceMatch[1].trim());
+      const parsed = JSON.parse(inner) as unknown;
+      if (isPlainJsonObject(parsed)) {
+        if (hasExpectedCoachingKeys(parsed)) {
+          return parsed;
+        }
+        candidates.push(parsed);
+      }
     } catch {
-      // Fall through to balanced scan
-    }
-  }
-
-  const firstBrace = trimmed.indexOf('{');
-  if (firstBrace === -1) {
-    throw new Error('No JSON object found in AI CLI stdout');
-  }
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let i = firstBrace; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === '{') {
-      depth += 1;
-    } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        const candidate = trimmed.slice(firstBrace, i + 1);
-        return JSON.parse(candidate);
+      for (const balanced of collectBalancedJsonObjects(inner)) {
+        if (hasExpectedCoachingKeys(balanced)) {
+          return balanced;
+        }
+        candidates.push(balanced);
       }
     }
   }
 
-  throw new Error('Unterminated JSON object in AI CLI stdout');
+  // 3. Scan all balanced top-level `{ ... }` snippets in raw stdout
+  for (const balanced of collectBalancedJsonObjects(trimmed)) {
+    if (hasExpectedCoachingKeys(balanced)) {
+      return balanced;
+    }
+    candidates.push(balanced);
+  }
+
+  if (candidates.length > 0) {
+    return candidates[0];
+  }
+
+  throw new Error('No valid JSON object found in AI CLI stdout');
 }
 
 function formatLocalIsoDate(date: Date): string {
@@ -167,7 +230,7 @@ export function buildCoachingPrompt(
     '3. aiPlan은 schemaVersion: 1, revision, generatedAt, basedOnLogDate(YYYY-MM-DD 또는 null), summary, coachingNote(선택), sessionOverrides 배열을 포함해야 합니다.',
     '4. aiCoach는 schemaVersion: 1, revision, generatedAt, basedOnLogDate(YYYY-MM-DD 또는 null), headline, sections({ training, recovery, nutrition?, nextFocus }), actionItems, handledRequestIds, replyToRequests, cycleProposal(선택)을 포함해야 합니다.',
     '5. cycleProposal을 포함할 때 weeklyAdjustments의 필드는 반드시 repRange, rirTarget, volumeBand, hiitPerWeek, dietAlignment 문자열이어야 합니다.',
-    '6. 최근 14일 관절 통증 NRS 6 이상 또는 2주 지속 NRS 3 이상이 보이면 중량 증량(weightDeltaKg > 0)을 넣지 말고, 비진단 안전 안내(부하 중단 및 전문 진료 확인 권장)를 작성하세요.',
+    '6. 최근 14일 관절 통증 NRS 6 이상 또는 2주 지속 NRS 3 이상이 보이면 중량 증량(weightDeltaKg > 0 또는 절대 중량 weightKg 상향)을 넣지 말고, 비진단 안전 안내(부하 중단 및 전문 진료 확인 권장)를 작성하세요.',
     '7. 토큰, 비밀키, 비밀번호 같은 민감한 키나 문자열을 절대 출력하지 마세요.',
     '',
     '입력 스냅샷 JSON:',
@@ -203,23 +266,72 @@ function validateAndParseOutput(rawStdout: string): AiPipelineOutput {
 
 export class AiPipeline {
   private readonly db: HubDatabase;
+  private readonly credentials: CredentialsStore | null;
   private readonly relayBridge: RelayBridge | null;
   private readonly cliRunner: (
     invocation: CliInvocation,
-    prompt: string,
     options?: RunCliOptions,
   ) => Promise<RunCliResult>;
   private readonly cliOptions?: RunCliOptions;
   private readonly pathOptions?: AiPipelineOptions['pathOptions'];
   private readonly now: () => Date;
 
+  private activeAbortController: AbortController | null = null;
+
   constructor(options: AiPipelineOptions) {
     this.db = options.db;
+    this.credentials = options.credentials ?? null;
     this.relayBridge = options.relayBridge ?? null;
     this.cliRunner = options.cliRunner ?? runCliProcess;
     this.cliOptions = options.cliOptions;
     this.pathOptions = options.pathOptions;
     this.now = options.now ?? (() => new Date());
+  }
+
+  abortActiveRun(): void {
+    this.activeAbortController?.abort();
+  }
+
+  private maskError(rawMessage: string): string {
+    const extraSecrets: Array<string | null> = [];
+    if (this.credentials) {
+      try {
+        extraSecrets.push(this.credentials.getDeviceToken());
+        extraSecrets.push(this.credentials.getBootstrapSecret());
+      } catch {
+        // Ignore credential read errors during error masking
+      }
+    }
+    return redactSecrets(rawMessage, extraSecrets);
+  }
+
+  private safeFailRun(
+    runId: string,
+    fallbackRun: AiRunRecord,
+    rawErrorMessage: string,
+  ): { run: AiRunRecord; maskedError: string } {
+    const maskedError = this.maskError(rawErrorMessage);
+    const finishedAt = this.now().toISOString();
+    try {
+      const updated = this.db.failAiRun(runId, {
+        finishedAt,
+        errorMessage: maskedError,
+      });
+      if (updated) {
+        return { run: updated, maskedError };
+      }
+    } catch {
+      // Database may already be closed during shutdown
+    }
+    return {
+      run: {
+        ...fallbackRun,
+        status: 'failed',
+        finishedAt,
+        errorMessage: maskedError,
+      },
+      maskedError,
+    };
   }
 
   async run(trigger: string): Promise<AiPipelineRunResult> {
@@ -230,7 +342,7 @@ export class AiPipeline {
     const basedOnSeq = this.db.getLastPulledSeq();
     const runId = `airun_${crypto.randomUUID()}`;
 
-    this.db.createAiRun({
+    const initialRun = this.db.createAiRun({
       id: runId,
       trigger,
       provider: config.provider,
@@ -238,143 +350,189 @@ export class AiPipeline {
       basedOnSeq,
     });
 
-    let invocation: CliInvocation;
-    try {
-      invocation = buildProviderInvocation(config, this.pathOptions);
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Failed to resolve AI CLI provider';
-      const failedRun = this.db.failAiRun(runId, {
-        finishedAt: this.now().toISOString(),
-        errorMessage: message,
-      })!;
-      return {
-        ok: false,
-        run: failedRun,
-        attempts: 0,
-        safetyTriggered: false,
-        blockedWeightIncreases: 0,
-        error: message,
-      };
-    }
-
-    const overview = this.db.getOverviewSnapshot({ recentLimit: 30 });
-    const basePrompt = buildCoachingPrompt(overview, referenceDateISO, startedAt);
-
-    let validatedOutput: AiPipelineOutput | null = null;
-    let lastError = 'Unknown AI pipeline error';
+    const runController = new AbortController();
+    this.activeAbortController = runController;
     let attempts = 0;
 
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      attempts = attempt;
-      const prompt =
-        attempt === 1
-          ? basePrompt
-          : buildRetryPrompt(basePrompt, lastError);
+    try {
+      const overview = this.db.getOverviewSnapshot({ recentLimit: 30 });
+      const basePrompt = buildCoachingPrompt(overview, referenceDateISO, startedAt);
 
-      let cliResult: RunCliResult;
-      try {
-        cliResult = await this.cliRunner(invocation, prompt, this.cliOptions);
-      } catch (error) {
-        lastError =
-          error instanceof Error ? error.message : 'Failed to spawn AI CLI process';
-        continue;
+      let validatedOutput: AiPipelineOutput | null = null;
+      let lastError = 'Unknown AI pipeline error';
+
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        if (runController.signal.aborted) {
+          lastError = 'AI run aborted due to hub shutdown';
+          break;
+        }
+
+        const prompt =
+          attempt === 1
+            ? basePrompt
+            : buildRetryPrompt(basePrompt, lastError);
+
+        let invocation: CliInvocation;
+        try {
+          invocation = buildProviderInvocation(config, prompt, this.pathOptions);
+        } catch (error) {
+          lastError =
+            error instanceof Error
+              ? error.message
+              : 'Failed to resolve AI CLI provider';
+          break;
+        }
+
+        attempts = attempt;
+
+        let cliResult: RunCliResult;
+        try {
+          const mergedSignal = this.cliOptions?.signal
+            ? AbortSignal.any([this.cliOptions.signal, runController.signal])
+            : runController.signal;
+          cliResult = await this.cliRunner(invocation, {
+            ...this.cliOptions,
+            signal: mergedSignal,
+          });
+        } catch (error) {
+          lastError =
+            error instanceof Error
+              ? error.message
+              : 'Failed to spawn AI CLI process';
+          continue;
+        }
+
+        if (cliResult.aborted || runController.signal.aborted) {
+          lastError = 'AI CLI aborted due to hub shutdown';
+          break;
+        }
+
+        if (cliResult.timedOut) {
+          lastError = `AI CLI timed out after ${cliResult.durationMs}ms`;
+          break;
+        }
+
+        if (cliResult.exitCode !== 0) {
+          const stderrSnippet = this.maskError(cliResult.stderr.trim()).slice(
+            0,
+            400,
+          );
+          lastError = `AI CLI exited with code ${cliResult.exitCode}${stderrSnippet ? `: ${stderrSnippet}` : ''}`;
+          continue;
+        }
+
+        try {
+          validatedOutput = validateAndParseOutput(cliResult.stdout);
+          break;
+        } catch (error) {
+          lastError =
+            error instanceof Error
+              ? error.message
+              : 'AI output validation failed';
+        }
       }
 
-      if (cliResult.timedOut) {
-        lastError = `AI CLI timed out after ${cliResult.durationMs}ms`;
-        break;
+      if (!validatedOutput) {
+        const { run: failedRun, maskedError } = this.safeFailRun(
+          runId,
+          initialRun,
+          lastError,
+        );
+        return {
+          ok: false,
+          run: failedRun,
+          attempts,
+          safetyTriggered: false,
+          blockedWeightIncreases: 0,
+          error: maskedError,
+        };
       }
 
-      if (cliResult.exitCode !== 0) {
-        const stderrSnippet = cliResult.stderr.trim().slice(0, 400);
-        lastError = `AI CLI exited with code ${cliResult.exitCode}${stderrSnippet ? `: ${stderrSnippet}` : ''}`;
-        continue;
-      }
+      // Apply code-enforced safety gate and re-verify strict schemas + secret guard
+      const gated = applySafetyGate(
+        validatedOutput,
+        overview.bodyCheckIns,
+        referenceDateISO,
+      );
+      const finalSanitized = deepSanitizeStrings(gated.output);
+      assertNoSecretKeysInPayload(finalSanitized, 'ai_output_final');
+      const finalOutput = AiPipelineOutputSchema.parse(finalSanitized);
 
-      try {
-        validatedOutput = validateAndParseOutput(cliResult.stdout);
-        break;
-      } catch (error) {
-        lastError =
-          error instanceof Error ? error.message : 'AI output validation failed';
-      }
-    }
+      const finishedAt = this.now().toISOString();
+      const hubDeviceId = this.db.getHubDeviceId();
 
-    if (!validatedOutput) {
-      const failedRun = this.db.failAiRun(runId, {
-        finishedAt: this.now().toISOString(),
-        errorMessage: lastError,
+      this.db.recordLocalEvent(
+        {
+          eventId: `evt_ai_plan_${crypto.randomUUID()}`,
+          entityType: 'ai_plan',
+          entityKey: 'current',
+          payload: finalOutput.aiPlan as unknown as Record<string, unknown>,
+          clientUpdatedAt: finishedAt,
+        },
+        hubDeviceId,
+        finishedAt,
+      );
+
+      this.db.recordLocalEvent(
+        {
+          eventId: `evt_ai_coach_${crypto.randomUUID()}`,
+          entityType: 'ai_coach',
+          entityKey: 'current',
+          payload: finalOutput.aiCoach as unknown as Record<string, unknown>,
+          clientUpdatedAt: finishedAt,
+        },
+        hubDeviceId,
+        finishedAt,
+      );
+
+      const completedRun = this.db.completeAiRun(runId, {
+        finishedAt,
+        producedPlanRevision: finalOutput.aiPlan.revision,
+        producedCoachRevision: finalOutput.aiCoach.revision,
+        summary: finalOutput.aiCoach.headline,
       })!;
+
+      if (
+        this.relayBridge &&
+        this.relayBridge.getStatus().state !== 'unconfigured'
+      ) {
+        try {
+          await this.relayBridge.syncNow();
+        } catch {
+          // Events stay safely queued in SQLite with pushed_to_relay = 0 until next sync
+        }
+      }
+
+      return {
+        ok: true,
+        run: completedRun,
+        attempts,
+        safetyTriggered: gated.assessment.triggered,
+        blockedWeightIncreases: gated.blockedWeightIncreases,
+        output: finalOutput,
+      };
+    } catch (error) {
+      const rawMessage =
+        error instanceof Error
+          ? error.message
+          : 'Unexpected AI pipeline failure';
+      const { run: failedRun, maskedError } = this.safeFailRun(
+        runId,
+        initialRun,
+        rawMessage,
+      );
       return {
         ok: false,
         run: failedRun,
         attempts,
         safetyTriggered: false,
         blockedWeightIncreases: 0,
-        error: lastError,
+        error: maskedError,
       };
-    }
-
-    // Apply code-enforced safety gate and re-verify strict schemas + secret guard
-    const gated = applySafetyGate(
-      validatedOutput,
-      overview.bodyCheckIns,
-      referenceDateISO,
-    );
-    const finalSanitized = deepSanitizeStrings(gated.output);
-    assertNoSecretKeysInPayload(finalSanitized, 'ai_output_final');
-    const finalOutput = AiPipelineOutputSchema.parse(finalSanitized);
-
-    const finishedAt = this.now().toISOString();
-    const hubDeviceId = this.db.getHubDeviceId();
-
-    this.db.recordLocalEvent(
-      {
-        eventId: `evt_ai_plan_${crypto.randomUUID()}`,
-        entityType: 'ai_plan',
-        entityKey: 'current',
-        payload: finalOutput.aiPlan as unknown as Record<string, unknown>,
-        clientUpdatedAt: finishedAt,
-      },
-      hubDeviceId,
-      finishedAt,
-    );
-
-    this.db.recordLocalEvent(
-      {
-        eventId: `evt_ai_coach_${crypto.randomUUID()}`,
-        entityType: 'ai_coach',
-        entityKey: 'current',
-        payload: finalOutput.aiCoach as unknown as Record<string, unknown>,
-        clientUpdatedAt: finishedAt,
-      },
-      hubDeviceId,
-      finishedAt,
-    );
-
-    const completedRun = this.db.completeAiRun(runId, {
-      finishedAt,
-      producedPlanRevision: finalOutput.aiPlan.revision,
-      producedCoachRevision: finalOutput.aiCoach.revision,
-      summary: finalOutput.aiCoach.headline,
-    })!;
-
-    if (this.relayBridge && this.relayBridge.getStatus().state !== 'unconfigured') {
-      try {
-        await this.relayBridge.syncNow();
-      } catch {
-        // Events stay safely queued in SQLite with pushed_to_relay = 0 until next sync
+    } finally {
+      if (this.activeAbortController === runController) {
+        this.activeAbortController = null;
       }
     }
-
-    return {
-      ok: true,
-      run: completedRun,
-      attempts,
-      safetyTriggered: gated.assessment.triggered,
-      blockedWeightIncreases: gated.blockedWeightIncreases,
-      output: finalOutput,
-    };
   }
 }

@@ -5,6 +5,8 @@ import path from 'node:path';
 import {
   AI_PROVIDERS,
   DEFAULT_AI_PROVIDER,
+  validateCustomCommand,
+  validateModelName,
   type AiProvider,
   type HubAiConfig,
 } from '../db';
@@ -21,6 +23,7 @@ export interface CliInvocation {
   provider: AiProvider;
   command: string;
   args: string[];
+  stdinInput: string | null;
 }
 
 export interface RunCliOptions {
@@ -31,6 +34,7 @@ export interface RunCliOptions {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   nodeExecPath?: string;
+  signal?: AbortSignal;
 }
 
 export interface RunCliResult {
@@ -39,6 +43,7 @@ export interface RunCliResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  aborted: boolean;
   durationMs: number;
 }
 
@@ -52,6 +57,35 @@ const PROVIDER_LABELS: Record<AiProvider, string> = {
   codex: 'Codex CLI (개인)',
   custom: '사용자 지정 CLI',
 };
+
+const SENSITIVE_HUB_ENV_KEYS = new Set([
+  'LIFTLOG_RELAY_DEVICE_TOKEN',
+  'LIFTLOG_RELAY_BOOTSTRAP_SECRET',
+]);
+
+const SENSITIVE_LIFTLOG_ENV_PATTERN =
+  /^LIFTLOG_.*(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY)$/i;
+
+/**
+ * Removes hub/relay secret environment variables before spawning external AI CLIs.
+ */
+export function sanitizeChildProcessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  augmentedPath: string,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (
+      SENSITIVE_HUB_ENV_KEYS.has(key) ||
+      SENSITIVE_LIFTLOG_ENV_PATTERN.test(key)
+    ) {
+      continue;
+    }
+    childEnv[key] = value;
+  }
+  childEnv.PATH = augmentedPath;
+  return childEnv;
+}
 
 /**
  * Augments PATH for macOS launchd environments where user login shell PATH is absent.
@@ -164,6 +198,7 @@ export function detectAvailableProviders(options?: {
 
 export function buildProviderInvocation(
   config: HubAiConfig,
+  prompt: string,
   options?: {
     currentPath?: string;
     homeDir?: string;
@@ -171,24 +206,28 @@ export function buildProviderInvocation(
   },
 ): CliInvocation {
   const searchDirs = buildAugmentedPathDirs(options);
-  const model = config.model?.trim() || null;
+  const rawModel = config.model?.trim() || null;
+  const model = rawModel ? validateModelName(rawModel) : null;
 
   if (config.provider === 'custom') {
     if (!config.customCommand || config.customCommand.length === 0) {
-      throw new Error('Custom AI provider requires a non-empty customCommand argv array');
+      throw new Error(
+        'Custom AI provider requires a non-empty customCommand argv array',
+      );
     }
-    const [rawCmd, ...args] = config.customCommand;
-    if (!rawCmd || !rawCmd.trim()) {
-      throw new Error('Custom AI command executable must not be empty');
-    }
-    const resolved = resolveExecutablePath(rawCmd, searchDirs);
+    const validatedCmd = validateCustomCommand(config.customCommand);
+    const [rawCmd, ...args] = validatedCmd;
+    const resolved = resolveExecutablePath(rawCmd!, searchDirs);
     if (!resolved) {
-      throw new Error(`Custom AI executable not found or not executable: ${rawCmd}`);
+      throw new Error(
+        `Custom AI executable not found or not executable: ${rawCmd}`,
+      );
     }
     return {
       provider: 'custom',
       command: resolved,
       args: [...args],
+      stdinInput: prompt,
     };
   }
 
@@ -200,24 +239,37 @@ export function buildProviderInvocation(
   }
 
   if (config.provider === 'agy') {
+    // agy 1.6.4 expects the prompt as the value of --print=<prompt> (not stdin in text mode)
     const args = [
-      '--print',
       '--output-format',
       'text',
       '--disable-slash-commands',
+      '--mode',
+      'plan',
     ];
     if (model) {
       args.push('--model', model);
     }
-    return { provider: 'agy', command: resolved, args };
+    args.push(`--print=${prompt}`);
+    return {
+      provider: 'agy',
+      command: resolved,
+      args,
+      stdinInput: null,
+    };
   }
 
   if (config.provider === 'gemini') {
-    const args = ['-p', '', '-o', 'text'];
+    const args = ['-p', '', '-o', 'text', '--approval-mode', 'plan'];
     if (model) {
       args.push('-m', model);
     }
-    return { provider: 'gemini', command: resolved, args };
+    return {
+      provider: 'gemini',
+      command: resolved,
+      args,
+      stdinInput: prompt,
+    };
   }
 
   // codex
@@ -226,16 +278,21 @@ export function buildProviderInvocation(
     args.push('-m', model);
   }
   args.push('-');
-  return { provider: 'codex', command: resolved, args };
+  return {
+    provider: 'codex',
+    command: resolved,
+    args,
+    stdinInput: prompt,
+  };
 }
 
 /**
  * Executes an AI CLI process directly without a shell (`shell: false`),
- * piping the prompt over stdin and enforcing SIGTERM -> SIGKILL timeout cleanup.
+ * strips relay secrets from child env, writes stdinInput when present,
+ * and enforces SIGTERM -> SIGKILL cleanup on timeout or AbortSignal.
  */
 export function runCliProcess(
   invocation: CliInvocation,
-  prompt: string,
   options?: RunCliOptions,
 ): Promise<RunCliResult> {
   const timeoutMs = Math.max(50, options?.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS);
@@ -248,6 +305,18 @@ export function runCliProcess(
     options?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
   );
 
+  if (options?.signal?.aborted) {
+    return Promise.resolve({
+      stdout: '',
+      stderr: '',
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+    });
+  }
+
   const baseEnv = options?.env ?? process.env;
   const augmentedPath = buildAugmentedPath({
     currentPath: baseEnv.PATH,
@@ -255,10 +324,7 @@ export function runCliProcess(
     nodeExecPath: options?.nodeExecPath,
   });
 
-  const childEnv: NodeJS.ProcessEnv = {
-    ...baseEnv,
-    PATH: augmentedPath,
-  };
+  const childEnv = sanitizeChildProcessEnv(baseEnv, augmentedPath);
 
   return new Promise<RunCliResult>((resolve, reject) => {
     const startedAtMs = Date.now();
@@ -274,8 +340,33 @@ export function runCliProcess(
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerGracefulKill = (): void => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Process may already have exited
+      }
+
+      if (forceKillTimer === null) {
+        forceKillTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Process already dead
+          }
+        }, killGraceMs);
+        forceKillTimer.unref?.();
+      }
+    };
+
+    const onAbort = (): void => {
+      aborted = true;
+      triggerGracefulKill();
+    };
 
     const clearAllTimers = (): void => {
       clearTimeout(timeoutTimer);
@@ -283,31 +374,22 @@ export function runCliProcess(
         clearTimeout(forceKillTimer);
         forceKillTimer = null;
       }
+      options?.signal?.removeEventListener('abort', onAbort);
     };
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Process may already have exited
-      }
-
-      forceKillTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process already dead
-        }
-      }, killGraceMs);
-      forceKillTimer.unref?.();
+      triggerGracefulKill();
     }, timeoutMs);
     timeoutTimer.unref?.();
+
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdoutBytes >= maxOutputBytes) return;
       const remaining = maxOutputBytes - stdoutBytes;
-      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+      const slice =
+        chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
       stdoutChunks.push(slice);
       stdoutBytes += slice.byteLength;
     });
@@ -315,7 +397,8 @@ export function runCliProcess(
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderrBytes >= maxOutputBytes) return;
       const remaining = maxOutputBytes - stderrBytes;
-      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+      const slice =
+        chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
       stderrChunks.push(slice);
       stderrBytes += slice.byteLength;
     });
@@ -341,12 +424,17 @@ export function runCliProcess(
         exitCode,
         signal,
         timedOut,
+        aborted,
         durationMs: Date.now() - startedAtMs,
       });
     });
 
     try {
-      child.stdin.end(prompt, 'utf8');
+      if (invocation.stdinInput !== null) {
+        child.stdin.end(invocation.stdinInput, 'utf8');
+      } else {
+        child.stdin.end();
+      }
     } catch {
       // Handled by stdin error/close events
     }

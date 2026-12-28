@@ -16,6 +16,12 @@ const JOINT_PAIN_AREA_LABELS: Record<JointPainArea, string> = {
   ankle: '발목',
 };
 
+export const SAFETY_GATE_COACH_NOTICE_PREFIX =
+  '안전 안내(자동 적용): 통증이 유발되는 동작은 즉시 부하 중단을 권장하며, 정확한 확인을 위해 전문 진료 확인을 권장해요.';
+
+export const SAFETY_GATE_ACTION_ITEM =
+  '통증 유발 동작 즉시 부하 중단 및 전문 진료 확인 권장';
+
 export interface JointPainRiskAssessment {
   triggered: boolean;
   acuteHighPainAreas: Array<{ area: JointPainArea; maxScore: number; latestDateISO: string }>;
@@ -53,9 +59,9 @@ function parseIsoDateToUtcDays(dateISO: string): number | null {
 }
 
 /**
- * Detects recent 14-day joint pain safety signals:
- * - Acute high pain: NRS >= 6 on any day in the last 14 days
- * - Persistent moderate pain: NRS >= 3 across a 2-week span (>= 7 days between earliest and latest record within 14 days)
+ * Detects recent 14-day joint pain safety signals (allowing 1-day cross-timezone lead):
+ * - Acute high pain: NRS >= 6 on any day in the window
+ * - Persistent moderate pain: NRS >= 3 across a 2-week span (>= 7 days between earliest and latest record)
  */
 export function evaluateJointPainRisk14d(
   bodyCheckIns: ReadonlyArray<Record<string, unknown>>,
@@ -82,7 +88,8 @@ export function evaluateJointPainRisk14d(
     if (days === null) continue;
 
     const ageDays = refDays - days;
-    if (ageDays < 0 || ageDays > 13) continue;
+    // Allow 1-day lead (-1) when mobile timezone is ahead of hub local date
+    if (ageDays < -1 || ageDays > 13) continue;
 
     const rawPainList = Array.isArray(raw.jointPain) ? raw.jointPain : [];
     for (const item of rawPainList) {
@@ -146,23 +153,10 @@ export function evaluateJointPainRisk14d(
   };
 }
 
-function hasNonDiagnosticSafetyGuidance(text: string): boolean {
-  const hasStopLoad =
-    text.includes('부하 중단') ||
-    text.includes('부하를 중단') ||
-    text.includes('훈련을 중단');
-  const hasProfessionalCheck =
-    text.includes('전문 진료') ||
-    text.includes('전문의') ||
-    text.includes('의료 전문가') ||
-    text.includes('진료 확인');
-  return hasStopLoad && hasProfessionalCheck;
-}
-
 /**
  * Code-enforced safety gate:
- * 1) Blocks positive weightDeltaKg increases in aiPlan when joint pain risk is active.
- * 2) Guarantees non-diagnostic load cessation + professional evaluation advice in aiCoach.
+ * 1) Blocks both positive weightDeltaKg increases and absolute weightKg overrides in aiPlan.
+ * 2) Deterministically prepends non-diagnostic load cessation + professional check guidance in aiCoach.
  */
 export function applySafetyGate(
   input: AiPipelineOutput,
@@ -185,20 +179,24 @@ export function applySafetyGate(
   const nextSessionOverrides = input.aiPlan.sessionOverrides.map((session) => ({
     ...session,
     exerciseOverrides: session.exerciseOverrides.map((override) => {
-      if (
-        override.weightDeltaKg !== undefined &&
-        override.weightDeltaKg > 0
-      ) {
+      const hasPositiveDelta =
+        override.weightDeltaKg !== undefined && override.weightDeltaKg > 0;
+      const hasAbsoluteWeight = override.weightKg !== undefined;
+
+      if (hasPositiveDelta || hasAbsoluteWeight) {
         blockedWeightIncreases += 1;
-        const { weightDeltaKg: _removed, ...rest } = override;
+        const nextOverride = { ...override };
+        if (hasPositiveDelta) {
+          delete nextOverride.weightDeltaKg;
+        }
+        if (hasAbsoluteWeight) {
+          delete nextOverride.weightKg;
+        }
         const safetySuffix = '관절 통증 안전 게이트로 중량 증량을 차단했어요.';
-        const nextReason = rest.reason.includes('안전 게이트')
-          ? rest.reason
-          : `${rest.reason} (${safetySuffix})`;
-        return {
-          ...rest,
-          reason: nextReason,
-        };
+        nextOverride.reason = nextOverride.reason.includes('안전 게이트')
+          ? nextOverride.reason
+          : `${nextOverride.reason} (${safetySuffix})`;
+        return nextOverride;
       }
       return override;
     }),
@@ -218,23 +216,18 @@ export function applySafetyGate(
     sessionOverrides: nextSessionOverrides,
   };
 
-  const safetyNotice = `안전 안내: 최근 ${signalSummary} 신호가 확인되어 중량 증량을 차단했어요. 통증이 유발되는 동작은 즉시 부하 중단을 권장하며, 정확한 확인을 위해 전문 진료 확인을 받아보시길 권해드려요.`;
-  const safetyActionItem =
-    '통증 유발 동작 즉시 부하 중단 및 전문 진료 확인 권장';
+  const deterministicSafetyNotice = `${SAFETY_GATE_COACH_NOTICE_PREFIX} (감지 근거: ${signalSummary})`;
 
   let injectedCoachSafetyNotice = false;
   let nextRecovery = input.aiCoach.sections.recovery;
-  if (!hasNonDiagnosticSafetyGuidance(nextRecovery)) {
-    nextRecovery = `${safetyNotice} ${nextRecovery}`.trim();
+  if (!nextRecovery.includes(SAFETY_GATE_COACH_NOTICE_PREFIX)) {
+    nextRecovery = `${deterministicSafetyNotice} ${nextRecovery}`.trim();
     injectedCoachSafetyNotice = true;
   }
 
   const nextActionItems = [...input.aiCoach.actionItems];
-  const alreadyHasActionItem = nextActionItems.some((item) =>
-    hasNonDiagnosticSafetyGuidance(item),
-  );
-  if (!alreadyHasActionItem) {
-    nextActionItems.unshift(safetyActionItem);
+  if (!nextActionItems.includes(SAFETY_GATE_ACTION_ITEM)) {
+    nextActionItems.unshift(SAFETY_GATE_ACTION_ITEM);
     injectedCoachSafetyNotice = true;
   }
 

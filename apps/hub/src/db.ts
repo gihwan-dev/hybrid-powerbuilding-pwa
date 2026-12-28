@@ -13,6 +13,7 @@ import {
   type SyncPushAckEvent,
 } from '@liftlog/sync-protocol';
 import { z } from 'zod';
+import { redactSecrets } from './ai/sanitize';
 
 /**
  * Supported personal AI CLI providers.
@@ -23,6 +24,42 @@ export const AI_PROVIDERS = ['agy', 'gemini', 'codex', 'custom'] as const;
 export type AiProvider = (typeof AI_PROVIDERS)[number];
 
 export const AiProviderSchema = z.enum(AI_PROVIDERS);
+
+export const SAFE_MODEL_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$/;
+export const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+
+export function validateModelName(model: string): string {
+  const trimmed = model.trim();
+  if (!SAFE_MODEL_NAME_REGEX.test(trimmed)) {
+    throw new Error(
+      'Invalid AI model name; must start with an alphanumeric character and contain only safe model characters without leading hyphens or control characters',
+    );
+  }
+  return trimmed;
+}
+
+export function validateCustomCommand(command: readonly string[]): string[] {
+  if (!Array.isArray(command) || command.length === 0) {
+    throw new Error('customCommand must be a non-empty array of arguments');
+  }
+  const normalized: string[] = [];
+  for (const rawArg of command) {
+    if (typeof rawArg !== 'string') {
+      throw new Error('customCommand arguments must be strings');
+    }
+    if (CONTROL_CHAR_REGEX.test(rawArg)) {
+      throw new Error(
+        'customCommand arguments must not contain null bytes or ASCII control characters',
+      );
+    }
+    const trimmed = rawArg.trim();
+    if (trimmed.length === 0) {
+      throw new Error('customCommand arguments must not be empty');
+    }
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
 
 export const DEFAULT_AI_PROVIDER: AiProvider = 'agy';
 export const DEFAULT_DEBOUNCE_MS = 15_000;
@@ -342,7 +379,10 @@ export class HubDatabase {
       : DEFAULT_AI_PROVIDER;
 
     const rawModel = this.getMeta('ai_model')?.trim() ?? '';
-    const model = rawModel.length > 0 ? rawModel : null;
+    const model =
+      rawModel.length > 0 && SAFE_MODEL_NAME_REGEX.test(rawModel)
+        ? rawModel
+        : null;
 
     let customCommand: string[] | null = null;
     const rawCmd = this.getMeta('ai_custom_command_json');
@@ -352,7 +392,12 @@ export class HubDatabase {
         if (
           Array.isArray(parsed) &&
           parsed.length > 0 &&
-          parsed.every((item) => typeof item === 'string' && item.length > 0)
+          parsed.every(
+            (item) =>
+              typeof item === 'string' &&
+              item.trim().length > 0 &&
+              !CONTROL_CHAR_REGEX.test(item),
+          )
         ) {
           customCommand = parsed;
         }
@@ -389,13 +434,13 @@ export class HubDatabase {
     const nextModel =
       update.model !== undefined
         ? update.model && update.model.trim().length > 0
-          ? update.model.trim()
+          ? validateModelName(update.model)
           : null
         : current.model;
     const nextCustomCommand =
       update.customCommand !== undefined
         ? update.customCommand && update.customCommand.length > 0
-          ? update.customCommand.map((item) => item.trim()).filter(Boolean)
+          ? validateCustomCommand(update.customCommand)
           : null
         : current.customCommand;
     const nextAutoAiEnabled =
@@ -489,8 +534,8 @@ export class HubDatabase {
       // Local hub write supersedes previous snapshot immediately
       shouldUpdate = true;
     } else {
-      // Incoming pulled event vs unpushed local snapshot: compare timestamps
-      shouldUpdate = params.updatedAt >= existing.updated_at;
+      // Incoming pulled event vs unpushed local snapshot: require strictly newer timestamp
+      shouldUpdate = params.updatedAt > existing.updated_at;
     }
 
     if (!shouldUpdate) return;
@@ -694,10 +739,11 @@ export class HubDatabase {
          SET server_seq = ?, pushed_to_relay = 1
          WHERE event_id = ?`,
       );
-      const updateSnapStmt = this.db.prepare(
-        `UPDATE entity_snapshots
-         SET latest_server_seq = ?
-         WHERE latest_event_id = ?`,
+      const selectEventStmt = this.db.prepare(
+        `SELECT event_id, server_seq, device_id, entity_type, entity_key,
+                payload_json, deleted, client_updated_at, received_at, pushed_to_relay
+         FROM sync_events
+         WHERE event_id = ?`,
       );
 
       let updated = 0;
@@ -706,7 +752,20 @@ export class HubDatabase {
         if (Number(res.changes) > 0) {
           updated += 1;
         }
-        updateSnapStmt.run(ack.serverSeq, ack.eventId);
+        const row = selectEventStmt.get(ack.eventId) as unknown as
+          | RawSyncEventRow
+          | undefined;
+        if (row) {
+          this.upsertSnapshotIfNewer({
+            entityType: row.entity_type,
+            entityKey: row.entity_key,
+            eventId: row.event_id,
+            serverSeq: ack.serverSeq,
+            payloadJson: row.payload_json,
+            deleted: row.deleted,
+            updatedAt: row.client_updated_at,
+          });
+        }
       }
       return updated;
     });
@@ -897,6 +956,7 @@ export class HubDatabase {
       errorMessage: string;
     },
   ): AiRunRecord | null {
+    const safeErrorMessage = redactSecrets(result.errorMessage);
     this.db
       .prepare(
         `UPDATE ai_runs
@@ -905,7 +965,7 @@ export class HubDatabase {
              error_message = ?
          WHERE id = ?`,
       )
-      .run(result.finishedAt, result.errorMessage, id);
+      .run(result.finishedAt, safeErrorMessage, id);
 
     return this.getAiRunById(id);
   }

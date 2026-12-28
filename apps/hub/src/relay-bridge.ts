@@ -22,10 +22,16 @@ export type RelayConnectionState =
   | 'unconfigured'
   | 'disconnected'
   | 'connecting'
-  | 'connected';
+  | 'connected'
+  | 'auth_error';
 
 export interface WebSocketMessageEventLike {
   data: unknown;
+}
+
+export interface WebSocketCloseEventLike {
+  code?: number;
+  reason?: string;
 }
 
 export interface WebSocketLike {
@@ -37,14 +43,20 @@ export interface WebSocketLike {
     type: 'message',
     listener: (event: WebSocketMessageEventLike) => void,
   ): void;
-  addEventListener(type: 'close', listener: () => void): void;
+  addEventListener(
+    type: 'close',
+    listener: (event?: WebSocketCloseEventLike) => void,
+  ): void;
   addEventListener(type: 'error', listener: (event: unknown) => void): void;
   removeEventListener(type: 'open', listener: () => void): void;
   removeEventListener(
     type: 'message',
     listener: (event: WebSocketMessageEventLike) => void,
   ): void;
-  removeEventListener(type: 'close', listener: () => void): void;
+  removeEventListener(
+    type: 'close',
+    listener: (event?: WebSocketCloseEventLike) => void,
+  ): void;
   removeEventListener(type: 'error', listener: (event: unknown) => void): void;
 }
 
@@ -56,6 +68,7 @@ export interface RelayBridgeOptions {
   relayUrl?: string;
   pullLimit?: number;
   pingIntervalMs?: number;
+  fetchTimeoutMs?: number;
   reconnectDelaysMs?: readonly number[];
   fetchImpl?: typeof fetch;
   WebSocketImpl?: WebSocketConstructorLike;
@@ -76,6 +89,7 @@ export interface RelayBridgeStatus {
   connected: boolean;
   lastSyncAt: string | null;
   lastError: string | null;
+  authError: string | null;
   reconnectAttempt: number;
 }
 
@@ -96,6 +110,16 @@ export const DEFAULT_RECONNECT_DELAYS_MS = [
 ] as const;
 export const DEFAULT_PULL_LIMIT = 200;
 export const DEFAULT_PING_INTERVAL_MS = 30_000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+export const WS_CLOSE_CODE_REVOKED = 4001;
+export const WS_CLOSE_CODE_TOKEN_ROTATED = 4002;
+
+const NON_RETRYABLE_AUTH_HTTP_STATUSES = new Set([401, 403]);
+const NON_RETRYABLE_WS_CLOSE_CODES = new Set([
+  WS_CLOSE_CODE_REVOKED,
+  WS_CLOSE_CODE_TOKEN_ROTATED,
+]);
 
 const WS_READY_STATE_OPEN = 1;
 
@@ -135,6 +159,7 @@ export class RelayBridge {
   private readonly credentials: CredentialsStore;
   private readonly pullLimit: number;
   private readonly pingIntervalMs: number;
+  private readonly fetchTimeoutMs: number;
   private readonly reconnectDelaysMs: readonly number[];
   private readonly fetchImpl: typeof fetch;
   private readonly WebSocketImpl: WebSocketConstructorLike;
@@ -142,13 +167,17 @@ export class RelayBridge {
   private readonly now: () => number;
 
   private running = false;
+  private connectGeneration = 0;
   private connectionState: RelayConnectionState = 'disconnected';
   private lastError: string | null = null;
+  private authError: string | null = null;
+  private reconnectSuppressed = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private activeSocket: WebSocketLike | null = null;
   private activeSocketCleanup: (() => void) | null = null;
+  private readonly activeFetchControllers = new Set<AbortController>();
 
   private syncInFlight: Promise<RelaySyncResult> | null = null;
   private syncQueuedAgain = false;
@@ -156,8 +185,18 @@ export class RelayBridge {
   constructor(options: RelayBridgeOptions) {
     this.db = options.db;
     this.credentials = options.credentials;
-    this.pullLimit = Math.max(1, Math.min(options.pullLimit ?? DEFAULT_PULL_LIMIT, 500));
-    this.pingIntervalMs = Math.max(50, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+    this.pullLimit = Math.max(
+      1,
+      Math.min(options.pullLimit ?? DEFAULT_PULL_LIMIT, 500),
+    );
+    this.pingIntervalMs = Math.max(
+      50,
+      options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS,
+    );
+    this.fetchTimeoutMs = Math.max(
+      50,
+      options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+    );
     this.reconnectDelaysMs =
       options.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
         ? options.reconnectDelaysMs
@@ -195,6 +234,7 @@ export class RelayBridge {
       connected: state === 'connected',
       lastSyncAt: this.db.getLastSyncAt(),
       lastError: this.lastError,
+      authError: this.authError,
       reconnectAttempt: this.reconnectAttempt,
     };
   }
@@ -219,15 +259,66 @@ export class RelayBridge {
     return { relayUrl, deviceToken };
   }
 
+  private async fetchWithTimeout(
+    url: string,
+    init?: RequestInit,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    this.activeFetchControllers.add(controller);
+
+    const timeoutTimer = setTimeout(() => {
+      controller.abort(
+        new Error(`Relay request timed out after ${this.fetchTimeoutMs}ms`),
+      );
+    }, this.fetchTimeoutMs);
+    timeoutTimer.unref?.();
+
+    try {
+      return await this.fetchImpl(url, {
+        ...init,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutTimer);
+      this.activeFetchControllers.delete(controller);
+    }
+  }
+
+  private abortInFlightFetches(): void {
+    for (const controller of [...this.activeFetchControllers]) {
+      try {
+        controller.abort(new Error('RelayBridge stopped'));
+      } catch {
+        // Ignore already-aborted controllers
+      }
+    }
+    this.activeFetchControllers.clear();
+  }
+
+  private enterAuthError(message: string): void {
+    this.running = false;
+    this.authError = message;
+    this.lastError = message;
+    this.reconnectSuppressed = true;
+    this.connectionState = 'auth_error';
+    this.clearTimers();
+    this.detachSocket(true);
+  }
+
   start(): void {
-    if (this.running) return;
+    if (this.running && !this.reconnectSuppressed) return;
     this.running = true;
+    this.authError = null;
+    this.reconnectSuppressed = false;
+    this.reconnectAttempt = 0;
     void this.connectCycle();
   }
 
   stop(): void {
     this.running = false;
+    this.connectGeneration += 1;
     this.clearTimers();
+    this.abortInFlightFetches();
     this.detachSocket(true);
     this.connectionState =
       this.getRelayUrl() && this.credentials.getDeviceToken()
@@ -263,8 +354,9 @@ export class RelayBridge {
     }
   }
 
-  private scheduleReconnect(): void {
-    if (!this.running) return;
+  private scheduleReconnect(generation: number): void {
+    if (!this.running || this.reconnectSuppressed) return;
+    if (generation !== this.connectGeneration) return;
     if (this.reconnectTimer !== null) return;
 
     const index = Math.min(
@@ -276,14 +368,17 @@ export class RelayBridge {
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.running) return;
+      if (!this.running || this.reconnectSuppressed) return;
+      if (generation !== this.connectGeneration) return;
       void this.connectCycle();
     }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
   private async connectCycle(): Promise<void> {
-    if (!this.running) return;
+    if (!this.running || this.reconnectSuppressed) return;
+
+    const generation = ++this.connectGeneration;
 
     const relayUrl = this.getRelayUrl();
     const deviceToken = this.credentials.getDeviceToken();
@@ -298,34 +393,44 @@ export class RelayBridge {
 
     try {
       await this.syncNow();
-      if (!this.running) return;
-      await this.openWebSocket(relayUrl, deviceToken);
+      if (!this.running || generation !== this.connectGeneration) return;
+      await this.openWebSocket(relayUrl, deviceToken, generation);
     } catch (error) {
-      if (!this.running) return;
+      if (!this.running || generation !== this.connectGeneration) return;
+      if (
+        error instanceof RelayHttpError &&
+        NON_RETRYABLE_AUTH_HTTP_STATUSES.has(error.status)
+      ) {
+        this.enterAuthError(error.message);
+        return;
+      }
       this.lastError =
         error instanceof Error ? error.message : 'Relay connection failed';
       this.connectionState = 'disconnected';
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
     }
   }
 
   private async openWebSocket(
     relayUrl: string,
     deviceToken: string,
+    generation: number,
   ): Promise<void> {
-    const ticketRes = await this.fetchImpl(`${relayUrl}/ws/ticket`, {
+    const ticketRes = await this.fetchWithTimeout(`${relayUrl}/ws/ticket`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${deviceToken}`,
       },
     });
 
+    if (!this.running || generation !== this.connectGeneration) return;
+
     if (!ticketRes.ok) {
       throw await parseErrorResponse(ticketRes);
     }
 
     const ticketData = WsTicketResponseSchema.parse(await ticketRes.json());
-    if (!this.running) return;
+    if (!this.running || generation !== this.connectGeneration) return;
 
     const wsBase = toWebSocketBaseUrl(relayUrl);
     const wsUrl = `${wsBase}/ws?ticket=${encodeURIComponent(ticketData.ticket)}`;
@@ -335,64 +440,111 @@ export class RelayBridge {
     let lastTickMs = this.now();
     let handledDisconnect = false;
 
-    const handleDisconnect = (reason?: string): void => {
+    const handleDisconnect = (options?: {
+      reason?: string;
+      closeCode?: number;
+      forceCloseSocket?: boolean;
+    }): void => {
       if (handledDisconnect) return;
+      if (generation !== this.connectGeneration) return;
       handledDisconnect = true;
+
       if (this.pingTimer !== null) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      this.detachSocket(false);
+
+      if (
+        options?.closeCode !== undefined &&
+        NON_RETRYABLE_WS_CLOSE_CODES.has(options.closeCode)
+      ) {
+        const authMsg = `WebSocket closed by relay with auth code ${options.closeCode}${options.reason ? ` (${options.reason})` : ''}`;
+        this.enterAuthError(authMsg);
+        return;
+      }
+
+      this.detachSocket(Boolean(options?.forceCloseSocket));
+
       if (!this.running) {
         this.connectionState = 'disconnected';
         return;
       }
-      if (reason) {
-        this.lastError = reason;
+      if (options?.reason) {
+        this.lastError = options.reason;
       }
       this.connectionState = 'disconnected';
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
     };
 
     const onOpen = (): void => {
-      if (!this.running || this.activeSocket !== ws) return;
+      if (
+        !this.running ||
+        generation !== this.connectGeneration ||
+        this.activeSocket !== ws
+      ) {
+        return;
+      }
       this.connectionState = 'connected';
       this.reconnectAttempt = 0;
       this.lastError = null;
+      this.authError = null;
       lastTickMs = this.now();
 
       if (this.pingTimer !== null) {
         clearInterval(this.pingTimer);
       }
       this.pingTimer = setInterval(() => {
-        if (!this.running || this.activeSocket !== ws) return;
+        if (
+          !this.running ||
+          generation !== this.connectGeneration ||
+          this.activeSocket !== ws
+        ) {
+          return;
+        }
         const currentMs = this.now();
         const elapsedMs = currentMs - lastTickMs;
         lastTickMs = currentMs;
 
         // Detect macOS sleep/wake clock jumps and force catch-up sync
         if (elapsedMs > this.pingIntervalMs * 2.5) {
-          void this.syncNow().catch(() => {
-            // Reconnect flow handles persistent network failures
+          void this.syncNow().catch((err) => {
+            if (
+              err instanceof RelayHttpError &&
+              NON_RETRYABLE_AUTH_HTTP_STATUSES.has(err.status)
+            ) {
+              this.enterAuthError(err.message);
+            }
           });
         }
 
         if (ws.readyState !== WS_READY_STATE_OPEN) {
-          handleDisconnect('WebSocket is no longer open');
+          handleDisconnect({
+            reason: 'WebSocket is no longer open',
+            forceCloseSocket: true,
+          });
           return;
         }
 
         try {
           ws.send(JSON.stringify({ type: 'ping', ts: currentMs }));
         } catch {
-          handleDisconnect('WebSocket ping send failed');
+          handleDisconnect({
+            reason: 'WebSocket ping send failed',
+            forceCloseSocket: true,
+          });
         }
       }, this.pingIntervalMs);
       this.pingTimer.unref?.();
     };
 
     const onMessage = (event: WebSocketMessageEventLike): void => {
-      if (!this.running || this.activeSocket !== ws) return;
+      if (
+        !this.running ||
+        generation !== this.connectGeneration ||
+        this.activeSocket !== ws
+      ) {
+        return;
+      }
       const rawData =
         typeof event.data === 'string'
           ? event.data
@@ -413,18 +565,32 @@ export class RelayBridge {
 
       if (parsed.data.type === 'sync_available') {
         void this.syncNow().catch((err) => {
+          if (
+            err instanceof RelayHttpError &&
+            NON_RETRYABLE_AUTH_HTTP_STATUSES.has(err.status)
+          ) {
+            this.enterAuthError(err.message);
+            return;
+          }
           this.lastError =
             err instanceof Error ? err.message : 'Sync after notification failed';
         });
       }
     };
 
-    const onClose = (): void => {
-      handleDisconnect();
+    const onClose = (event?: WebSocketCloseEventLike): void => {
+      handleDisconnect({
+        closeCode: event?.code,
+        reason: event?.reason,
+        forceCloseSocket: false,
+      });
     };
 
     const onError = (): void => {
-      handleDisconnect('WebSocket connection error');
+      handleDisconnect({
+        reason: 'WebSocket connection error',
+        forceCloseSocket: true,
+      });
     };
 
     ws.addEventListener('open', onOpen);
@@ -488,7 +654,7 @@ export class RelayBridge {
     let after = this.db.getLastPulledSeq();
     for (let page = 0; page < 1_000; page += 1) {
       const pullUrl = `${relayUrl}/sync/pull?after=${after}&limit=${this.pullLimit}`;
-      const res = await this.fetchImpl(pullUrl, {
+      const res = await this.fetchWithTimeout(pullUrl, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${deviceToken}`,
@@ -498,6 +664,9 @@ export class RelayBridge {
       if (!res.ok) {
         const err = await parseErrorResponse(res);
         this.lastError = err.message;
+        if (NON_RETRYABLE_AUTH_HTTP_STATUSES.has(err.status)) {
+          this.enterAuthError(err.message);
+        }
         throw err;
       }
 
@@ -533,7 +702,7 @@ export class RelayBridge {
         ...(ev.deleted ? { deleted: true } : {}),
       }));
 
-      const res = await this.fetchImpl(`${relayUrl}/sync/push`, {
+      const res = await this.fetchWithTimeout(`${relayUrl}/sync/push`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${deviceToken}`,
@@ -545,6 +714,9 @@ export class RelayBridge {
       if (!res.ok) {
         const err = await parseErrorResponse(res);
         this.lastError = err.message;
+        if (NON_RETRYABLE_AUTH_HTTP_STATUSES.has(err.status)) {
+          this.enterAuthError(err.message);
+        }
         throw err;
       }
 
@@ -596,7 +768,7 @@ export class RelayBridge {
       );
     }
 
-    const res = await this.fetchImpl(`${relayUrl}/hub/bootstrap`, {
+    const res = await this.fetchWithTimeout(`${relayUrl}/hub/bootstrap`, {
       method: 'POST',
       headers: {
         'X-Bootstrap-Secret': bootstrapSecret,
@@ -612,6 +784,13 @@ export class RelayBridge {
     const data = HubBootstrapResponseSchema.parse(await res.json());
     this.credentials.setDeviceToken(data.deviceToken);
     this.db.setHubDeviceId(data.deviceId);
+
+    // Clear auth error suppression after successful re-bootstrap
+    this.authError = null;
+    this.lastError = null;
+    this.reconnectSuppressed = false;
+    this.reconnectAttempt = 0;
+
     return {
       hubId: data.hubId,
       deviceId: data.deviceId,
@@ -624,7 +803,7 @@ export class RelayBridge {
     const { relayUrl, deviceToken } = this.requireAuthConfig();
     const validated = PairCreateRequestSchema.parse(input ?? {});
 
-    const res = await this.fetchImpl(`${relayUrl}/pair/create`, {
+    const res = await this.fetchWithTimeout(`${relayUrl}/pair/create`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${deviceToken}`,
@@ -647,7 +826,7 @@ export class RelayBridge {
 
   async listDevices(): Promise<DeviceListResponse> {
     const { relayUrl, deviceToken } = this.requireAuthConfig();
-    const res = await this.fetchImpl(`${relayUrl}/devices`, {
+    const res = await this.fetchWithTimeout(`${relayUrl}/devices`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${deviceToken}`,
@@ -663,7 +842,7 @@ export class RelayBridge {
 
   async revokeDevice(deviceId: string): Promise<DeviceRevokeResponse> {
     const { relayUrl, deviceToken } = this.requireAuthConfig();
-    const res = await this.fetchImpl(`${relayUrl}/devices/revoke`, {
+    const res = await this.fetchWithTimeout(`${relayUrl}/devices/revoke`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${deviceToken}`,

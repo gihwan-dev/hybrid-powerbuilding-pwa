@@ -4,6 +4,9 @@ import { MemoryCredentialsStore } from './credentials';
 import { HubDatabase } from './db';
 import {
   RelayBridge,
+  WS_CLOSE_CODE_REVOKED,
+  WS_CLOSE_CODE_TOKEN_ROTATED,
+  type WebSocketCloseEventLike,
   type WebSocketLike,
   type WebSocketMessageEventLike,
 } from './relay-bridge';
@@ -18,7 +21,7 @@ class FakeWebSocket implements WebSocketLike {
   private listeners: {
     open: Set<() => void>;
     message: Set<(e: WebSocketMessageEventLike) => void>;
-    close: Set<() => void>;
+    close: Set<(e?: WebSocketCloseEventLike) => void>;
     error: Set<(e: unknown) => void>;
   } = {
     open: new Set(),
@@ -37,7 +40,10 @@ class FakeWebSocket implements WebSocketLike {
     type: 'message',
     listener: (e: WebSocketMessageEventLike) => void,
   ): void;
-  addEventListener(type: 'close', listener: () => void): void;
+  addEventListener(
+    type: 'close',
+    listener: (e?: WebSocketCloseEventLike) => void,
+  ): void;
   addEventListener(type: 'error', listener: (e: unknown) => void): void;
   addEventListener(type: keyof FakeWebSocket['listeners'], listener: never): void {
     (this.listeners[type] as Set<unknown>).add(listener);
@@ -48,7 +54,10 @@ class FakeWebSocket implements WebSocketLike {
     type: 'message',
     listener: (e: WebSocketMessageEventLike) => void,
   ): void;
-  removeEventListener(type: 'close', listener: () => void): void;
+  removeEventListener(
+    type: 'close',
+    listener: (e?: WebSocketCloseEventLike) => void,
+  ): void;
   removeEventListener(type: 'error', listener: (e: unknown) => void): void;
   removeEventListener(
     type: keyof FakeWebSocket['listeners'],
@@ -61,10 +70,10 @@ class FakeWebSocket implements WebSocketLike {
     this.sent.push(data);
   }
 
-  close(): void {
+  close(code?: number, reason?: string): void {
     this.closed = true;
     this.readyState = 3;
-    for (const fn of [...this.listeners.close]) fn();
+    for (const fn of [...this.listeners.close]) fn({ code, reason });
   }
 
   emitOpen(): void {
@@ -77,9 +86,13 @@ class FakeWebSocket implements WebSocketLike {
     for (const fn of [...this.listeners.message]) fn({ data: serialized });
   }
 
-  emitServerClose(): void {
+  emitServerClose(code: number = 1006, reason: string = ''): void {
     this.readyState = 3;
-    for (const fn of [...this.listeners.close]) fn();
+    for (const fn of [...this.listeners.close]) fn({ code, reason });
+  }
+
+  emitError(err: unknown = new Error('socket_err')): void {
+    for (const fn of [...this.listeners.error]) fn(err);
   }
 }
 
@@ -382,6 +395,204 @@ describe('RelayBridge', () => {
     await new Promise((r) => setTimeout(r, 120));
     expect(FakeWebSocket.instances.length).toBe(2);
 
+    db.close();
+  });
+
+  it('halts reconnect loop on HTTP 401/403 and WS close codes 4001/4002 until re-bootstrapped (H3)', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore({
+      deviceToken: 'revoked_device_token_123456',
+      bootstrapSecret: 'valid_bootstrap_secret_1234',
+    });
+
+    let pullAttempts = 0;
+    let tokenValid = false;
+    const authFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.pathname === '/hub/bootstrap' && method === 'POST') {
+        tokenValid = true;
+        return new Response(
+          JSON.stringify({
+            hubId: 'primary',
+            deviceId: 'hub-primary',
+            deviceToken: 'fresh_hub_token_9876543210',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (!tokenValid) {
+        pullAttempts += 1;
+        return new Response(
+          JSON.stringify({ error: 'Device token revoked', code: 'unauthorized' }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.pathname === '/sync/pull') {
+        return new Response(
+          JSON.stringify({ events: [], latestSeq: 0, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.pathname === '/ws/ticket') {
+        return new Response(
+          JSON.stringify({
+            ticket: 'ws_ticket_after_bootstrap_0001',
+            expiresAt: new Date(Date.now() + 30_000).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response(JSON.stringify({ error: 'Not found', code: 'not_found' }), {
+        status: 404,
+      });
+    };
+
+    const bridge = new RelayBridge({
+      db,
+      credentials,
+      relayUrl: 'https://relay.example.test',
+      reconnectDelaysMs: [20, 20],
+      fetchImpl: authFetch,
+      WebSocketImpl: FakeWebSocket,
+    });
+
+    bridge.start();
+    await waitForCondition(() => bridge.getStatus().state === 'auth_error');
+    expect(bridge.getStatus().authError).toContain('revoked');
+
+    // Wait past multiple reconnect intervals; no retry should occur
+    await new Promise((r) => setTimeout(r, 90));
+    expect(pullAttempts).toBe(1);
+    expect(FakeWebSocket.instances.length).toBe(0);
+
+    // Re-bootstrap clears auth error and explicit start() connects cleanly
+    await bridge.bootstrapHub();
+    expect(bridge.getStatus().authError).toBeNull();
+    bridge.start();
+    await waitForCondition(() => FakeWebSocket.instances.length === 1);
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.emitOpen();
+    expect(bridge.getStatus().connected).toBe(true);
+
+    // WS close code 4001 (revoked) must halt reconnects
+    ws1.emitServerClose(WS_CLOSE_CODE_REVOKED, 'revoked');
+    expect(bridge.getStatus().state).toBe('auth_error');
+    expect(bridge.getStatus().authError).toContain('4001');
+    await new Promise((r) => setTimeout(r, 90));
+    expect(FakeWebSocket.instances.length).toBe(1);
+
+    // Explicit restart + WS close code 4002 (token_rotated) must also halt reconnects
+    bridge.start();
+    await waitForCondition(() => FakeWebSocket.instances.length === 2);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.emitOpen();
+    ws2.emitServerClose(WS_CLOSE_CODE_TOKEN_ROTATED, 'token_rotated');
+    expect(bridge.getStatus().state).toBe('auth_error');
+    expect(bridge.getStatus().authError).toContain('4002');
+    await new Promise((r) => setTimeout(r, 90));
+    expect(FakeWebSocket.instances.length).toBe(2);
+
+    bridge.stop();
+    db.close();
+  });
+
+  it('guards connectCycle races with generation counter, closes socket on error, and aborts hung fetches (M4)', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore({
+      deviceToken: 'hub_device_token_1234567890',
+    });
+
+    // 1. Fetch timeout aborts hung HTTP requests
+    let abortedBySignal = false;
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          abortedBySignal = true;
+          reject(new Error('Aborted'));
+        });
+      });
+
+    const timeoutBridge = new RelayBridge({
+      db,
+      credentials,
+      relayUrl: 'https://relay.example.test',
+      fetchTimeoutMs: 60,
+      fetchImpl: hangingFetch,
+      WebSocketImpl: FakeWebSocket,
+    });
+
+    await expect(timeoutBridge.syncNow()).rejects.toThrow(/Aborted/);
+    expect(abortedBySignal).toBe(true);
+    timeoutBridge.stop();
+
+    // 2. Stale connectCycle cannot overwrite a newer socket, and onError closes the socket
+    let releaseFirstTicket: (() => void) | null = null;
+    let ticketCallCount = 0;
+    const raceFetch: typeof fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/sync/pull') {
+        return new Response(
+          JSON.stringify({ events: [], latestSeq: 0, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/ws/ticket') {
+        ticketCallCount += 1;
+        const callId = ticketCallCount;
+        if (callId === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstTicket = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ticket: `ticket_race_token_000${callId}`,
+            expiresAt: new Date(Date.now() + 30_000).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const raceBridge = new RelayBridge({
+      db,
+      credentials,
+      relayUrl: 'https://relay.example.test',
+      reconnectDelaysMs: [500],
+      fetchImpl: raceFetch,
+      WebSocketImpl: FakeWebSocket,
+    });
+
+    raceBridge.start();
+    await waitForCondition(() => releaseFirstTicket !== null);
+
+    // Stop and restart before first cycle finishes /ws/ticket
+    raceBridge.stop();
+    raceBridge.start();
+    await waitForCondition(() => FakeWebSocket.instances.length === 1);
+    const activeWs = FakeWebSocket.instances[0]!;
+    expect(activeWs.url).toContain('ticket_race_token_0002');
+    activeWs.emitOpen();
+
+    // Now release the stale first cycle; it must NOT create another WebSocket
+    releaseFirstTicket!();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(FakeWebSocket.instances.length).toBe(1);
+    expect(raceBridge.getStatus().connected).toBe(true);
+
+    // onError must explicitly close the socket via detachSocket(true)
+    activeWs.emitError(new Error('network_drop'));
+    expect(activeWs.closed).toBe(true);
+    expect(raceBridge.getStatus().connected).toBe(false);
+
+    raceBridge.stop();
     db.close();
   });
 });

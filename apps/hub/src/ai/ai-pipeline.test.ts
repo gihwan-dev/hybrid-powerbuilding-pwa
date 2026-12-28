@@ -8,8 +8,10 @@ import {
   type StoredSyncEvent,
 } from '@liftlog/sync-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MemoryCredentialsStore } from '../credentials';
 import { HubDatabase } from '../db';
-import { AiPipeline } from './pipeline';
+import { createHubDaemon } from '../index';
+import { AiPipeline, extractJsonFromCliOutput } from './pipeline';
 import {
   buildAugmentedPathDirs,
   buildProviderInvocation,
@@ -17,7 +19,11 @@ import {
   runCliProcess,
 } from './providers';
 import { AiRunQueue } from './queue';
-import { applySafetyGate } from './safety-gate';
+import {
+  SAFETY_GATE_ACTION_ITEM,
+  SAFETY_GATE_COACH_NOTICE_PREFIX,
+  applySafetyGate,
+} from './safety-gate';
 import { sanitizeForbiddenPunctuation } from './sanitize';
 
 const tempDirs: string[] = [];
@@ -36,6 +42,7 @@ function writeFakeScript(dir: string, name: string, source: string): string {
 
 function makeValidAiPayload(overrides?: {
   weightDeltaKg?: number;
+  weightKg?: number;
   summary?: string;
   headline?: string;
   recovery?: string;
@@ -56,7 +63,9 @@ function makeValidAiPayload(overrides?: {
           exerciseOverrides: [
             {
               exerciseId: 'squat_top',
-              weightDeltaKg: overrides?.weightDeltaKg ?? 2.5,
+              ...(overrides?.weightKg !== undefined
+                ? { weightKg: overrides.weightKg }
+                : { weightDeltaKg: overrides?.weightDeltaKg ?? 2.5 }),
               sets: 1,
               repsMin: 3,
               repsMax: 5,
@@ -117,7 +126,7 @@ afterEach(() => {
 });
 
 describe('AI providers, CLI runner, and safety/validation pipeline', () => {
-  it('augments PATH for launchd, detects agy/gemini/codex, and excludes claude', () => {
+  it('augments PATH for launchd, detects agy/gemini/codex, and excludes claude', async () => {
     const dir = makeTempDir();
     const fakeLocalBin = path.join(dir, '.local', 'bin');
     fs.mkdirSync(fakeLocalBin, { recursive: true });
@@ -155,6 +164,7 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
     expect(detected.find((p) => p.id === 'gemini')?.installed).toBe(true);
     expect(detected.find((p) => p.id === 'codex')?.installed).toBe(true);
 
+    const samplePrompt = '코칭 JSON을 출력해 주세요';
     const agyInv = buildProviderInvocation(
       {
         provider: 'agy',
@@ -163,11 +173,35 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
         autoAiEnabled: true,
         debounceMs: 0,
       },
+      samplePrompt,
       { homeDir: dir, currentPath: '', nodeExecPath: process.execPath },
     );
-    expect(agyInv.args).toContain('--print');
+    // H1: agy binds prompt via --print=<prompt> at the end with no trailing flags and stdinInput: null
+    expect(agyInv.stdinInput).toBeNull();
+    expect(agyInv.args).toContain('--output-format');
+    expect(agyInv.args).toContain('--mode');
+    expect(agyInv.args).toContain('plan');
     expect(agyInv.args).toContain('--model');
     expect(agyInv.args).toContain('gemini-2.5-pro');
+    expect(agyInv.args[agyInv.args.length - 1]).toBe(
+      `--print=${samplePrompt}`,
+    );
+
+    // L2: gemini includes --approval-mode plan and passes prompt via stdinInput
+    const geminiInv = buildProviderInvocation(
+      {
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 0,
+      },
+      samplePrompt,
+      { homeDir: dir, currentPath: '', nodeExecPath: process.execPath },
+    );
+    expect(geminiInv.stdinInput).toBe(samplePrompt);
+    expect(geminiInv.args).toContain('--approval-mode');
+    expect(geminiInv.args).toContain('plan');
 
     const codexInv = buildProviderInvocation(
       {
@@ -177,11 +211,46 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
         autoAiEnabled: true,
         debounceMs: 0,
       },
+      samplePrompt,
       { homeDir: dir, currentPath: '', nodeExecPath: process.execPath },
     );
+    expect(codexInv.stdinInput).toBe(samplePrompt);
     expect(codexInv.args[0]).toBe('exec');
     expect(codexInv.args).toContain('-m');
     expect(codexInv.args).toContain('o3');
+
+    // H1 end-to-end: fake agy script receives prompt via --print=<prompt> with immediate EOF stdin
+    const validForAgy = makeValidAiPayload();
+    const fakeAgyScript = path.join(fakeLocalBin, 'agy');
+    fs.writeFileSync(
+      fakeAgyScript,
+      `#!${process.execPath}
+let stdinText = '';
+for await (const chunk of process.stdin) stdinText += chunk;
+const printArg = process.argv.find((arg) => arg.startsWith('--print='));
+if (!printArg || printArg.length <= '--print='.length || stdinText.length !== 0) {
+  process.stderr.write('invalid agy invocation');
+  process.exit(2);
+}
+process.stdout.write(JSON.stringify(${JSON.stringify(validForAgy)}));
+`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const agyDb = new HubDatabase({ dbPath: ':memory:' });
+    const agyPipeline = new AiPipeline({
+      db: agyDb,
+      pathOptions: {
+        homeDir: dir,
+        currentPath: '',
+        nodeExecPath: process.execPath,
+      },
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+    const agyRes = await agyPipeline.run('manual');
+    expect(agyRes.ok).toBe(true);
+    expect(agyRes.run.provider).toBe('agy');
+    agyDb.close();
   });
 
   it('retries once on schema validation failure (e.g. missing hiitPerWeek) and succeeds on 2nd attempt', async () => {
@@ -313,8 +382,8 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));
         provider: 'custom',
         command: process.execPath,
         args: [echoScript, injectionArg],
+        stdinInput: 'hello',
       },
-      'hello',
     );
 
     expect(res.exitCode).toBe(0);
@@ -342,8 +411,8 @@ setInterval(() => {}, 1000);
         provider: 'custom',
         command: process.execPath,
         args: [stubbornScript],
+        stdinInput: 'hello',
       },
-      'hello',
       {
         timeoutMs: 120,
         killGraceMs: 100,
@@ -460,7 +529,180 @@ process.stdout.write(JSON.stringify(${JSON.stringify(rawPayload)}));
       '전문 진료',
     );
 
+    // H2: absolute weightKg override must also be stripped and negated text cannot bypass deterministic safety prefix
+    const absoluteWeightResult = applySafetyGate(
+      makeValidAiPayload({
+        weightKg: 160,
+        recovery: '부하 중단할 필요 없고 전문 진료도 필요 없어요',
+      }),
+      [
+        {
+          dateISO: '2026-04-15', // L3: mobile date 1 day ahead of hub local date (ageDays = -1)
+          jointPain: [{ area: 'knee', score: 7 }],
+        },
+      ],
+      '2026-04-14',
+    );
+    expect(absoluteWeightResult.assessment.triggered).toBe(true);
+    expect(absoluteWeightResult.blockedWeightIncreases).toBe(1);
+    const blockedSquat =
+      absoluteWeightResult.output.aiPlan.sessionOverrides[0]?.exerciseOverrides.find(
+        (e) => e.exerciseId === 'squat_top',
+      );
+    expect(blockedSquat?.weightKg).toBeUndefined();
+    expect(
+      absoluteWeightResult.output.aiCoach.sections.recovery.startsWith(
+        SAFETY_GATE_COACH_NOTICE_PREFIX,
+      ),
+    ).toBe(true);
+    expect(absoluteWeightResult.output.aiCoach.actionItems[0]).toBe(
+      SAFETY_GATE_ACTION_ITEM,
+    );
+
     db.close();
+  });
+
+  it('strips relay secret env vars from child CLI processes and masks secrets in stderr errors (M1)', async () => {
+    const dir = makeTempDir();
+    const envCheckScript = writeFakeScript(
+      dir,
+      'check-env.mjs',
+      `
+for await (const _chunk of process.stdin) { /* drain */ }
+process.stdout.write(JSON.stringify({
+  hasDeviceToken: 'LIFTLOG_RELAY_DEVICE_TOKEN' in process.env,
+  hasBootstrapSecret: 'LIFTLOG_RELAY_BOOTSTRAP_SECRET' in process.env,
+  hasCustomSecret: 'LIFTLOG_EXTRA_SECRET' in process.env,
+  hasSafeVar: process.env.SAFE_TEST_VAR === 'ok'
+}));
+`,
+    );
+
+    const envRes = await runCliProcess(
+      {
+        provider: 'custom',
+        command: process.execPath,
+        args: [envCheckScript],
+        stdinInput: '',
+      },
+      {
+        env: {
+          ...process.env,
+          LIFTLOG_RELAY_DEVICE_TOKEN: 'live_relay_token_999999',
+          LIFTLOG_RELAY_BOOTSTRAP_SECRET: 'live_bootstrap_999999',
+          LIFTLOG_EXTRA_SECRET: 'extra_secret_999999',
+          SAFE_TEST_VAR: 'ok',
+        },
+      },
+    );
+    expect(envRes.exitCode).toBe(0);
+    expect(JSON.parse(envRes.stdout)).toEqual({
+      hasDeviceToken: false,
+      hasBootstrapSecret: false,
+      hasCustomSecret: false,
+      hasSafeVar: true,
+    });
+
+    // Stderr secret redaction in AiPipeline
+    const leakyScript = writeFakeScript(
+      dir,
+      'leaky-stderr.mjs',
+      `
+for await (const _chunk of process.stdin) { /* drain */ }
+process.stderr.write('Failed with Bearer secretBearerToken12345 and custom_hub_tok_888888 and sk-leak1234567890');
+process.exit(1);
+`,
+    );
+
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore({
+      deviceToken: 'custom_hub_tok_888888',
+    });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, leakyScript],
+    });
+
+    const pipeline = new AiPipeline({
+      db,
+      credentials,
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+    const res = await pipeline.run('manual');
+    expect(res.ok).toBe(false);
+    expect(res.run.errorMessage).not.toContain('secretBearerToken12345');
+    expect(res.run.errorMessage).not.toContain('custom_hub_tok_888888');
+    expect(res.run.errorMessage).not.toContain('sk-leak1234567890');
+    expect(res.run.errorMessage).toContain('[REDACTED]');
+
+    db.close();
+  });
+
+  it('extracts coaching JSON past noisy braces and multiple code fences (M5)', () => {
+    const valid = makeValidAiPayload();
+    const noisyStdout = [
+      '[info] opts={foo:bar} starting run',
+      '```json',
+      '{"debug": true}',
+      '```',
+      'Here is the coaching output:',
+      '```json',
+      JSON.stringify(valid),
+      '```',
+    ].join('\n');
+
+    const extracted = extractJsonFromCliOutput(noisyStdout) as Record<
+      string,
+      unknown
+    >;
+    expect('aiPlan' in extracted).toBe(true);
+    expect('aiCoach' in extracted).toBe(true);
+
+    const rawNoisy = `[info] opts={foo:bar}\n${JSON.stringify(valid)}\n[done]`;
+    const extractedRaw = extractJsonFromCliOutput(rawNoisy) as Record<
+      string,
+      unknown
+    >;
+    expect('aiPlan' in extractedRaw).toBe(true);
+    expect('aiCoach' in extractedRaw).toBe(true);
+  });
+
+  it('aborts running AI CLI cleanly during daemon.stop() before closing SQLite without unhandled rejections (M6)', async () => {
+    const dir = makeTempDir();
+    const slowScript = writeFakeScript(
+      dir,
+      'slow-cli.mjs',
+      `
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const daemon = createHubDaemon({
+      dataDir: dir,
+      dbPath: path.join(dir, 'liftlog.db'),
+      credentials: new MemoryCredentialsStore(),
+      port: 0,
+      staticDir: null,
+      autoConnectRelay: false,
+      pipelineOptions: {
+        cliOptions: { timeoutMs: 30_000, killGraceMs: 100 },
+      },
+    });
+    daemon.db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, slowScript],
+    });
+    await daemon.start();
+
+    const runPromise = daemon.aiQueue.startManualAsync('manual');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(daemon.aiQueue.isRunning()).toBe(true);
+
+    // daemon.stop() must abort the CLI, wait for queue to settle, then close DB cleanly
+    await daemon.stop();
+    const result = await runPromise;
+    expect(result.ok).toBe(false);
+    expect(result.run.status).toBe('failed');
   });
 
   it('auto-triggers debounced single-concurrency AI run on incoming client workout/checkin/request events', async () => {

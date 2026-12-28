@@ -79,7 +79,9 @@ export class AiRunQueue {
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       if (this.stopped) return;
-      void this.flushPendingAutoRun();
+      void this.flushPendingAutoRun().catch(() => {
+        // Prevent unhandled promise rejection on background auto runs
+      });
     }, delay);
     this.debounceTimer.unref?.();
   }
@@ -90,10 +92,16 @@ export class AiRunQueue {
     if (!trigger) return;
     this.pendingAutoTrigger = null;
 
-    await this.executeUnderLock(trigger);
+    try {
+      await this.executeUnderLock(trigger);
+    } catch {
+      // Defensive catch to keep background loop resilient
+    }
 
     if (!this.stopped && this.pendingAutoTrigger !== null) {
-      void this.flushPendingAutoRun();
+      void this.flushPendingAutoRun().catch(() => {
+        // Prevent unhandled rejection on chained auto run
+      });
     }
   }
 
@@ -111,7 +119,9 @@ export class AiRunQueue {
     const result = await this.executeUnderLock(trigger);
 
     if (!this.stopped && this.pendingAutoTrigger !== null) {
-      void this.flushPendingAutoRun();
+      void this.flushPendingAutoRun().catch(() => {
+        // Prevent unhandled rejection
+      });
     }
 
     return result;
@@ -129,11 +139,17 @@ export class AiRunQueue {
     this.pendingAutoTrigger = null;
 
     const promise = this.executeUnderLock(trigger);
-    void promise.finally(() => {
-      if (!this.stopped && this.pendingAutoTrigger !== null) {
-        void this.flushPendingAutoRun();
-      }
-    });
+    void promise
+      .catch(() => {
+        // Swallow rejection on background-triggered manual runs
+      })
+      .finally(() => {
+        if (!this.stopped && this.pendingAutoTrigger !== null) {
+          void this.flushPendingAutoRun().catch(() => {
+            // Prevent unhandled rejection
+          });
+        }
+      });
     return promise;
   }
 
@@ -141,7 +157,11 @@ export class AiRunQueue {
     const runPromise = this.pipeline
       .run(trigger)
       .then((result) => {
-        this.onRunFinished?.(result);
+        try {
+          this.onRunFinished?.(result);
+        } catch {
+          // Listener errors must never crash queue
+        }
         return result;
       })
       .finally(() => {
@@ -154,7 +174,11 @@ export class AiRunQueue {
 
   async waitForIdle(): Promise<void> {
     while (this.activePromise !== null) {
-      await this.activePromise;
+      try {
+        await this.activePromise;
+      } catch {
+        // Continue waiting until queue settles
+      }
     }
   }
 
@@ -165,5 +189,11 @@ export class AiRunQueue {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.pipeline.abortActiveRun();
+  }
+
+  async stopAndWait(): Promise<void> {
+    this.stop();
+    await this.waitForIdle();
   }
 }
