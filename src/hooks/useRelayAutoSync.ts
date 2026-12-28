@@ -64,8 +64,10 @@ export function useRelayAutoSync(options?: UseRelayAutoSyncOptions): void {
       }, RELAY_STORE_DEBOUNCE_MS);
     };
 
-    // Initial mount sync + foreground WebSocket
-    void relaySyncManager.syncNow();
+    // Initial mount sync + foreground WebSocket (skip duplicate sync right after pairWithCode)
+    if (!relaySyncManager.consumeSkipNextEffectSync()) {
+      void relaySyncManager.syncNow();
+    }
     if (
       typeof document === 'undefined' ||
       document.visibilityState === 'visible'
@@ -76,6 +78,7 @@ export function useRelayAutoSync(options?: UseRelayAutoSyncOptions): void {
     // Subscribe to local workout store mutations and debounce Relay sync
     const unsubscribeStore = useWorkoutStore.subscribe(() => {
       if (relaySyncManager.isApplyingRemote()) return;
+      if (!relaySyncManager.getMeta().initialPullCompleted) return;
       const queued = relaySyncManager.captureLocalChanges();
       if (queued.length > 0) {
         scheduleDebouncedSync();

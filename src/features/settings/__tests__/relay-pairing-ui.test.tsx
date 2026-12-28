@@ -278,4 +278,162 @@ describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
 
     assertCleanCopyAndStyling(document.body);
   });
+
+  it('H1 (App integration with useRelayAutoSync mounted): preserves past server profile_snapshot and avoids duplicate /sync/pull and /ws/ticket during pairing', async () => {
+    let pullCalls = 0;
+    let ticketCalls = 0;
+    const pushedEntityTypes: string[] = [];
+
+    const serverProfileEvent = {
+      serverSeq: 1,
+      eventId: 'evt_srv_profile_app_01',
+      deviceId: 'other-phone',
+      entityType: 'profile_snapshot',
+      entityKey: 'current',
+      payload: {
+        schemaVersion: 1,
+        isDemoMode: false,
+        programId: useWorkoutStore.getState().programId,
+        currentCycleWeek: 4,
+        userProfile: {
+          heightCm: 180,
+          weightKg: 86.0,
+          bodyFatPct: 15.0,
+          baseOneRm: {
+            bench: 125,
+            squat: 175,
+            deadlift: 210,
+            ohp: 80,
+          },
+        },
+        trainingGoal: useWorkoutStore.getState().trainingGoal,
+      },
+      deleted: false,
+      clientUpdatedAt: '2026-12-20T00:00:00.000Z',
+      receivedAt: '2026-12-20T00:00:01.000Z',
+    };
+
+    const origWebSocket = globalThis.WebSocket;
+    class MockAppWebSocket {
+      readyState = 0;
+      addEventListener = vi.fn();
+      removeEventListener = vi.fn();
+      send = vi.fn();
+      close = vi.fn();
+      constructor() {}
+    }
+    Object.defineProperty(globalThis, 'WebSocket', {
+      configurable: true,
+      writable: true,
+      value: MockAppWebSocket,
+    });
+
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.endsWith('/pair/claim') && method === 'POST') {
+          const body = JSON.parse(String(init?.body)) as { deviceId: string };
+          return new Response(
+            JSON.stringify({
+              deviceId: body.deviceId,
+              role: 'client',
+              deviceToken: 'tok_app_integration_secret_12345',
+              latestSeq: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('/sync/pull')) {
+          pullCalls += 1;
+          const after = Number(new URL(url).searchParams.get('after') ?? '0');
+          return new Response(
+            JSON.stringify({
+              events: after < 1 ? [serverProfileEvent] : [],
+              latestSeq: 1,
+              hasMore: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('/sync/push')) {
+          const body = JSON.parse(String(init?.body)) as {
+            events: Array<{ eventId: string; entityType: string }>;
+          };
+          pushedEntityTypes.push(...body.events.map((e) => e.entityType));
+          return new Response(
+            JSON.stringify({
+              acceptedCount: body.events.length,
+              duplicateCount: 0,
+              latestSeq: 2,
+              events: body.events.map((e, i) => ({
+                eventId: e.eventId,
+                serverSeq: 2 + i,
+                duplicate: false,
+              })),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('/ws/ticket')) {
+          ticketCalls += 1;
+          return new Response(
+            JSON.stringify({
+              ticket: `ws_ticket_app_int_${ticketCalls}_abcdef`,
+              expiresAt: '2026-12-28T11:00:00.000Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response('Not Found', { status: 404 });
+      });
+
+      render(<App />);
+
+      fireEvent.click(screen.getByRole('button', { name: '설정 열기' }));
+      const dialog = screen.getByRole('dialog', { name: '설정 및 데이터 관리' });
+      const relaySection = within(dialog).getByLabelText('허브 연결 설정');
+
+      fireEvent.change(within(relaySection).getByLabelText('Relay 주소'), {
+        target: { value: 'https://relay.example.workers.dev' },
+      });
+      fireEvent.change(
+        within(relaySection).getByLabelText('6자리 페어링 코드'),
+        { target: { value: 'AB23CD' } },
+      );
+      fireEvent.click(
+        within(relaySection).getByRole('button', { name: '연결하기' }),
+      );
+
+      await waitFor(() => {
+        expect(
+          within(relaySection).getByText(
+            '데스크톱 허브와 연결하고 기존 기록 동기화를 마쳤어요.',
+          ),
+        ).toBeInTheDocument();
+      });
+
+      // Allow React effects after bumpConfigVersion() to settle
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Server's past profile_snapshot must be preserved and NEVER overwritten by default profile
+      expect(useWorkoutStore.getState().userProfile.baseOneRm.squat).toBe(175);
+      expect(useWorkoutStore.getState().userProfile.weightKg).toBe(86.0);
+      expect(pushedEntityTypes).not.toContain('profile_snapshot');
+      // Zero duplicate /sync/pull or /ws/ticket requests from useRelayAutoSync
+      expect(pullCalls).toBe(1);
+      expect(ticketCalls).toBe(1);
+    } finally {
+      Object.defineProperty(globalThis, 'WebSocket', {
+        configurable: true,
+        writable: true,
+        value: origWebSocket,
+      });
+    }
+  });
 });

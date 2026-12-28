@@ -220,6 +220,7 @@ interface EntityRecordSnapshot {
   hash: string;
 }
 
+const WS_READY_STATE_CONNECTING = 0;
 const WS_READY_STATE_OPEN = 1;
 const DEFAULT_WS_PING_INTERVAL_MS = 30_000;
 
@@ -453,8 +454,10 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
   let isApplyingRemoteEvents = false;
   let syncInFlight: Promise<RelaySyncPassResult> | null = null;
   let syncQueuedAgain = false;
+  let skipNextEffectSync = false;
 
   let wsDesired = false;
+  let wsConnecting = false;
   let wsGeneration = 0;
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -512,6 +515,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
   function handleAuthRevoked(message: string): void {
     wsDesired = false;
+    wsConnecting = false;
+    skipNextEffectSync = false;
     wsGeneration += 1;
     reconnectAttempt = 0;
     clearWsTimers();
@@ -579,11 +584,15 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
     clearWsTimers();
     detachSocket(true);
+    wsConnecting = true;
     emitUiFromStorage({ connectionState: 'connecting' });
 
     try {
       const ticketData = await client.issueWsTicket(config);
-      if (!wsDesired || generation !== wsGeneration) return;
+      if (!wsDesired || generation !== wsGeneration) {
+        if (generation === wsGeneration) wsConnecting = false;
+        return;
+      }
 
       const wsUrl = toWebSocketUrl(config.relayUrl, ticketData.ticket);
       const ws = new WsCtor(wsUrl);
@@ -597,6 +606,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
       }) => {
         if (handledClose || generation !== wsGeneration) return;
         handledClose = true;
+        wsConnecting = false;
 
         if (pingTimer !== null) {
           clearInterval(pingTimer);
@@ -630,6 +640,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         if (!wsDesired || generation !== wsGeneration || activeSocket !== ws) {
           return;
         }
+        wsConnecting = false;
         reconnectAttempt = 0;
         emitUiFromStorage({ connectionState: 'connected', lastError: null });
 
@@ -699,6 +710,9 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         ws.removeEventListener('error', onError);
       };
     } catch (error) {
+      if (generation === wsGeneration) {
+        wsConnecting = false;
+      }
       if (!wsDesired || generation !== wsGeneration) return;
       if (error instanceof RelaySyncError && error.isAuthError) {
         handleAuthRevoked(error.message);
@@ -714,7 +728,13 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
   function connectWebSocket(): void {
     const config = loadRelaySyncConfig(storage);
     if (!isRelaySyncConfigured(config)) return;
-    if (wsDesired && activeSocket && activeSocket.readyState === WS_READY_STATE_OPEN) {
+    if (
+      wsDesired &&
+      (wsConnecting ||
+        (activeSocket &&
+          (activeSocket.readyState === WS_READY_STATE_CONNECTING ||
+            activeSocket.readyState === WS_READY_STATE_OPEN)))
+    ) {
       return;
     }
     wsDesired = true;
@@ -725,6 +745,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
   function disconnectWebSocket(): void {
     wsDesired = false;
+    wsConnecting = false;
     wsGeneration += 1;
     reconnectAttempt = 0;
     clearWsTimers();
@@ -756,6 +777,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
     const nowIso = new Date(getNowMs()).toISOString();
     const meta = loadRelaySyncMeta(storage);
+    // Do not capture local diffs before the initial pull from server completes
+    if (!meta.initialPullCompleted) return [];
     const currentEntities = extractClientEntitiesFromState(state);
     const nextEvents: SyncEventInput[] = [];
     const nextHashes: Record<string, string> = { ...meta.syncedHashes };
@@ -1325,8 +1348,14 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
       };
     }
 
-    // Always capture pending local diffs first (even when offline)
-    captureLocalChanges();
+    const startMeta = loadRelaySyncMeta(storage);
+    const isInitialPull = !startMeta.initialPullCompleted;
+
+    // Capture local diffs before pull ONLY after initial pull has already completed
+    // so a fresh device never queues default state ahead of pulling real server state.
+    if (!isInitialPull) {
+      captureLocalChanges();
+    }
 
     if (!checkOnline()) {
       emitUiFromStorage({ connectionState: 'offline', isSyncing: false });
@@ -1335,7 +1364,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         skipped: true,
         pulledCount: 0,
         pushedCount: 0,
-        latestSeq: loadRelaySyncMeta(storage).lastServerSeq,
+        latestSeq: startMeta.lastServerSeq,
         aiPlanUpdated: false,
         aiCoachUpdated: false,
       };
@@ -1344,33 +1373,70 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
     emitUiFromStorage({ isSyncing: true, connectionState: 'syncing' });
 
     try {
-      // 1. Pull incremental events since lastServerSeq
-      const startMeta = loadRelaySyncMeta(storage);
+      // 1. Pull events (full pull from 0 until initialPullCompleted is true, else incremental)
+      const pullAfterSeq = isInitialPull ? 0 : startMeta.lastServerSeq;
       const { pulledEvents, latestSeq: pulledLatestSeq } = await pullAllSince(
         config,
-        startMeta.lastServerSeq,
+        pullAfterSeq,
       );
 
       // Re-read meta after async pull so concurrent local edits made during pull are preserved
       const latestMeta = loadRelaySyncMeta(storage);
+      const wasDemoMode = store.getState().isDemoMode;
       const nowIso = new Date(getNowMs()).toISOString();
       let updatedMeta = latestMeta;
       let aiPlanUpdated = false;
       let aiCoachUpdated = false;
+      const serverKeys = new Set<string>();
 
       if (pulledEvents.length > 0) {
+        // Clear demo sample logs whenever a demo-mode device receives real server events
+        if (wasDemoMode) {
+          clearDemoSeedBeforeRemoteApply();
+        }
         const applied = applyPulledEventsToStore(pulledEvents, latestMeta, nowIso);
         updatedMeta = applied.nextMeta;
         aiPlanUpdated = applied.aiPlanUpdated;
         aiCoachUpdated = applied.aiCoachUpdated;
+        for (const key of applied.appliedCompositeKeys) {
+          serverKeys.add(key);
+        }
         pruneSupersededPendingEvents(applied.winningRemoteUpdatedAtByKey);
+      }
+
+      if (wasDemoMode && pulledEvents.length > 0) {
+        // Demo seed was replaced with real server records; align hashes without uploading defaults
+        const currentEntities = extractClientEntitiesFromState(store.getState());
+        const alignedHashes: Record<string, string> = {};
+        for (const [composite, snap] of currentEntities.entries()) {
+          alignedHashes[composite] = snap.hash;
+        }
+        updatedMeta = {
+          ...updatedMeta,
+          syncedHashes: alignedHashes,
+        };
+      } else if (wasDemoMode && pulledEvents.length === 0) {
+        // Keep syncedHashes empty while still in demo mode so later live reset never emits demo tombstones
+        updatedMeta = {
+          ...updatedMeta,
+          syncedHashes: {},
+        };
       }
 
       updatedMeta = {
         ...updatedMeta,
         lastServerSeq: Math.max(updatedMeta.lastServerSeq, pulledLatestSeq),
+        initialPullCompleted: true,
       };
       saveRelaySyncMeta(updatedMeta, storage);
+
+      // On first completed pull for a real (non-demo) device, enqueue local-only records missing on server
+      if (isInitialPull && !wasDemoMode) {
+        captureLocalChanges({
+          excludeCompositeKeys: serverKeys,
+          includeAllWhenUnsynced: true,
+        });
+      }
 
       // 2. Push queued local events
       const { pushedCount, latestSeq: pushedLatestSeq } =
@@ -1388,6 +1454,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
           lastSyncAt: finalSyncAt,
           lastError: null,
           needsRepairing: false,
+          initialPullCompleted: true,
         },
         storage,
       );
@@ -1548,11 +1615,11 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
       lastSyncAt: isSameRelay ? prevMeta.lastSyncAt : null,
       lastError: null,
       needsRepairing: false,
+      initialPullCompleted: false,
       entityUpdatedAt: isSameRelay ? { ...prevMeta.entityUpdatedAt } : {},
       syncedHashes: {},
     };
     saveRelaySyncMeta(freshMeta, storage);
-    useRelaySyncUiStore.getState().bumpConfigVersion();
     emitUiFromStorage({
       isPaired: true,
       isSyncing: true,
@@ -1560,106 +1627,19 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
       lastError: null,
     });
 
-    try {
-      const wasDemoMode = store.getState().isDemoMode;
+    // Share the syncInFlight lock via syncNow() before bumping configVersion so
+    // useRelayAutoSync cannot race initial pull with a parallel sync or WS ticket.
+    const initialSync = await syncNow();
 
-      // Step 1: Full pull from afterSeq = 0 so hub/other devices and AI outputs arrive first
-      const { pulledEvents, latestSeq: pulledLatestSeq } = await pullAllSince(
-        nextConfig,
-        0,
-      );
-      const latestMetaAfterPull = loadRelaySyncMeta(storage);
-      const nowIso = new Date(getNowMs()).toISOString();
-
-      let postPullMeta = latestMetaAfterPull;
-      const serverKeys = new Set<string>();
-
-      if (pulledEvents.length > 0) {
-        // Clear sample demo data before applying real server records
-        if (wasDemoMode) {
-          clearDemoSeedBeforeRemoteApply();
-        }
-        const applied = applyPulledEventsToStore(
-          pulledEvents,
-          latestMetaAfterPull,
-          nowIso,
-        );
-        postPullMeta = applied.nextMeta;
-        for (const key of applied.appliedCompositeKeys) {
-          serverKeys.add(key);
-        }
-        pruneSupersededPendingEvents(applied.winningRemoteUpdatedAtByKey);
-      }
-
-      postPullMeta = {
-        ...postPullMeta,
-        lastServerSeq: Math.max(postPullMeta.lastServerSeq, pulledLatestSeq),
-      };
-
-      if (wasDemoMode) {
-        // Fresh demo device has no real user-authored records to upload; align hashes only
-        const currentEntities = extractClientEntitiesFromState(store.getState());
-        const alignedHashes: Record<string, string> = {};
-        for (const [composite, snap] of currentEntities.entries()) {
-          alignedHashes[composite] = snap.hash;
-        }
-        postPullMeta = {
-          ...postPullMeta,
-          syncedHashes: alignedHashes,
-        };
-        saveRelaySyncMeta(postPullMeta, storage);
-      } else {
-        saveRelaySyncMeta(postPullMeta, storage);
-
-        // Step 2: Push existing local records that were not already provided by the server
-        captureLocalChanges({
-          excludeCompositeKeys: serverKeys,
-          includeAllWhenUnsynced: true,
-        });
-      }
-
-      const { pushedCount, latestSeq: pushedLatestSeq } =
-        await pushPendingQueue(nextConfig);
-
-      const finalSeq = Math.max(postPullMeta.lastServerSeq, pushedLatestSeq);
-      const finalSyncAt = new Date(getNowMs()).toISOString();
-
-      saveRelaySyncMeta(
-        {
-          ...loadRelaySyncMeta(storage),
-          lastServerSeq: finalSeq,
-          lastSyncAt: finalSyncAt,
-          lastError: null,
-          needsRepairing: false,
-        },
-        storage,
-      );
-
-      emitUiFromStorage({
-        isPaired: true,
-        isSyncing: false,
-        connectionState: 'disconnected',
-        lastError: null,
-      });
-
-      connectWebSocket();
-
+    if (initialSync.authError) {
       return {
-        ok: true,
-        paired: true,
-        deviceId: claimed.deviceId,
-        pulledCount: pulledEvents.length,
-        pushedCount,
+        ok: false,
+        paired: false,
+        error: initialSync.error,
       };
-    } catch (error) {
-      if (
-        error instanceof RelaySyncError &&
-        isAuthFailureStatus(error.status)
-      ) {
-        handleAuthRevoked(error.message);
-        return { ok: false, paired: false, error: error.message };
-      }
+    }
 
+    if (!initialSync.ok) {
       const partialMessage =
         '기기는 연결됐지만 초기 동기화에 실패했어요. 지금 동기화를 눌러 다시 시도해 주세요.';
       const latestMeta = loadRelaySyncMeta(storage);
@@ -1671,6 +1651,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         lastError: partialMessage,
       });
       connectWebSocket();
+      skipNextEffectSync = true;
+      useRelaySyncUiStore.getState().bumpConfigVersion();
       return {
         ok: false,
         paired: true,
@@ -1678,9 +1660,38 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         error: partialMessage,
       };
     }
+
+    emitUiFromStorage({
+      isPaired: true,
+      isSyncing: false,
+      connectionState:
+        activeSocket && activeSocket.readyState === WS_READY_STATE_OPEN
+          ? 'connected'
+          : 'disconnected',
+      lastError: null,
+    });
+
+    connectWebSocket();
+    skipNextEffectSync = true;
+    useRelaySyncUiStore.getState().bumpConfigVersion();
+
+    return {
+      ok: true,
+      paired: true,
+      deviceId: claimed.deviceId,
+      pulledCount: initialSync.pulledCount,
+      pushedCount: initialSync.pushedCount,
+    };
+  }
+
+  function consumeSkipNextEffectSync(): boolean {
+    if (!skipNextEffectSync) return false;
+    skipNextEffectSync = false;
+    return true;
   }
 
   function disconnect(): void {
+    skipNextEffectSync = false;
     disconnectWebSocket();
     clearRelaySyncConfig(storage);
     clearRelaySyncMeta(storage);
@@ -1705,6 +1716,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
     connectWebSocket,
     disconnectWebSocket,
     disconnect,
+    consumeSkipNextEffectSync,
     isApplyingRemote: () => isApplyingRemoteEvents,
     getConfig: () => loadRelaySyncConfig(storage),
     getMeta: () => loadRelaySyncMeta(storage),

@@ -22,6 +22,7 @@ export interface RelaySyncMeta {
   lastSyncAt: string | null;
   lastError: string | null;
   needsRepairing: boolean;
+  initialPullCompleted: boolean;
   entityUpdatedAt: Record<string, string>;
   syncedHashes: Record<string, string>;
 }
@@ -46,6 +47,7 @@ export const DEFAULT_RELAY_SYNC_META: RelaySyncMeta = {
   lastSyncAt: null,
   lastError: null,
   needsRepairing: false,
+  initialPullCompleted: false,
   entityUpdatedAt: {},
   syncedHashes: {},
 };
@@ -92,7 +94,12 @@ export function validateRelayUrl(rawUrl: string): RelayUrlValidation {
     };
   }
 
-  if (parsed.search || parsed.hash) {
+  if (
+    parsed.search ||
+    parsed.hash ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
     return {
       ok: false,
       error: 'Relay 주소에는 쿼리스트링(?)이나 해시(#)를 포함할 수 없어요.',
@@ -310,11 +317,23 @@ export function loadRelaySyncMeta(
       }
     }
 
+    const lastSyncAt =
+      typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null;
+    const initialPullCompleted =
+      typeof parsed.initialPullCompleted === 'boolean'
+        ? parsed.initialPullCompleted
+        : Boolean(
+            lastSyncAt !== null ||
+              lastServerSeq > 0 ||
+              Object.keys(syncedHashes).length > 0,
+          );
+
     return {
       lastServerSeq,
-      lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null,
+      lastSyncAt,
       lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
       needsRepairing: Boolean(parsed.needsRepairing),
+      initialPullCompleted,
       entityUpdatedAt,
       syncedHashes,
     };

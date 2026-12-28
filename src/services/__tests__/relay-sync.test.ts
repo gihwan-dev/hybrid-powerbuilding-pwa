@@ -172,14 +172,22 @@ describe('Relay sync storage, URL validation, secret guard, and pairing link par
     expect(validateRelayUrl('https://user:pass@relay.example.com').ok).toBe(false);
     expect(validateRelayUrl('javascript:alert(1)').ok).toBe(false);
     expect(validateRelayUrl('').ok).toBe(false);
-    // L1: reject query strings and hash fragments
+    // L1: reject query strings, hash fragments, and trailing empty ? or #
     expect(validateRelayUrl('https://relay.example.workers.dev?foo=1').ok).toBe(
       false,
     );
     expect(validateRelayUrl('https://relay.example.workers.dev#frag').ok).toBe(
       false,
     );
+    expect(validateRelayUrl('https://relay.example.workers.dev?').ok).toBe(
+      false,
+    );
+    expect(validateRelayUrl('https://relay.example.workers.dev#').ok).toBe(
+      false,
+    );
     expect(validateRelayUrl('http://127.0.0.1:8787?debug=1').ok).toBe(false);
+    expect(validateRelayUrl('http://127.0.0.1:8787?').ok).toBe(false);
+    expect(validateRelayUrl('http://127.0.0.1:8787#').ok).toBe(false);
   });
 
   it('parses hash and query pairing links safely', () => {
@@ -1229,6 +1237,249 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
     expect(
       store.getState().bodyCheckInLogs['2026-12-28']?.bodyCheckIn?.weightKg,
     ).toBe(76.5);
+
+    manager.disconnect();
+  });
+
+  it('H1 (503 recovery): preserves server past profile_snapshot when recovering via syncNow() after initial pull 503', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+    const defaultSquat = store.getState().userProfile.baseOneRm.squat;
+
+    let failFirstPull = true;
+    const pushedEvents: SyncEventInput[] = [];
+    const serverProfileEvent: StoredSyncEvent = {
+      serverSeq: 1,
+      eventId: 'evt_server_past_profile',
+      deviceId: 'other-phone',
+      entityType: 'profile_snapshot',
+      entityKey: 'current',
+      payload: {
+        schemaVersion: 1,
+        isDemoMode: false,
+        programId: store.getState().programId,
+        currentCycleWeek: 3,
+        userProfile: {
+          heightCm: 178,
+          weightKg: 84.5,
+          bodyFatPct: 14.5,
+          baseOneRm: {
+            bench: 120,
+            squat: 165,
+            deadlift: 205,
+            ohp: 75,
+          },
+        },
+        trainingGoal: store.getState().trainingGoal,
+      },
+      deleted: false,
+      clientUpdatedAt: '2026-12-20T00:00:00.000Z',
+      receivedAt: '2026-12-20T00:00:01.000Z',
+    };
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_h1_503_recovery_1234567890',
+            latestSeq: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        if (failFirstPull) {
+          failFirstPull = false;
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const list = after < 1 ? [serverProfileEvent] : [];
+        return new Response(
+          JSON.stringify({ events: list, latestSeq: 1, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as { events: SyncEventInput[] };
+        pushedEvents.push(...body.events);
+        return new Response(
+          JSON.stringify({
+            acceptedCount: body.events.length,
+            duplicateCount: 0,
+            latestSeq: 2,
+            events: body.events.map((e, i) => ({
+              eventId: e.eventId,
+              serverSeq: 2 + i,
+              duplicate: false,
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      nowMs: () => Date.parse('2026-12-28T10:00:00.000Z'),
+      onUiPatch: () => {},
+    });
+
+    const partial = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'RS23TU',
+    });
+    expect(partial.ok).toBe(false);
+    expect(partial.paired).toBe(true);
+    expect(manager.getMeta().initialPullCompleted).toBe(false);
+    expect(manager.getPendingEvents()).toHaveLength(0);
+    expect(store.getState().userProfile.baseOneRm.squat).toBe(defaultSquat);
+
+    // Retry via syncNow(): must pull after=0 first so past server profile wins and default profile is NOT pushed
+    const recovered = await manager.syncNow();
+    expect(recovered.ok).toBe(true);
+    expect(manager.getMeta().initialPullCompleted).toBe(true);
+    expect(store.getState().userProfile.baseOneRm.squat).toBe(165);
+    expect(store.getState().userProfile.weightKg).toBe(84.5);
+    expect(
+      pushedEvents.some((ev) => ev.entityType === 'profile_snapshot'),
+    ).toBe(false);
+
+    manager.disconnect();
+  });
+
+  it('M1 (Round 2): keeps syncedHashes clean on empty-server demo pairing so live reset emits no demo tombstones, and wipes demo seed on subsequent syncNow()', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().loadDemoData();
+    const demoWorkoutIds = new Set(store.getState().weightLogs.map((w) => w.id));
+    expect(demoWorkoutIds.size).toBeGreaterThan(0);
+
+    const serverEvents: StoredSyncEvent[] = [];
+    const pushedEvents: SyncEventInput[] = [];
+    let nextSeq = 1;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_r2_m1_demo_secret_12345678',
+            latestSeq: nextSeq - 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const list = serverEvents.filter((e) => e.serverSeq > after);
+        return new Response(
+          JSON.stringify({
+            events: list,
+            latestSeq: nextSeq - 1,
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as { events: SyncEventInput[] };
+        pushedEvents.push(...body.events);
+        const acks = body.events.map((e) => ({
+          eventId: e.eventId,
+          serverSeq: nextSeq++,
+          duplicate: false,
+        }));
+        return new Response(
+          JSON.stringify({
+            acceptedCount: acks.length,
+            duplicateCount: 0,
+            latestSeq: nextSeq - 1,
+            events: acks,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      onUiPatch: () => {},
+    });
+
+    // Part A: Pair demo device with empty server -> syncedHashes must stay empty -> live reset must NOT emit demo tombstones
+    const pairEmpty = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'UV45WX',
+    });
+    expect(pairEmpty.ok).toBe(true);
+    expect(Object.keys(manager.getMeta().syncedHashes)).toHaveLength(0);
+    expect(pushedEvents).toHaveLength(0);
+
+    store.getState().resetToLiveCleanState();
+    const afterReset = await manager.syncNow();
+    expect(afterReset.ok).toBe(true);
+    const demoTombstones = pushedEvents.filter(
+      (ev) => ev.deleted && demoWorkoutIds.has(ev.entityKey),
+    );
+    expect(demoTombstones).toHaveLength(0);
+
+    // Part B: Demo device paired to empty server later receives real server event via syncNow() -> demo seed wiped cleanly
+    manager.disconnect();
+    pushedEvents.length = 0;
+    serverEvents.length = 0;
+    nextSeq = 1;
+    store.getState().loadDemoData();
+    expect(store.getState().isDemoMode).toBe(true);
+    expect(store.getState().weightLogs.length).toBeGreaterThan(0);
+
+    await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'UV45WX',
+    });
+    expect(store.getState().isDemoMode).toBe(true);
+
+    serverEvents.push({
+      serverSeq: nextSeq++,
+      eventId: 'evt_later_real_f45',
+      deviceId: 'other-phone',
+      entityType: 'f45_session',
+      entityKey: 'real_later_f45',
+      payload: {
+        id: 'real_later_f45',
+        dateISO: '2026-12-28',
+        dayKey: 'mon',
+        classTitle: '실제 후속 세션',
+        rpe: 8,
+        lowerBodyImpact: 'medium',
+      },
+      deleted: false,
+      clientUpdatedAt: '2026-12-28T11:00:00.000Z',
+      receivedAt: '2026-12-28T11:00:01.000Z',
+    });
+
+    const laterSync = await manager.syncNow();
+    expect(laterSync.ok).toBe(true);
+    expect(store.getState().isDemoMode).toBe(false);
+    expect(store.getState().weightLogs).toHaveLength(0);
+    expect(store.getState().f45Logs).toHaveLength(1);
+    expect(store.getState().f45Logs[0]?.id).toBe('real_later_f45');
+    expect(pushedEvents).toHaveLength(0);
 
     manager.disconnect();
   });
