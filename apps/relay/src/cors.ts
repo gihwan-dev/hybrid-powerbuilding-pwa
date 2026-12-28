@@ -77,6 +77,7 @@ export function handleCorsPreflight(
         'Access-Control-Allow-Methods': CORS_ALLOW_METHODS,
         'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
         'Access-Control-Max-Age': CORS_MAX_AGE,
+        Vary: 'Origin',
       },
     });
   }
@@ -121,10 +122,6 @@ export function withCorsHeaders(
   }
 
   const origin = request.headers.get('Origin');
-  if (!origin) {
-    return response;
-  }
-
   const headers = new Headers(response.headers);
   const existingVary = headers.get('Vary');
   if (!existingVary) {
@@ -138,7 +135,7 @@ export function withCorsHeaders(
     headers.set('Vary', `${existingVary}, Origin`);
   }
 
-  if (isOriginAllowed(origin, allowedOriginsEnv)) {
+  if (origin && isOriginAllowed(origin, allowedOriginsEnv)) {
     headers.set('Access-Control-Allow-Origin', origin);
   }
 

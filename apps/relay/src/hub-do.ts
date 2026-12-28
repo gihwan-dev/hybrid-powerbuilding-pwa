@@ -465,8 +465,13 @@ export class LiftlogHubDO implements DurableObject {
     reason: string,
     _wasClean: boolean,
   ): void {
+    const canSendCode = code === 1000 || (code >= 3000 && code <= 4999);
     try {
-      ws.close(code, reason);
+      if (canSendCode) {
+        ws.close(code, reason);
+      } else {
+        ws.close(1000);
+      }
     } catch {
       // Socket already closed
     }
@@ -483,7 +488,10 @@ export class LiftlogHubDO implements DurableObject {
   private async authenticateDevice(
     request: Request,
     requiredRole?: DeviceRole,
-  ): Promise<{ ok: true; device: DeviceRow } | { ok: false; response: Response }> {
+  ): Promise<
+    | { ok: true; device: DeviceRow; tokenHash: string }
+    | { ok: false; response: Response }
+  > {
     const token = extractBearerToken(request);
     if (!token) {
       return {
@@ -542,6 +550,7 @@ export class LiftlogHubDO implements DurableObject {
         ...device,
         last_seen_at: nowIso,
       },
+      tokenHash,
     };
   }
 
@@ -675,6 +684,11 @@ export class LiftlogHubDO implements DurableObject {
           nowIso,
           deviceId,
         );
+        this.sql.exec(
+          `UPDATE ws_tickets SET used_at = ? WHERE device_id = ? AND used_at IS NULL`,
+          nowIso,
+          deviceId,
+        );
         return { kind: 'ok', rotatedExistingHub: true };
       }
 
@@ -780,20 +794,10 @@ export class LiftlogHubDO implements DurableObject {
     );
   }
 
-  private recordPairClaimFailure(clientKey: string, nowMs: number): void {
-    this.sql.exec(
-      `INSERT INTO pair_claim_attempts (client_key, attempted_at_ms) VALUES (?, ?)`,
-      clientKey,
-      nowMs,
-    );
-  }
-
-  private async handlePairClaim(request: Request): Promise<Response> {
-    const nowMs = this.now();
+  private checkPairClaimRateLimit(
+    nowMs: number,
+  ): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
     const cutoffMs = nowMs - PAIR_CLAIM_RATE_LIMIT_WINDOW_MS;
-    const clientKey =
-      request.headers.get('CF-Connecting-IP')?.trim() || 'global';
-
     this.sql.exec(
       `DELETE FROM pair_claim_attempts WHERE attempted_at_ms <= ?`,
       cutoffMs,
@@ -813,12 +817,32 @@ export class LiftlogHubDO implements DurableObject {
         1,
         Math.ceil((oldestMs + PAIR_CLAIM_RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
       );
+      return { allowed: false, retryAfterSeconds };
+    }
+
+    return { allowed: true };
+  }
+
+  private recordPairClaimFailure(clientKey: string, nowMs: number): void {
+    this.sql.exec(
+      `INSERT INTO pair_claim_attempts (client_key, attempted_at_ms) VALUES (?, ?)`,
+      clientKey,
+      nowMs,
+    );
+  }
+
+  private async handlePairClaim(request: Request): Promise<Response> {
+    const clientKey =
+      request.headers.get('CF-Connecting-IP')?.trim() || 'global';
+
+    const earlyRateCheck = this.checkPairClaimRateLimit(this.now());
+    if (!earlyRateCheck.allowed) {
       return errorResponse(
         429,
         'rate_limited',
         'Too many failed pairing attempts',
         undefined,
-        { 'Retry-After': String(retryAfterSeconds) },
+        { 'Retry-After': String(earlyRateCheck.retryAfterSeconds) },
       );
     }
 
@@ -835,7 +859,27 @@ export class LiftlogHubDO implements DurableObject {
     if (!parsed.success) {
       const codeIssue = parsed.error.issues.some((issue) => issue.path[0] === 'code');
       if (codeIssue) {
-        this.recordPairClaimFailure(clientKey, nowMs);
+        const invalidCodeRate = this.ctx.storage.transactionSync<
+          { allowed: true } | { allowed: false; retryAfterSeconds: number }
+        >(() => {
+          const txNowMs = this.now();
+          const check = this.checkPairClaimRateLimit(txNowMs);
+          if (!check.allowed) {
+            return check;
+          }
+          this.recordPairClaimFailure(clientKey, txNowMs);
+          return { allowed: true };
+        });
+
+        if (!invalidCodeRate.allowed) {
+          return errorResponse(
+            429,
+            'rate_limited',
+            'Too many failed pairing attempts',
+            undefined,
+            { 'Retry-After': String(invalidCodeRate.retryAfterSeconds) },
+          );
+        }
       }
       return errorResponse(
         400,
@@ -849,16 +893,27 @@ export class LiftlogHubDO implements DurableObject {
     const codeHash = await sha256Hex(code);
     const deviceToken = generateOpaqueToken(32);
     const tokenHash = await sha256Hex(deviceToken);
-    const nowIso = new Date(nowMs).toISOString();
 
     type ClaimOutcome =
       | { kind: 'ok'; latestSeq: number; replacedExistingClient: boolean }
+      | { kind: 'rate_limited'; retryAfterSeconds: number }
       | { kind: 'invalid' }
       | { kind: 'used' }
       | { kind: 'expired' }
       | { kind: 'hub_conflict' };
 
     const outcome = this.ctx.storage.transactionSync<ClaimOutcome>(() => {
+      const txNowMs = this.now();
+      const txNowIso = new Date(txNowMs).toISOString();
+
+      const txRateCheck = this.checkPairClaimRateLimit(txNowMs);
+      if (!txRateCheck.allowed) {
+        return {
+          kind: 'rate_limited',
+          retryAfterSeconds: txRateCheck.retryAfterSeconds,
+        };
+      }
+
       const codeRows = this.sql
         .exec(
           `SELECT code_hash, created_by, label, expires_at, claimed_at, claimed_by
@@ -870,18 +925,18 @@ export class LiftlogHubDO implements DurableObject {
 
       const codeRow = codeRows[0];
       if (!codeRow) {
-        this.recordPairClaimFailure(clientKey, nowMs);
+        this.recordPairClaimFailure(clientKey, txNowMs);
         return { kind: 'invalid' };
       }
 
       if (codeRow.claimed_at !== null) {
-        this.recordPairClaimFailure(clientKey, nowMs);
+        this.recordPairClaimFailure(clientKey, txNowMs);
         return { kind: 'used' };
       }
 
       const expiresMs = Date.parse(codeRow.expires_at);
-      if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-        this.recordPairClaimFailure(clientKey, nowMs);
+      if (!Number.isFinite(expiresMs) || expiresMs <= txNowMs) {
+        this.recordPairClaimFailure(clientKey, txNowMs);
         return { kind: 'expired' };
       }
 
@@ -897,17 +952,20 @@ export class LiftlogHubDO implements DurableObject {
         return { kind: 'hub_conflict' };
       }
 
-      const claimCursor = this.sql.exec(
-        `UPDATE pairing_codes
-         SET claimed_at = ?, claimed_by = ?
-         WHERE code_hash = ? AND claimed_at IS NULL`,
-        nowIso,
-        deviceId,
-        codeHash,
-      );
+      const claimedRows = this.sql
+        .exec(
+          `UPDATE pairing_codes
+           SET claimed_at = ?, claimed_by = ?
+           WHERE code_hash = ? AND claimed_at IS NULL
+           RETURNING code_hash`,
+          txNowIso,
+          deviceId,
+          codeHash,
+        )
+        .toArray();
 
-      if (claimCursor.rowsWritten !== 1) {
-        this.recordPairClaimFailure(clientKey, nowMs);
+      if (claimedRows.length !== 1) {
+        this.recordPairClaimFailure(clientKey, txNowMs);
         return { kind: 'used' };
       }
 
@@ -918,7 +976,12 @@ export class LiftlogHubDO implements DurableObject {
            WHERE device_id = ?`,
           label,
           tokenHash,
-          nowIso,
+          txNowIso,
+          deviceId,
+        );
+        this.sql.exec(
+          `UPDATE ws_tickets SET used_at = ? WHERE device_id = ? AND used_at IS NULL`,
+          txNowIso,
           deviceId,
         );
       } else {
@@ -928,8 +991,8 @@ export class LiftlogHubDO implements DurableObject {
           deviceId,
           label,
           tokenHash,
-          nowIso,
-          nowIso,
+          txNowIso,
+          txNowIso,
         );
       }
 
@@ -939,6 +1002,16 @@ export class LiftlogHubDO implements DurableObject {
         replacedExistingClient: Boolean(existingDevice),
       };
     });
+
+    if (outcome.kind === 'rate_limited') {
+      return errorResponse(
+        429,
+        'rate_limited',
+        'Too many failed pairing attempts',
+        undefined,
+        { 'Retry-After': String(outcome.retryAfterSeconds) },
+      );
+    }
 
     if (outcome.kind === 'invalid') {
       return errorResponse(401, 'invalid_pairing_code', 'Invalid pairing code');
@@ -1125,13 +1198,38 @@ export class LiftlogHubDO implements DurableObject {
       }
     }
 
-    const nowIso = this.nowIso();
-    const acks: SyncPushAckEvent[] = [];
-    let acceptedCount = 0;
-    let duplicateCount = 0;
-    let latestSeq = 0;
+    type PushOutcome =
+      | { kind: 'revoked' }
+      | {
+          kind: 'ok';
+          acceptedCount: number;
+          duplicateCount: number;
+          latestSeq: number;
+          acks: SyncPushAckEvent[];
+        };
 
-    this.ctx.storage.transactionSync(() => {
+    const pushOutcome = this.ctx.storage.transactionSync<PushOutcome>(() => {
+      const deviceRows = this.sql
+        .exec(
+          `SELECT revoked_at, token_hash FROM devices WHERE device_id = ?`,
+          auth.device.device_id,
+        )
+        .toArray() as Array<{ revoked_at: string | null; token_hash: string }>;
+
+      const currentDevice = deviceRows[0];
+      if (
+        !currentDevice ||
+        currentDevice.revoked_at !== null ||
+        currentDevice.token_hash !== auth.tokenHash
+      ) {
+        return { kind: 'revoked' };
+      }
+
+      const nowIso = this.nowIso();
+      const acks: SyncPushAckEvent[] = [];
+      let acceptedCount = 0;
+      let duplicateCount = 0;
+
       for (const event of parsed.data.events) {
         const existingRows = this.sql
           .exec(
@@ -1189,19 +1287,33 @@ export class LiftlogHubDO implements DurableObject {
         });
       }
 
-      latestSeq = this.getLatestSeq();
+      return {
+        kind: 'ok',
+        acceptedCount,
+        duplicateCount,
+        latestSeq: this.getLatestSeq(),
+        acks,
+      };
     });
 
-    if (acceptedCount > 0) {
-      this.broadcastSyncAvailable(latestSeq, auth.device.device_id);
+    if (pushOutcome.kind === 'revoked') {
+      return errorResponse(
+        401,
+        'unauthorized',
+        'Device token is invalid or revoked',
+      );
+    }
+
+    if (pushOutcome.acceptedCount > 0) {
+      this.broadcastSyncAvailable(pushOutcome.latestSeq, auth.device.device_id);
     }
 
     return jsonResponse(
       {
-        acceptedCount,
-        duplicateCount,
-        latestSeq,
-        events: acks,
+        acceptedCount: pushOutcome.acceptedCount,
+        duplicateCount: pushOutcome.duplicateCount,
+        latestSeq: pushOutcome.latestSeq,
+        events: pushOutcome.acks,
       },
       200,
     );
@@ -1384,13 +1496,18 @@ export class LiftlogHubDO implements DurableObject {
         };
       }
 
-      const updateCursor = this.sql.exec(
-        `UPDATE ws_tickets SET used_at = ? WHERE ticket_hash = ? AND used_at IS NULL`,
-        nowIso,
-        ticketHash,
-      );
+      const updatedRows = this.sql
+        .exec(
+          `UPDATE ws_tickets
+           SET used_at = ?
+           WHERE ticket_hash = ? AND used_at IS NULL
+           RETURNING ticket_hash`,
+          nowIso,
+          ticketHash,
+        )
+        .toArray();
 
-      if (updateCursor.rowsWritten !== 1) {
+      if (updatedRows.length !== 1) {
         return {
           ok: false,
           code: 'ws_ticket_used',

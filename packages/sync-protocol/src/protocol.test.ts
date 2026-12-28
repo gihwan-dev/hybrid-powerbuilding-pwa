@@ -86,16 +86,28 @@ describe('secret payload guard', () => {
     expect(() => assertNoSecretKeysInPayload(null)).not.toThrow();
   });
 
-  it('rejects forbidden secret keys at top level and nested paths', () => {
+  it('rejects forbidden secret keys at top level, nested paths, plurals, and concatenated names', () => {
     const badPayloads = [
       { token: 'abc' },
+      { tokens: ['abc'] },
       { deviceToken: 'abc' },
+      { devicetoken: 'abc' },
+      { accesstoken: 'abc' },
+      { refreshtoken: 'abc' },
+      { authtoken: 'abc' },
+      { bootstrapsecret: 'abc' },
       { pat: 'abc' },
       { nested: { githubPat: 'abc' } },
       { nested: { github_pat: 'abc' } },
       { items: [{ apiKey: 'abc' }] },
+      { items: [{ apiKeys: ['abc'] }] },
+      { items: [{ api_keys: ['abc'] }] },
+      { keys: { privateKeys: ['abc'], accessKeys: ['abc'] } },
       { config: { bootstrap_secret: 'abc' } },
+      { config: { secrets: ['abc'] } },
       { auth: { password: 'abc' } },
+      { auth: { passwords: ['abc'] } },
+      { session: { cookies: ['sid=1'] } },
       { headers: { Authorization: 'something' } },
     ];
 
@@ -106,22 +118,27 @@ describe('secret payload guard', () => {
     }
   });
 
-  it('rejects secret token prefixes in string values without echoing the secret', () => {
+  it('rejects embedded Bearer tokens and secret prefixes in prose without echoing the secret', () => {
     const fakePat = 'github_pat_11ABCDEF0123456789_secretValue999';
-    const payload = {
-      note: `Accidentally pasted ${fakePat}`,
-    };
+    const fakeBearer = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_payload';
 
-    let thrown: unknown;
-    try {
-      assertNoSecretKeysInPayload(payload);
-    } catch (err) {
-      thrown = err;
+    for (const [text, secret] of [
+      [`Accidentally pasted ${fakePat}`, fakePat],
+      [`Failed request with Bearer ${fakeBearer} on retry`, fakeBearer],
+    ] as const) {
+      const payload = { note: text };
+
+      let thrown: unknown;
+      try {
+        assertNoSecretKeysInPayload(payload);
+      } catch (err) {
+        thrown = err;
+      }
+
+      expect(thrown).toBeInstanceOf(SecretPayloadError);
+      expect((thrown as Error).message).not.toContain(secret);
+      expect((thrown as Error).message).toContain('payload.note');
     }
-
-    expect(thrown).toBeInstanceOf(SecretPayloadError);
-    expect((thrown as Error).message).not.toContain(fakePat);
-    expect((thrown as Error).message).toContain('payload.note');
   });
 
   it('blocks secret keys and github_pat_ values inside SyncEventInputSchema', () => {

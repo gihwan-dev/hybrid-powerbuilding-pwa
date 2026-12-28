@@ -18,21 +18,35 @@ export class SecretPayloadError extends Error {
 
 const FORBIDDEN_KEY_WORDS = new Set([
   'token',
+  'tokens',
   'pat',
   'secret',
+  'secrets',
   'password',
+  'passwords',
   'passwd',
   'apikey',
+  'apikeys',
   'authorization',
   'privatekey',
+  'privatekeys',
   'bearer',
   'cookie',
+  'cookies',
+  'devicetoken',
+  'accesstoken',
+  'refreshtoken',
+  'authtoken',
+  'bootstrapsecret',
 ]);
 
 const FORBIDDEN_KEY_PHRASES: ReadonlyArray<readonly [string, string]> = [
   ['api', 'key'],
+  ['api', 'keys'],
   ['private', 'key'],
+  ['private', 'keys'],
   ['access', 'key'],
+  ['access', 'keys'],
   ['auth', 'header'],
 ];
 
@@ -58,7 +72,7 @@ const SECRET_VALUE_PATTERNS: ReadonlyArray<{
   },
   {
     label: 'Bearer authorization header value',
-    regex: /^\s*Bearer\s+[A-Za-z0-9._~+/=-]{16,}\s*$/i,
+    regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
   },
   {
     label: 'PEM private key block',

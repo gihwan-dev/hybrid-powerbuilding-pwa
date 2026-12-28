@@ -22,6 +22,7 @@ import {
 } from './hub-do';
 import relayWorker from './index';
 import {
+  MockWebSocket,
   createRelayTestHarness,
   type RelayTestHarness,
 } from './test-helpers/mock-do';
@@ -123,6 +124,13 @@ describe('health and CORS handling', () => {
 
     const notFound = await sendRequest(harness, '/unknown', { method: 'GET' });
     expect(notFound.status).toBe(404);
+    expect(res.headers.get('Vary')).toContain('Origin');
+
+    const preflightNoOrigin = await sendRequest(harness, '/sync/pull', {
+      method: 'OPTIONS',
+    });
+    expect(preflightNoOrigin.status).toBe(204);
+    expect(preflightNoOrigin.headers.get('Vary')).toContain('Origin');
   });
 
   it('handles CORS preflight and response headers for allowed vs disallowed origins', async () => {
@@ -213,7 +221,7 @@ describe('hub bootstrap', () => {
     expect(row.token_hash).not.toBe(data.deviceToken);
   });
 
-  it('rotates hub token on re-bootstrap and closes old hub WebSockets', async () => {
+  it('rotates hub token on re-bootstrap, closes old hub WebSockets, and invalidates unused WS tickets', async () => {
     const harness = createRelayTestHarness();
     const first = HubBootstrapResponseSchema.parse(
       await (await bootstrapHub(harness)).json(),
@@ -224,12 +232,31 @@ describe('hub bootstrap', () => {
       first.deviceToken,
     );
 
+    const preRotationTicketRes = await sendRequest(harness, '/ws/ticket', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${first.deviceToken}` },
+    });
+    expect(preRotationTicketRes.status).toBe(200);
+    const preRotationTicket = WsTicketResponseSchema.parse(
+      await preRotationTicketRes.json(),
+    );
+
     const second = HubBootstrapResponseSchema.parse(
       await (await bootstrapHub(harness)).json(),
     );
     expect(second.deviceToken).not.toBe(first.deviceToken);
     expect(oldHubSocket.closed).toBe(true);
     expect(oldHubSocket.closeCode).toBe(WS_CLOSE_CODE_TOKEN_ROTATED);
+
+    const staleTicketUpgrade = await sendRequest(
+      harness,
+      `/ws?ticket=${encodeURIComponent(preRotationTicket.ticket)}`,
+      {
+        method: 'GET',
+        headers: { Upgrade: 'websocket' },
+      },
+    );
+    expect(staleTicketUpgrade.status).toBe(401);
 
     const oldTokenCheck = await sendRequest(harness, '/devices', {
       method: 'GET',
@@ -397,6 +424,86 @@ describe('pairing flow and brute-force protection', () => {
       }),
     });
     expect(unblocked.status).toBe(200);
+  });
+
+  it('enforces the 10-failure rate limit atomically under a concurrent burst of 20 /pair/claim requests', async () => {
+    const harness = createRelayTestHarness();
+    await bootstrapHub(harness);
+
+    const responses = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        sendRequest(harness, '/pair/claim', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: 'AAAAAA',
+            deviceId: `burst-attacker-${i}`,
+            label: 'Burst Attacker',
+          }),
+        }),
+      ),
+    );
+
+    const statuses = responses.map((res) => res.status);
+    const unauthorizedCount = statuses.filter((s) => s === 401).length;
+    const rateLimitedCount = statuses.filter((s) => s === 429).length;
+
+    expect(unauthorizedCount).toBeLessThanOrEqual(
+      PAIR_CLAIM_RATE_LIMIT_MAX_FAILURES,
+    );
+    expect(unauthorizedCount).toBe(PAIR_CLAIM_RATE_LIMIT_MAX_FAILURES);
+    expect(rateLimitedCount).toBe(20 - PAIR_CLAIM_RATE_LIMIT_MAX_FAILURES);
+    for (const res of responses) {
+      if (res.status === 429) {
+        expect(Number(res.headers.get('Retry-After'))).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('invalidates unused WS tickets and closes old sockets when re-pairing an existing client deviceId', async () => {
+    const harness = createRelayTestHarness();
+    const hub = HubBootstrapResponseSchema.parse(
+      await (await bootstrapHub(harness)).json(),
+    );
+    const firstClient = await pairClient(
+      harness,
+      hub.deviceToken,
+      'phone-re-pair',
+      'Old Phone Label',
+    );
+
+    const { socket: oldClientSocket } = await connectWebSocket(
+      harness,
+      firstClient.deviceToken,
+    );
+    const preRepairTicketRes = await sendRequest(harness, '/ws/ticket', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${firstClient.deviceToken}` },
+    });
+    expect(preRepairTicketRes.status).toBe(200);
+    const preRepairTicket = WsTicketResponseSchema.parse(
+      await preRepairTicketRes.json(),
+    );
+
+    const secondClient = await pairClient(
+      harness,
+      hub.deviceToken,
+      'phone-re-pair',
+      'New Phone Label',
+    );
+    expect(secondClient.deviceToken).not.toBe(firstClient.deviceToken);
+    expect(oldClientSocket.closed).toBe(true);
+    expect(oldClientSocket.closeCode).toBe(WS_CLOSE_CODE_TOKEN_ROTATED);
+
+    const staleTicketUpgrade = await sendRequest(
+      harness,
+      `/ws?ticket=${encodeURIComponent(preRepairTicket.ticket)}`,
+      {
+        method: 'GET',
+        headers: { Upgrade: 'websocket' },
+      },
+    );
+    expect(staleTicketUpgrade.status).toBe(401);
   });
 });
 
@@ -819,6 +926,89 @@ describe('sync push, pull, ownership, idempotency, and limits', () => {
     });
     expect(oversizedPush.status).toBe(413);
   });
+
+  it('rejects /sync/push with 401 when the device is revoked mid-request body stream', async () => {
+    const harness = createRelayTestHarness();
+    const hub = HubBootstrapResponseSchema.parse(
+      await (await bootstrapHub(harness)).json(),
+    );
+    const client = await pairClient(
+      harness,
+      hub.deviceToken,
+      'phone-race',
+      'Race Phone',
+    );
+    const { socket: hubWs } = await connectWebSocket(harness, hub.deviceToken);
+
+    const payloadBytes = new TextEncoder().encode(
+      JSON.stringify({
+        events: [
+          {
+            eventId: 'evt-midstream-01',
+            entityType: 'workout_session',
+            entityKey: '2026-12-28:upper',
+            payload: { sets: 8 },
+            clientUpdatedAt: '2026-12-28T09:20:00.000Z',
+          },
+        ],
+      }),
+    );
+
+    const splitIndex = Math.floor(payloadBytes.length / 2);
+    let step = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (step === 0) {
+          step = 1;
+          controller.enqueue(payloadBytes.slice(0, splitIndex));
+          return;
+        }
+        if (step === 1) {
+          step = 2;
+          const revokeRes = await sendRequest(harness, '/devices/revoke', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${hub.deviceToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ deviceId: 'phone-race' }),
+          });
+          expect(revokeRes.status).toBe(200);
+          controller.enqueue(payloadBytes.slice(splitIndex));
+          controller.close();
+        }
+      },
+    });
+
+    const pushRequest = new Request(`${BASE_URL}/sync/push`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${client.deviceToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: stream,
+      // @ts-expect-error Node/Undici requires duplex: 'half' for ReadableStream request bodies.
+      duplex: 'half',
+    });
+
+    const pushRes = await relayWorker.fetch!(
+      pushRequest,
+      harness.env,
+      {} as ExecutionContext,
+    );
+    expect(pushRes.status).toBe(401);
+
+    const pullRes = SyncPullResponseSchema.parse(
+      await (
+        await sendRequest(harness, '/sync/pull?after=0', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${hub.deviceToken}` },
+        })
+      ).json(),
+    );
+    expect(pullRes.events).toHaveLength(0);
+    expect(hubWs.sentMessages).toHaveLength(0);
+  });
 });
 
 describe('WebSocket tickets, hibernation ping/pong, and sync_available broadcast', () => {
@@ -1014,5 +1204,32 @@ describe('WebSocket tickets, hibernation ping/pong, and sync_available broadcast
     });
     expect(hubWs.sentMessages).toHaveLength(1);
     expect(wsB.sentMessages).toHaveLength(1);
+  });
+
+  it('guards non-sendable RFC 6455 close codes in webSocketClose', () => {
+    const harness = createRelayTestHarness();
+
+    for (const forbiddenCode of [1005, 1006, 1015]) {
+      const ws = new MockWebSocket();
+      harness.hub.webSocketClose(
+        ws as unknown as WebSocket,
+        forbiddenCode,
+        'internal',
+        false,
+      );
+      expect(ws.closed).toBe(true);
+      expect(ws.closeCode).toBe(1000);
+    }
+
+    const customWs = new MockWebSocket();
+    harness.hub.webSocketClose(
+      customWs as unknown as WebSocket,
+      4001,
+      'revoked',
+      true,
+    );
+    expect(customWs.closed).toBe(true);
+    expect(customWs.closeCode).toBe(4001);
+    expect(customWs.closeReason).toBe('revoked');
   });
 });
