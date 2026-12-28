@@ -13,6 +13,12 @@ import { useToastStore } from '../../../components/ui';
 import { useHubDetectionStore } from '../../../services/hub-local-client';
 import { relaySyncManager } from '../../../services/relay-sync-manager';
 import { useWorkoutStore } from '../../../store/workout-store';
+import {
+  buildPairingLink,
+  copyTextToClipboard,
+  DEFAULT_PUBLIC_APP_URL,
+  HubView,
+} from '../HubView';
 
 function mockMatchMedia(desktop: boolean) {
   Object.defineProperty(window, 'matchMedia', {
@@ -149,6 +155,12 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
     let syncNowCount = 0;
     let savedConfigPayload: Record<string, unknown> | null = null;
     let triggerRunCalled = false;
+    const initialApiCalls = {
+      status: 0,
+      aiConfig: 0,
+      aiRuns: 0,
+      devices: 0,
+    };
 
     const providersWithSneakyClaude = [
       {
@@ -204,6 +216,7 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       }
 
       if (url.pathname === '/api/status' && method === 'GET') {
+        initialApiCalls.status += 1;
         return new Response(
           JSON.stringify({
             relayUrl: 'https://relay.example.workers.dev',
@@ -251,6 +264,7 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       }
 
       if (url.pathname === '/api/devices' && method === 'GET') {
+        initialApiCalls.devices += 1;
         return new Response(JSON.stringify({ devices: devicesState }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -275,6 +289,7 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       }
 
       if (url.pathname === '/api/ai/config' && method === 'GET') {
+        initialApiCalls.aiConfig += 1;
         return new Response(
           JSON.stringify({
             config: aiConfigState,
@@ -329,6 +344,7 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       }
 
       if (url.pathname === '/api/ai/runs' && method === 'GET') {
+        initialApiCalls.aiRuns += 1;
         return new Response(JSON.stringify({ runs: runsState }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -353,6 +369,13 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       expect(within(statusCard).getByText('42건')).toBeInTheDocument();
     });
     expect(within(statusCard).getByText('연결됨')).toBeInTheDocument();
+    // M4: initial load invokes each of the 4 Hub endpoints exactly once (no duplicate refetch)
+    expect(initialApiCalls).toEqual({
+      status: 1,
+      aiConfig: 1,
+      aiRuns: 1,
+      devices: 1,
+    });
 
     fireEvent.click(
       within(statusCard).getByRole('button', { name: '지금 동기화' }),
@@ -361,7 +384,17 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       expect(syncNowCount).toBe(1);
     });
 
-    // 2. Pairing Card: issue 6-digit code & show copy buttons
+    // 2. Pairing Card: issue 6-digit code, display Relay URL, and offer 3 copy actions
+    const copiedTexts: string[] = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          copiedTexts.push(text);
+        }),
+      },
+    });
+
     const pairingCard = screen.getByRole('region', { name: '모바일 기기 페어링' });
     fireEvent.click(
       within(pairingCard).getByRole('button', { name: '6자리 코드 발급' }),
@@ -369,12 +402,34 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('hub-pairing-code')).toHaveTextContent('KL78MN');
     });
+    expect(screen.getByTestId('hub-pairing-relay-url')).toHaveTextContent(
+      'https://relay.example.workers.dev',
+    );
     expect(
       within(pairingCard).getByRole('button', { name: '코드 복사' }),
     ).toBeInTheDocument();
     expect(
+      within(pairingCard).getByRole('button', { name: 'Relay 주소 복사' }),
+    ).toBeInTheDocument();
+    expect(
       within(pairingCard).getByRole('button', { name: '페어링 링크 복사' }),
     ).toBeInTheDocument();
+
+    fireEvent.click(
+      within(pairingCard).getByRole('button', { name: 'Relay 주소 복사' }),
+    );
+    fireEvent.click(
+      within(pairingCard).getByRole('button', { name: '페어링 링크 복사' }),
+    );
+    await waitFor(() => {
+      expect(copiedTexts).toHaveLength(2);
+    });
+    expect(copiedTexts[0]).toBe('https://relay.example.workers.dev');
+    // H1: pairing link generated from loopback localhost uses public HTTPS app URL, never loopback
+    expect(copiedTexts[1]).toMatch(/^https:\/\//);
+    expect(copiedTexts[1]).not.toContain('localhost');
+    expect(copiedTexts[1]).not.toContain('127.0.0.1');
+    expect(copiedTexts[1]).toContain('code=KL78MN');
 
     // 3. Devices Card: list & 2-step revoke
     const devicesCard = screen.getByRole('region', { name: '연결된 기기 목록' });
@@ -430,5 +485,154 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
     ).toBeInTheDocument();
 
     assertCleanCopyAndStyling(container);
+  });
+
+  it('H1 & L3: buildPairingLink avoids loopback URLs and clipboard handles execCommand fallback and failure notice', async () => {
+    // H1: 127.0.0.1 and localhost always resolve to public HTTPS app URL
+    const fromLoopbackIp = buildPairingLink(
+      'https://relay.example.workers.dev',
+      'AB23CD',
+      {
+        location: {
+          origin: 'http://127.0.0.1:4318',
+          hostname: '127.0.0.1',
+          pathname: '/',
+        },
+      },
+    );
+    expect(fromLoopbackIp).toBe(
+      `${DEFAULT_PUBLIC_APP_URL}#pair?relay=${encodeURIComponent('https://relay.example.workers.dev')}&code=AB23CD`,
+    );
+    expect(fromLoopbackIp).not.toContain('127.0.0.1');
+
+    const withCustomPublicUrl = buildPairingLink(
+      'https://relay.example.workers.dev',
+      'AB23CD',
+      {
+        location: {
+          origin: 'http://localhost:4318',
+          hostname: 'localhost',
+          pathname: '/',
+        },
+        publicAppUrl: 'https://liftlog.example.app/',
+      },
+    );
+    expect(withCustomPublicUrl).toBe(
+      `https://liftlog.example.app/#pair?relay=${encodeURIComponent('https://relay.example.workers.dev')}&code=AB23CD`,
+    );
+
+    // L3: execCommand fallback succeeds when navigator.clipboard fails
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new Error('denied')),
+      },
+    });
+    const execCommandMock = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommandMock,
+    });
+    expect(await copyTextToClipboard('AB23CD')).toBe(true);
+    expect(execCommandMock).toHaveBeenCalledWith('copy');
+
+    // L3: when both clipboard API and execCommand fail, HubView displays error notice
+    execCommandMock.mockReturnValue(false);
+    expect(await copyTextToClipboard('AB23CD')).toBe(false);
+
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/api/status') {
+        return new Response(
+          JSON.stringify({
+            relayUrl: 'https://relay.example.workers.dev',
+            relayConnected: true,
+            relayState: 'connected',
+            relayAuthError: null,
+            lastSyncAt: null,
+            lastSyncError: null,
+            lastPulledSeq: 0,
+            hubDeviceId: 'hub-primary',
+            aiConfig: {
+              provider: 'agy',
+              model: null,
+              customCommand: null,
+              autoAiEnabled: true,
+              debounceMs: 15000,
+            },
+            availableProviders: [],
+            activeAiRun: null,
+            lastAiRun: null,
+            pendingOutboundCount: 0,
+            totalSyncEvents: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/ai/config') {
+        return new Response(
+          JSON.stringify({
+            config: {
+              provider: 'agy',
+              model: null,
+              customCommand: null,
+              autoAiEnabled: true,
+              debounceMs: 15000,
+            },
+            availableProviders: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/ai/runs') {
+        return new Response(JSON.stringify({ runs: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.pathname === '/api/devices') {
+        return new Response(JSON.stringify({ devices: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.pathname === '/api/pairing/create') {
+        return new Response(
+          JSON.stringify({
+            code: 'ZX98CV',
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            relayUrl: 'https://relay.example.workers.dev',
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    render(<HubView onOpenSettings={() => undefined} />);
+    const pairingCard = await screen.findByRole('region', {
+      name: '모바일 기기 페어링',
+    });
+    fireEvent.click(
+      within(pairingCard).getByRole('button', { name: '6자리 코드 발급' }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('hub-pairing-code')).toHaveTextContent('ZX98CV');
+    });
+
+    fireEvent.click(
+      within(pairingCard).getByRole('button', { name: '코드 복사' }),
+    );
+    await waitFor(() => {
+      expect(
+        within(pairingCard).getByText(
+          '자동 복사에 실패했어요. 위의 6자리 코드를 직접 선택해 복사해 주세요.',
+        ),
+      ).toBeInTheDocument();
+    });
   });
 });

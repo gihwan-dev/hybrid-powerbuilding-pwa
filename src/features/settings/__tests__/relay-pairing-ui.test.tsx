@@ -18,7 +18,10 @@ import {
   relaySyncManager,
   useRelaySyncUiStore,
 } from '../../../services/relay-sync-manager';
-import { loadRelaySyncConfig } from '../../../services/relay-sync-storage';
+import {
+  loadRelaySyncConfig,
+  saveRelaySyncConfig,
+} from '../../../services/relay-sync-storage';
 import { useWorkoutStore } from '../../../store/workout-store';
 import { SettingsDrawer } from '../SettingsDrawer';
 
@@ -136,8 +139,9 @@ describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
     fireEvent.change(urlInput, {
       target: { value: 'https://relay.example.workers.dev' },
     });
+    // L2: formatted code with spaces and multiple hyphens is not truncated
     fireEvent.change(codeInput, {
-      target: { value: 'ab 23-cd' },
+      target: { value: 'ab - 23 - cd' },
     });
 
     expect(codeInput).toHaveValue('AB23CD');
@@ -201,6 +205,12 @@ describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
     expect(within(relaySection).getByLabelText('6자리 페어링 코드')).toHaveValue(
       'XY78ZW',
     );
+    // M3: external pairing link confirmation notice displayed
+    expect(
+      within(relaySection).getByText(
+        '외부 페어링 링크에서 입력된 주소예요. 본인의 Relay 도메인이 맞는지 확인한 뒤 연결해 주세요.',
+      ),
+    ).toBeInTheDocument();
 
     // Pairing params stripped immediately from URL
     expect(window.location.hash).toBe('');
@@ -211,6 +221,60 @@ describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
       String(call[0]).includes('/pair/claim'),
     );
     expect(claimedAutomatically).toBe(false);
+
+    assertCleanCopyAndStyling(document.body);
+  });
+
+  it('M3: strips invalid pairing params from URL and guards already-paired devices from link overwrite', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('Not Found', { status: 404 }),
+    );
+
+    // 1. Invalid pairing link parameters are stripped even when parse fails
+    window.history.replaceState(
+      null,
+      '',
+      '/#pair?relay=http%3A%2F%2Fevil.example.com&code=',
+    );
+    render(<App />);
+    await waitFor(() => {
+      expect(window.location.hash).toBe('');
+      expect(window.location.search).toBe('');
+    });
+    cleanup();
+
+    // 2. Already paired device opening a pairing link must NOT overwrite current config
+    saveRelaySyncConfig({
+      relayUrl: 'https://my-hub.example.workers.dev',
+      deviceId: 'dev_existing_001',
+      deviceToken: 'tok_existing_device_1234567890',
+      deviceName: '기존 스마트폰',
+      pairedAt: '2026-12-28T08:00:00.000Z',
+      enabled: true,
+    });
+    useRelaySyncUiStore.getState().syncFromStorage();
+
+    window.history.replaceState(
+      null,
+      '',
+      '/#pair?relay=https%3A%2F%2Fother.example.workers.dev&code=AB23CD',
+    );
+
+    render(<App />);
+    const dialog = await screen.findByRole('dialog', {
+      name: '설정 및 데이터 관리',
+    });
+    const relaySection = within(dialog).getByLabelText('허브 연결 설정');
+
+    expect(
+      within(relaySection).getByText(
+        '이미 다른 허브에 연결되어 있어요. 새 링크로 바꾸려면 먼저 연결을 해제해 주세요.',
+      ),
+    ).toBeInTheDocument();
+    expect(loadRelaySyncConfig().relayUrl).toBe(
+      'https://my-hub.example.workers.dev',
+    );
+    expect(window.location.hash).toBe('');
 
     assertCleanCopyAndStyling(document.body);
   });

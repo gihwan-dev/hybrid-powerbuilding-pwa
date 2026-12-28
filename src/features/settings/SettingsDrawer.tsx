@@ -30,6 +30,7 @@ import {
 } from '../../services/relay-sync-manager';
 import {
   inferDefaultDeviceName,
+  isRelaySyncConfigured,
   loadRelaySyncConfig,
   validateRelayUrl,
 } from '../../services/relay-sync-storage';
@@ -156,6 +157,8 @@ export function SettingsDrawer({
     () => loadRelaySyncConfig().deviceName || inferDefaultDeviceName(),
   );
   const [isPairingSubmitting, setIsPairingSubmitting] = useState(false);
+  const [fromExternalPairingLink, setFromExternalPairingLink] = useState(false);
+  const [alreadyPairedLinkNotice, setAlreadyPairedLinkNotice] = useState(false);
   const [relayFeedback, setRelayFeedback] = useState<{
     tone: 'success' | 'error';
     text: string;
@@ -177,38 +180,53 @@ export function SettingsDrawer({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setConfirmLiveReset(false);
-      setBackupFeedback(null);
-      setSyncFeedback(null);
-      setRelayFeedback(null);
-      useRelaySyncUiStore.getState().syncFromStorage();
-      const loadedRelay = loadRelaySyncConfig();
-      setRelayUrlDraft((prev) =>
-        pendingPairingPrefill?.relayUrl ?? (loadedRelay.relayUrl || prev),
+    if (!open) {
+      setFromExternalPairingLink(false);
+      setAlreadyPairedLinkNotice(false);
+      return;
+    }
+
+    setConfirmLiveReset(false);
+    setBackupFeedback(null);
+    setSyncFeedback(null);
+    setRelayFeedback(null);
+    useRelaySyncUiStore.getState().syncFromStorage();
+    const loadedRelay = loadRelaySyncConfig();
+    setDeviceNameDraft(loadedRelay.deviceName || inferDefaultDeviceName());
+    setRelayUrlDraft((prev) => loadedRelay.relayUrl || prev);
+
+    const loaded = loadGitHubSyncConfig();
+    setSyncDraft(loaded);
+    setIsSyncSaved(isGitHubSyncConfigured(loaded));
+    if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
+      void otaUpdater.refreshCurrentVersion();
+    }
+  }, [open, otaIsNative, otaNativeVersion, otaNativeVersionError]);
+
+  useEffect(() => {
+    if (!open || !pendingPairingPrefill) return;
+    const loadedRelay = loadRelaySyncConfig();
+    const currentlyPaired = isRelaySyncConfigured(loadedRelay);
+
+    if (currentlyPaired) {
+      // Protect existing hub connection from being silently overwritten by an external link
+      setAlreadyPairedLinkNotice(true);
+      setFromExternalPairingLink(false);
+      setRelayUrlDraft(loadedRelay.relayUrl);
+    } else {
+      setAlreadyPairedLinkNotice(false);
+      setFromExternalPairingLink(
+        Boolean(pendingPairingPrefill.fromExternalLink ?? true),
       );
-      setDeviceNameDraft(loadedRelay.deviceName || inferDefaultDeviceName());
-      if (pendingPairingPrefill?.code) {
+      if (pendingPairingPrefill.relayUrl) {
+        setRelayUrlDraft(pendingPairingPrefill.relayUrl);
+      }
+      if (pendingPairingPrefill.code) {
         setPairingCodeDraft(pendingPairingPrefill.code);
       }
-      if (pendingPairingPrefill) {
-        setPendingPairingPrefill(null);
-      }
-      const loaded = loadGitHubSyncConfig();
-      setSyncDraft(loaded);
-      setIsSyncSaved(isGitHubSyncConfigured(loaded));
-      if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
-        void otaUpdater.refreshCurrentVersion();
-      }
     }
-  }, [
-    open,
-    otaIsNative,
-    otaNativeVersion,
-    otaNativeVersionError,
-    pendingPairingPrefill,
-    setPendingPairingPrefill,
-  ]);
+    setPendingPairingPrefill(null);
+  }, [open, pendingPairingPrefill, setPendingPairingPrefill]);
 
   const hasLiveLogs =
     !isDemoMode &&
@@ -361,12 +379,19 @@ export function SettingsDrawer({
       if (result.ok) {
         setPairingCodeDraft('');
         setRelayUrlDraft(urlCheck.url);
+        setFromExternalPairingLink(false);
+        setAlreadyPairedLinkNotice(false);
         setRelayFeedback({
           tone: 'success',
           text: '데스크톱 허브와 연결하고 기존 기록 동기화를 마쳤어요.',
         });
         showToast('허브와 연결했어요');
       } else {
+        if (result.paired) {
+          setPairingCodeDraft('');
+          setRelayUrlDraft(urlCheck.url);
+          setFromExternalPairingLink(false);
+        }
         setRelayFeedback({
           tone: 'error',
           text: result.error ?? '허브 연결에 실패했어요. 코드를 다시 확인해 주세요.',
@@ -400,6 +425,8 @@ export function SettingsDrawer({
     triggerTapHaptic();
     relaySyncManager.disconnect();
     setPairingCodeDraft('');
+    setFromExternalPairingLink(false);
+    setAlreadyPairedLinkNotice(false);
     setRelayFeedback({
       tone: 'success',
       text: '허브 연결을 해제하고 기기 토큰을 삭제했어요.',
@@ -891,6 +918,24 @@ export function SettingsDrawer({
             </p>
           ) : null}
 
+          {alreadyPairedLinkNotice ? (
+            <p
+              role="alert"
+              className="rounded-[14px] bg-[#FFF5E6] px-4 py-3 text-[13px] font-semibold leading-relaxed text-[#B45309]"
+            >
+              이미 다른 허브에 연결되어 있어요. 새 링크로 바꾸려면 먼저 연결을 해제해 주세요.
+            </p>
+          ) : null}
+
+          {!isRelayPaired && fromExternalPairingLink ? (
+            <p
+              role="status"
+              className="rounded-[14px] bg-[#FFF5E6] px-4 py-3 text-[13px] font-semibold leading-relaxed text-[#B45309]"
+            >
+              외부 페어링 링크에서 입력된 주소예요. 본인의 Relay 도메인이 맞는지 확인한 뒤 연결해 주세요.
+            </p>
+          ) : null}
+
           {isRelayPaired ? (
             <div className="space-y-3">
               <div className="space-y-1.5 rounded-[16px] bg-[#F2F4F6] px-4 py-3.5 text-[13px]">
@@ -980,7 +1025,7 @@ export function SettingsDrawer({
                     id="relay-pairing-code"
                     type="text"
                     inputMode="text"
-                    maxLength={8}
+                    maxLength={20}
                     value={pairingCodeDraft}
                     onChange={(event) =>
                       setPairingCodeDraft(

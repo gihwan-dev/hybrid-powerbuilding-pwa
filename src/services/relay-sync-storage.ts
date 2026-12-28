@@ -29,6 +29,7 @@ export interface RelaySyncMeta {
 export interface PairingLinkPrefill {
   relayUrl?: string;
   code?: string;
+  fromExternalLink?: boolean;
 }
 
 export const DEFAULT_RELAY_SYNC_CONFIG: RelaySyncConfig = {
@@ -88,6 +89,13 @@ export function validateRelayUrl(rawUrl: string): RelayUrlValidation {
     return {
       ok: false,
       error: 'Relay 주소에는 인증 정보를 포함할 수 없어요.',
+    };
+  }
+
+  if (parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      error: 'Relay 주소에는 쿼리스트링(?)이나 해시(#)를 포함할 수 없어요.',
     };
   }
 
@@ -389,6 +397,32 @@ export function clearPendingRelayEvents(customStorage?: Storage | null): void {
   } catch {
     // Ignore storage removal errors
   }
+}
+
+/**
+ * Detects whether the URL contains any pairing hash or query parameters,
+ * regardless of whether those parameters are valid.
+ */
+export function hasPairingLinkParams(locationLike: {
+  hash?: string;
+  search?: string;
+}): boolean {
+  const rawHash = locationLike.hash ?? '';
+  if (rawHash.startsWith('#pair')) {
+    return true;
+  }
+  const rawSearch = locationLike.search ?? '';
+  if (rawSearch) {
+    const searchParams = new URLSearchParams(rawSearch);
+    if (
+      searchParams.has('pair') ||
+      searchParams.has('relay') ||
+      searchParams.has('code')
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

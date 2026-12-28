@@ -119,25 +119,86 @@ function formatCountdown(remainingSeconds: number): string {
   return `${mins}:${secs} 남음`;
 }
 
-function buildPairingLink(relayUrl: string, code: string): string {
-  const baseOrigin =
-    typeof window !== 'undefined' && window.location
-      ? `${window.location.origin}${window.location.pathname}`
-      : 'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/';
-  const cleanBase = baseOrigin.replace(/#.*$/, '');
-  return `${cleanBase}#pair?relay=${encodeURIComponent(relayUrl)}&code=${encodeURIComponent(code)}`;
+export const DEFAULT_PUBLIC_APP_URL =
+  'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/';
+
+function isLoopbackHostname(hostname: string | undefined): boolean {
+  if (!hostname) return false;
+  const lower = hostname.trim().toLowerCase();
+  return (
+    lower === '127.0.0.1' ||
+    lower === 'localhost' ||
+    lower === '::1' ||
+    lower === '[::1]'
+  );
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
+export function buildPairingLink(
+  relayUrl: string,
+  code: string,
+  options?: {
+    location?: { origin?: string; pathname?: string; hostname?: string };
+    publicAppUrl?: string;
+  },
+): string {
+  const loc =
+    options?.location ??
+    (typeof window !== 'undefined' ? window.location : undefined);
+  const envPublicUrl =
+    options?.publicAppUrl ??
+    (typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_PUBLIC_APP_URL === 'string'
+      ? import.meta.env.VITE_PUBLIC_APP_URL
+      : undefined);
+
+  const fallbackPublicBase =
+    (envPublicUrl?.trim() || DEFAULT_PUBLIC_APP_URL).replace(/#.*$/, '');
+
+  const baseOrigin =
+    loc?.origin && !isLoopbackHostname(loc.hostname)
+      ? `${loc.origin}${loc.pathname ?? '/'}`.replace(/#.*$/, '')
+      : fallbackPublicBase;
+
+  return `${baseOrigin}#pair?relay=${encodeURIComponent(relayUrl)}&code=${encodeURIComponent(code)}`;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
       return true;
     }
   } catch {
-    // Fallback below
+    // Fall through to execCommand fallback
   }
-  return false;
+
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+
+  let textarea: HTMLTextAreaElement | null = null;
+  try {
+    textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok =
+      typeof document.execCommand === 'function' &&
+      document.execCommand('copy');
+    return Boolean(ok);
+  } catch {
+    return false;
+  } finally {
+    if (textarea && textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+  }
 }
 
 export function HubView({ onOpenSettings }: HubViewProps) {
@@ -155,13 +216,16 @@ export function HubView({ onOpenSettings }: HubViewProps) {
   const [modelDraft, setModelDraft] = useState('');
   const [customCmdDraft, setCustomCmdDraft] = useState('');
   const [autoAiDraft, setAutoAiDraft] = useState(true);
-  const [configLoadedOnce, setConfigLoadedOnce] = useState(false);
+  const configLoadedOnceRef = useRef(false);
 
   const [pairingData, setPairingData] = useState<HubPairCreateResponse | null>(
     null,
   );
   const [remainingPairSeconds, setRemainingPairSeconds] = useState(0);
-  const [copiedField, setCopiedField] = useState<'code' | 'link' | null>(null);
+  const [copiedField, setCopiedField] = useState<
+    'code' | 'relay' | 'link' | null
+  >(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -223,9 +287,9 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         setProviders(aiCfgRes.availableProviders);
         setAiRuns(runsRes.runs);
 
-        if (options?.syncConfigForm || !configLoadedOnce) {
+        if (options?.syncConfigForm || !configLoadedOnceRef.current) {
           syncFormFromConfig(aiCfgRes.config);
-          setConfigLoadedOnce(true);
+          configLoadedOnceRef.current = true;
         }
 
         if (devicesOutcome.ok) {
@@ -248,10 +312,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         }
       }
     },
-    [baseUrl, configLoadedOnce, setLiveStatus, syncFormFromConfig],
+    [baseUrl, setLiveStatus, syncFormFromConfig],
   );
 
   useEffect(() => {
+    configLoadedOnceRef.current = false;
     if (detected && baseUrl) {
       void refreshHubData({ syncConfigForm: true });
     }
@@ -331,6 +396,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
       const created = await hubLocalClient.createPairingCode(baseUrl);
       setPairingData(created);
       setCopiedField(null);
+      setCopyError(null);
       showToast('6자리 페어링 코드를 발급했어요');
     } catch (error) {
       const message =
@@ -346,20 +412,47 @@ export function HubView({ onOpenSettings }: HubViewProps) {
 
   const handleCopyPairingCode = async () => {
     if (!pairingData) return;
+    setCopyError(null);
     const ok = await copyTextToClipboard(pairingData.code);
     if (ok) {
       setCopiedField('code');
       showToast('6자리 코드를 복사했어요');
+    } else {
+      const msg =
+        '자동 복사에 실패했어요. 위의 6자리 코드를 직접 선택해 복사해 주세요.';
+      setCopyError(msg);
+      showToast(msg);
+    }
+  };
+
+  const handleCopyRelayUrl = async () => {
+    if (!pairingData) return;
+    setCopyError(null);
+    const ok = await copyTextToClipboard(pairingData.relayUrl);
+    if (ok) {
+      setCopiedField('relay');
+      showToast('Relay 주소를 복사했어요');
+    } else {
+      const msg =
+        '자동 복사에 실패했어요. 위의 Relay 주소를 직접 선택해 복사해 주세요.';
+      setCopyError(msg);
+      showToast(msg);
     }
   };
 
   const handleCopyPairingLink = async () => {
     if (!pairingData) return;
+    setCopyError(null);
     const link = buildPairingLink(pairingData.relayUrl, pairingData.code);
     const ok = await copyTextToClipboard(link);
     if (ok) {
       setCopiedField('link');
       showToast('페어링 링크를 복사했어요');
+    } else {
+      const msg =
+        '자동 복사에 실패했어요. Relay 주소와 6자리 코드를 앱 설정에 직접 입력해 주세요.';
+      setCopyError(msg);
+      showToast(msg);
     }
   };
 
@@ -704,11 +797,23 @@ export function HubView({ onOpenSettings }: HubViewProps) {
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-[12px] bg-white px-3.5 py-2.5 text-left">
+                <p className="text-[11px] font-semibold text-[#6B7684]">
+                  Relay 주소 (Android 앱 설정용)
+                </p>
+                <p
+                  data-testid="hub-pairing-relay-url"
+                  className="mt-0.5 break-all font-mono text-[12px] font-semibold text-[#191F28] select-all"
+                >
+                  {pairingData.relayUrl}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <button
                   type="button"
                   onClick={() => void handleCopyPairingCode()}
-                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-white px-3 text-[14px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.06)] hover:bg-[#F2F4F6] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-white px-3 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.06)] hover:bg-[#F2F4F6] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
                 >
                   {copiedField === 'code' ? (
                     <Check className="h-4 w-4 text-[#027A48]" aria-hidden="true" />
@@ -719,8 +824,20 @@ export function HubView({ onOpenSettings }: HubViewProps) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handleCopyRelayUrl()}
+                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-white px-3 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.06)] hover:bg-[#F2F4F6] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  {copiedField === 'relay' ? (
+                    <Check className="h-4 w-4 text-[#027A48]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>Relay 주소 복사</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleCopyPairingLink()}
-                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#E8F3FF] px-3 text-[14px] font-bold text-[#1B64DA] hover:bg-[#D5E8FF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#E8F3FF] px-3 text-[13px] font-bold text-[#1B64DA] hover:bg-[#D5E8FF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
                 >
                   {copiedField === 'link' ? (
                     <Check className="h-4 w-4 text-[#027A48]" aria-hidden="true" />
@@ -730,6 +847,15 @@ export function HubView({ onOpenSettings }: HubViewProps) {
                   <span>페어링 링크 복사</span>
                 </button>
               </div>
+
+              {copyError ? (
+                <p
+                  role="alert"
+                  className="rounded-[12px] bg-[#FFEBEE] px-3.5 py-2.5 text-left text-[12px] font-semibold text-[#C92A2A]"
+                >
+                  {copyError}
+                </p>
+              ) : null}
             </div>
           ) : null}
 

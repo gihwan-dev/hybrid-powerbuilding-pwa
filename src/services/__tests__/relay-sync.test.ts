@@ -21,6 +21,7 @@ import {
   type RelayWebSocketLike,
 } from '../relay-sync-manager';
 import {
+  isRelaySyncConfigured,
   loadRelaySyncConfig,
   parsePairingLinkParams,
   RELAY_SYNC_CONFIG_KEY,
@@ -157,6 +158,7 @@ const SAMPLE_AI_COACH: AiCoachReport = {
 
 afterEach(() => {
   FakeRelayWebSocket.instances = [];
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -170,6 +172,14 @@ describe('Relay sync storage, URL validation, secret guard, and pairing link par
     expect(validateRelayUrl('https://user:pass@relay.example.com').ok).toBe(false);
     expect(validateRelayUrl('javascript:alert(1)').ok).toBe(false);
     expect(validateRelayUrl('').ok).toBe(false);
+    // L1: reject query strings and hash fragments
+    expect(validateRelayUrl('https://relay.example.workers.dev?foo=1').ok).toBe(
+      false,
+    );
+    expect(validateRelayUrl('https://relay.example.workers.dev#frag').ok).toBe(
+      false,
+    );
+    expect(validateRelayUrl('http://127.0.0.1:8787?debug=1').ok).toBe(false);
   });
 
   it('parses hash and query pairing links safely', () => {
@@ -716,5 +726,510 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
     expect(lastConnectionState).toBe('reauth_required');
     await new Promise((r) => setTimeout(r, 90));
     expect(FakeRelayWebSocket.instances).toHaveLength(2);
+  });
+
+  it('H2: prunes stale pendingEvents when a newer remote event wins so hub snapshot is not rolled back', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    let nowMs = Date.parse('2026-12-28T09:50:00.000Z');
+    let online = true;
+    let nextSeq = 1;
+    const pushedEvents: SyncEventInput[] = [];
+    const remoteEvents: StoredSyncEvent[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_h2_prune_secret_1234567890',
+            latestSeq: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const list = remoteEvents.filter((e) => e.serverSeq > after);
+        const maxSeq = Math.max(
+          nextSeq - 1,
+          remoteEvents.reduce((m, e) => Math.max(m, e.serverSeq), 0),
+        );
+        return new Response(
+          JSON.stringify({ events: list, latestSeq: maxSeq, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as { events: SyncEventInput[] };
+        pushedEvents.push(...body.events);
+        const acks = body.events.map((e) => ({
+          eventId: e.eventId,
+          serverSeq: nextSeq++,
+          duplicate: false,
+        }));
+        return new Response(
+          JSON.stringify({
+            acceptedCount: acks.length,
+            duplicateCount: 0,
+            latestSeq: nextSeq - 1,
+            events: acks,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      nowMs: () => nowMs,
+      isOnline: () => online,
+      onUiPatch: () => {},
+    });
+
+    await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'AB23CD',
+    });
+    pushedEvents.length = 0;
+
+    // Go offline and make a local edit at T=10:00 -> queued in pendingEvents
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    online = false;
+    nowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.setSystemTime(new Date(nowMs));
+    store.getState().saveBodyCheckIn({
+      dateISO: '2026-12-28',
+      bodyCheckIn: { weightKg: 80.0 },
+    });
+    manager.captureLocalChanges();
+    expect(
+      manager
+        .getPendingEvents()
+        .some(
+          (ev) =>
+            ev.entityType === 'body_checkin' && ev.entityKey === '2026-12-28',
+        ),
+    ).toBe(true);
+
+    // Meanwhile another device pushed a newer edit at T=10:05
+    remoteEvents.push({
+      serverSeq: nextSeq++,
+      eventId: 'evt_remote_newer_1005',
+      deviceId: 'other-phone',
+      entityType: 'body_checkin',
+      entityKey: '2026-12-28',
+      payload: {
+        dateISO: '2026-12-28',
+        updatedAt: '2026-12-28T10:05:00.000Z',
+        bodyCheckIn: { weightKg: 79.2 },
+        jointPain: [],
+      },
+      deleted: false,
+      clientUpdatedAt: '2026-12-28T10:05:00.000Z',
+      receivedAt: '2026-12-28T10:05:01.000Z',
+    });
+
+    // Come back online and sync: T=10:05 wins, stale T=10:00 body_checkin must be pruned and NOT pushed
+    online = true;
+    nowMs = Date.parse('2026-12-28T10:06:00.000Z');
+    const syncRes = await manager.syncNow();
+    expect(syncRes.ok).toBe(true);
+    expect(
+      store.getState().bodyCheckInLogs['2026-12-28']?.bodyCheckIn?.weightKg,
+    ).toBe(79.2);
+    expect(
+      pushedEvents.some(
+        (ev) =>
+          ev.entityType === 'body_checkin' && ev.entityKey === '2026-12-28',
+      ),
+    ).toBe(false);
+    expect(manager.getPendingEvents()).toHaveLength(0);
+
+    manager.disconnect();
+  });
+
+  it('H3: never uploads demo seed data during initial pairing and replaces demo logs cleanly with server data', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().loadDemoData();
+    expect(store.getState().isDemoMode).toBe(true);
+    expect(store.getState().weightLogs.length).toBeGreaterThan(0);
+
+    const pushedEvents: SyncEventInput[] = [];
+    const serverEvents: StoredSyncEvent[] = [
+      {
+        serverSeq: 1,
+        eventId: 'evt_server_real_f45',
+        deviceId: 'other-phone',
+        entityType: 'f45_session',
+        entityKey: 'real_f45_001',
+        payload: {
+          id: 'real_f45_001',
+          dateISO: '2026-12-28',
+          dayKey: 'mon',
+          classTitle: '실제 서버 세션',
+          rpe: 7,
+          lowerBodyImpact: 'low',
+        },
+        deleted: false,
+        clientUpdatedAt: '2026-12-28T09:00:00.000Z',
+        receivedAt: '2026-12-28T09:00:01.000Z',
+      },
+      {
+        serverSeq: 2,
+        eventId: 'evt_server_ai_plan',
+        deviceId: 'hub-primary',
+        entityType: 'ai_plan',
+        entityKey: 'current',
+        payload: SAMPLE_AI_PLAN as unknown as Record<string, unknown>,
+        deleted: false,
+        clientUpdatedAt: '2026-12-28T09:05:00.000Z',
+        receivedAt: '2026-12-28T09:05:01.000Z',
+      },
+    ];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_h3_demo_guard_1234567890',
+            latestSeq: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const list = serverEvents.filter((e) => e.serverSeq > after);
+        return new Response(
+          JSON.stringify({ events: list, latestSeq: 2, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as { events: SyncEventInput[] };
+        pushedEvents.push(...body.events);
+        return new Response(
+          JSON.stringify({
+            acceptedCount: body.events.length,
+            duplicateCount: 0,
+            latestSeq: 3,
+            events: body.events.map((e, i) => ({
+              eventId: e.eventId,
+              serverSeq: 3 + i,
+              duplicate: false,
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      onUiPatch: () => {},
+    });
+
+    const pairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'GH56JK',
+    });
+    expect(pairRes.ok).toBe(true);
+
+    // Zero demo records uploaded to Relay
+    expect(pushedEvents).toHaveLength(0);
+    // Demo seed wiped and replaced exclusively with server data
+    expect(store.getState().isDemoMode).toBe(false);
+    expect(store.getState().weightLogs).toHaveLength(0);
+    expect(store.getState().f45Logs).toHaveLength(1);
+    expect(store.getState().f45Logs[0]?.id).toBe('real_f45_001');
+    expect(store.getState().aiPlan?.revision).toBe('plan-rev-relay-01');
+
+    // Also verify demo mode with empty server pushes nothing
+    manager.disconnect();
+    store.getState().loadDemoData();
+    serverEvents.length = 0;
+    const emptyPairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'GH56JK',
+    });
+    expect(emptyPairRes.ok).toBe(true);
+    expect(pushedEvents).toHaveLength(0);
+    expect(store.getState().isDemoMode).toBe(true);
+
+    manager.disconnect();
+  });
+
+  it('M1: reloads latest meta after async pullAllSince so concurrent local edits are not overwritten or lost', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    let nowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    const pullGate: { release: (() => void) | null } = { release: null };
+    let pullCount = 0;
+    const pushedEvents: SyncEventInput[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_m1_race_secret_1234567890',
+            latestSeq: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        pullCount += 1;
+        if (pullCount === 2) {
+          // Pause second pull while a concurrent local edit happens
+          await new Promise<void>((resolve) => {
+            pullGate.release = resolve;
+          });
+          return new Response(
+            JSON.stringify({
+              events: [
+                {
+                  serverSeq: 15,
+                  eventId: 'evt_stale_remote_1005',
+                  deviceId: 'other-phone',
+                  entityType: 'body_checkin',
+                  entityKey: '2026-12-28',
+                  payload: {
+                    dateISO: '2026-12-28',
+                    updatedAt: '2026-12-28T10:05:00.000Z',
+                    bodyCheckIn: { weightKg: 95.0 },
+                    jointPain: [],
+                  },
+                  deleted: false,
+                  clientUpdatedAt: '2026-12-28T10:05:00.000Z',
+                  receivedAt: '2026-12-28T10:05:01.000Z',
+                },
+              ],
+              latestSeq: 15,
+              hasMore: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ events: [], latestSeq: 0, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as { events: SyncEventInput[] };
+        pushedEvents.push(...body.events);
+        return new Response(
+          JSON.stringify({
+            acceptedCount: body.events.length,
+            duplicateCount: 0,
+            latestSeq: 16,
+            events: body.events.map((e, i) => ({
+              eventId: e.eventId,
+              serverSeq: 16 + i,
+              duplicate: false,
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      nowMs: () => nowMs,
+      onUiPatch: () => {},
+    });
+
+    await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'JK78MN',
+    });
+    pushedEvents.length = 0;
+
+    // Start syncNow (triggers paused pull #2)
+    const syncPromise = manager.syncNow();
+    while (!pullGate.release) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    // While pull #2 is in-flight, user edits body_checkin at T=10:10
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    nowMs = Date.parse('2026-12-28T10:10:00.000Z');
+    vi.setSystemTime(new Date(nowMs));
+    store.getState().saveBodyCheckIn({
+      dateISO: '2026-12-28',
+      bodyCheckIn: { weightKg: 77.7 },
+    });
+    manager.captureLocalChanges();
+
+    // Release pull #2 carrying older T=10:05 remote event
+    pullGate.release();
+    const res = await syncPromise;
+    expect(res.ok).toBe(true);
+
+    // Concurrent local T=10:10 edit must survive and be pushed, NOT overwritten by T=10:05
+    expect(
+      store.getState().bodyCheckInLogs['2026-12-28']?.bodyCheckIn?.weightKg,
+    ).toBe(77.7);
+    expect(
+      manager.getMeta().entityUpdatedAt['body_checkin:2026-12-28'],
+    ).toBe('2026-12-28T10:10:00.000Z');
+    expect(
+      pushedEvents.some(
+        (ev) =>
+          ev.entityType === 'body_checkin' &&
+          (ev.payload as { bodyCheckIn?: { weightKg?: number } })?.bodyCheckIn
+            ?.weightKg === 77.7,
+      ),
+    ).toBe(true);
+
+    manager.disconnect();
+  });
+
+  it('M2: recovers cleanly when initial sync fails after claim and preserves entityUpdatedAt when re-pairing same relay', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    let nowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    let failFirstPull = true;
+    const remoteEvents: StoredSyncEvent[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_m2_recovery_secret_123456',
+            latestSeq: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        if (failFirstPull) {
+          failFirstPull = false;
+          return new Response('Temporary Unavailable', { status: 503 });
+        }
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const list = remoteEvents.filter((e) => e.serverSeq > after);
+        return new Response(
+          JSON.stringify({ events: list, latestSeq: 5, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as { events: SyncEventInput[] };
+        return new Response(
+          JSON.stringify({
+            acceptedCount: body.events.length,
+            duplicateCount: 0,
+            latestSeq: 6,
+            events: body.events.map((e, i) => ({
+              eventId: e.eventId,
+              serverSeq: 6 + i,
+              duplicate: false,
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      nowMs: () => nowMs,
+      onUiPatch: () => {},
+    });
+
+    // 1. Partial failure: claim succeeds, initial pull fails with 503
+    const partialRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'MN89PQ',
+    });
+    expect(partialRes.ok).toBe(false);
+    expect(partialRes.paired).toBe(true);
+    expect(partialRes.error).toContain('기기는 연결됐지만 초기 동기화에 실패했어요');
+    expect(isRelaySyncConfigured(loadRelaySyncConfig(storage))).toBe(true);
+
+    // Follow-up syncNow succeeds cleanly
+    const retryRes = await manager.syncNow();
+    expect(retryRes.ok).toBe(true);
+
+    // 2. Make newer local edit at T=11:00, simulate revocation, then re-pair to same relayUrl
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    nowMs = Date.parse('2026-12-28T11:00:00.000Z');
+    vi.setSystemTime(new Date(nowMs));
+    store.getState().saveBodyCheckIn({
+      dateISO: '2026-12-28',
+      bodyCheckIn: { weightKg: 76.5 },
+    });
+    manager.captureLocalChanges();
+
+    // Server still has older T=09:00 event for the same date
+    remoteEvents.push({
+      serverSeq: 3,
+      eventId: 'evt_old_server_0900',
+      deviceId: 'other-phone',
+      entityType: 'body_checkin',
+      entityKey: '2026-12-28',
+      payload: {
+        dateISO: '2026-12-28',
+        updatedAt: '2026-12-28T09:00:00.000Z',
+        bodyCheckIn: { weightKg: 88.0 },
+        jointPain: [],
+      },
+      deleted: false,
+      clientUpdatedAt: '2026-12-28T09:00:00.000Z',
+      receivedAt: '2026-12-28T09:00:01.000Z',
+    });
+
+    const repairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'PQ23RS',
+    });
+    expect(repairRes.ok).toBe(true);
+    // Preserved entityUpdatedAt protects newer local 76.5kg against older 88.0kg server event
+    expect(
+      store.getState().bodyCheckInLogs['2026-12-28']?.bodyCheckIn?.weightKg,
+    ).toBe(76.5);
+
+    manager.disconnect();
   });
 });

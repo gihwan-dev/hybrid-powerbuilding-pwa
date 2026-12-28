@@ -206,6 +206,7 @@ export interface RelaySyncPassResult {
 
 export interface PairDeviceResult {
   ok: boolean;
+  paired?: boolean;
   deviceId?: string;
   pulledCount?: number;
   pushedCount?: number;
@@ -749,8 +750,11 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
     const config = loadRelaySyncConfig(storage);
     if (!isRelaySyncConfigured(config)) return [];
 
-    const nowIso = new Date(getNowMs()).toISOString();
     const state = store.getState();
+    // Never capture or push demo sample records to Relay
+    if (state.isDemoMode) return [];
+
+    const nowIso = new Date(getNowMs()).toISOString();
     const meta = loadRelaySyncMeta(storage);
     const currentEntities = extractClientEntitiesFromState(state);
     const nextEvents: SyncEventInput[] = [];
@@ -842,10 +846,12 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
   ): {
     nextMeta: RelaySyncMeta;
     appliedCompositeKeys: Set<string>;
+    winningRemoteUpdatedAtByKey: Map<string, string>;
     aiPlanUpdated: boolean;
     aiCoachUpdated: boolean;
   } {
     const appliedCompositeKeys = new Set<string>();
+    const winningRemoteUpdatedAtByKey = new Map<string, string>();
     const nextEntityUpdatedAt: Record<string, string> = {
       ...meta.entityUpdatedAt,
     };
@@ -972,6 +978,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               weightLogs = upsertById(weightLogs, parsed.data);
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -986,6 +993,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               f45Logs = upsertById(f45Logs, parsed.data);
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1000,6 +1008,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               ptLogs = upsertById(ptLogs, parsed.data);
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1014,6 +1023,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               recoveryLogs = upsertById(recoveryLogs, parsed.data);
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1037,6 +1047,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
                 : [...dietLogs, parsed.data];
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1056,6 +1067,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               };
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1070,6 +1082,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               coachRequests = upsertById(coachRequests, parsed.data);
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1084,6 +1097,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               activeCycle = parsed.data;
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
             continue;
@@ -1116,6 +1130,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               dismissedCycleProposalIds = data.dismissedCycleProposalIds;
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
           }
@@ -1175,9 +1190,60 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
     return {
       nextMeta,
       appliedCompositeKeys,
+      winningRemoteUpdatedAtByKey,
       aiPlanUpdated,
       aiCoachUpdated,
     };
+  }
+
+  function pruneSupersededPendingEvents(
+    winningRemoteUpdatedAtByKey: ReadonlyMap<string, string>,
+  ): void {
+    if (winningRemoteUpdatedAtByKey.size === 0) return;
+    const currentPending = loadPendingRelayEvents(storage);
+    if (currentPending.length === 0) return;
+
+    const filtered = currentPending.filter((ev) => {
+      const composite = makeEntityCompositeKey(ev.entityType, ev.entityKey);
+      const remoteUpdatedAt = winningRemoteUpdatedAtByKey.get(composite);
+      if (!remoteUpdatedAt) return true;
+      // Drop queued local event if the winning remote event is newer than or equal to it
+      return !shouldIncomingEventWin(remoteUpdatedAt, ev.clientUpdatedAt);
+    });
+
+    if (filtered.length !== currentPending.length) {
+      savePendingRelayEvents(filtered, storage);
+      emitUiFromStorage({ pendingCount: filtered.length });
+    }
+  }
+
+  function clearDemoSeedBeforeRemoteApply(): void {
+    isApplyingRemoteEvents = true;
+    try {
+      store.getState().applyRelayStatePatch(() => ({
+        isDemoMode: false,
+        currentCycleWeek: 1,
+        selectedDayOverride: null,
+        pendingCnsTrimForDay: null,
+        weightLogs: [],
+        f45Logs: [],
+        ptLogs: [],
+        recoveryLogs: [],
+        dietLogs: [],
+        bodyCheckInLogs: {},
+        coachRequests: [],
+        activeCycle: null,
+        cycleHistory: [],
+        aiPlan: null,
+        aiCoachReport: null,
+        activeSession: null,
+        lastCompletedSummary: null,
+        hiitPlans: {},
+        liftChoices: {},
+      }));
+    } finally {
+      isApplyingRemoteEvents = false;
+    }
   }
 
   async function pullAllSince(
@@ -1279,22 +1345,25 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
     try {
       // 1. Pull incremental events since lastServerSeq
-      const currentMeta = loadRelaySyncMeta(storage);
+      const startMeta = loadRelaySyncMeta(storage);
       const { pulledEvents, latestSeq: pulledLatestSeq } = await pullAllSince(
         config,
-        currentMeta.lastServerSeq,
+        startMeta.lastServerSeq,
       );
 
+      // Re-read meta after async pull so concurrent local edits made during pull are preserved
+      const latestMeta = loadRelaySyncMeta(storage);
       const nowIso = new Date(getNowMs()).toISOString();
-      let updatedMeta = currentMeta;
+      let updatedMeta = latestMeta;
       let aiPlanUpdated = false;
       let aiCoachUpdated = false;
 
       if (pulledEvents.length > 0) {
-        const applied = applyPulledEventsToStore(pulledEvents, currentMeta, nowIso);
+        const applied = applyPulledEventsToStore(pulledEvents, latestMeta, nowIso);
         updatedMeta = applied.nextMeta;
         aiPlanUpdated = applied.aiPlanUpdated;
         aiCoachUpdated = applied.aiCoachUpdated;
+        pruneSupersededPendingEvents(applied.winningRemoteUpdatedAtByKey);
       }
 
       updatedMeta = {
@@ -1421,71 +1490,133 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
       return { ok: false, error: validatedUrl.error };
     }
 
+    const prevConfig = loadRelaySyncConfig(storage);
+    const prevMeta = loadRelaySyncMeta(storage);
+    const isSameRelay = Boolean(
+      prevConfig.relayUrl && prevConfig.relayUrl === validatedUrl.url,
+    );
+
     const deviceId = getOrCreateDeviceId(storage);
     const deviceName =
       params.deviceName?.trim().slice(0, 80) || inferDefaultDeviceName();
 
-    emitUiFromStorage({ isSyncing: true, connectionState: 'connecting', lastError: null });
+    emitUiFromStorage({
+      isSyncing: true,
+      connectionState: 'connecting',
+      lastError: null,
+    });
 
+    let claimed: Awaited<ReturnType<RelaySyncClient['claimPairingCode']>>;
     try {
-      const claimed = await client.claimPairingCode(validatedUrl.url, {
+      claimed = await client.claimPairingCode(validatedUrl.url, {
         code: params.code,
         deviceId,
         deviceName,
         deviceRole: 'mobile',
       });
+    } catch (error) {
+      const message =
+        error instanceof RelaySyncError
+          ? error.message
+          : '허브 페어링에 실패했어요. Relay 주소와 코드를 확인해 주세요.';
+      emitUiFromStorage({
+        isSyncing: false,
+        connectionState: 'error',
+        lastError: message,
+      });
+      return { ok: false, error: message };
+    }
 
-      const pairedAt = new Date(getNowMs()).toISOString();
-      const nextConfig: RelaySyncConfig = {
-        relayUrl: validatedUrl.url,
-        deviceId: claimed.deviceId,
-        deviceToken: claimed.deviceToken,
-        deviceName,
-        pairedAt,
-        enabled: true,
-      };
-      saveRelaySyncConfig(nextConfig, storage);
+    const pairedAt = new Date(getNowMs()).toISOString();
+    const nextConfig: RelaySyncConfig = {
+      relayUrl: validatedUrl.url,
+      deviceId: claimed.deviceId,
+      deviceToken: claimed.deviceToken,
+      deviceName,
+      pairedAt,
+      enabled: true,
+    };
+    saveRelaySyncConfig(nextConfig, storage);
+
+    if (!isSameRelay) {
       clearPendingRelayEvents(storage);
+    }
 
-      const freshMeta: RelaySyncMeta = {
-        lastServerSeq: 0,
-        lastSyncAt: null,
-        lastError: null,
-        needsRepairing: false,
-        entityUpdatedAt: {},
-        syncedHashes: {},
-      };
-      saveRelaySyncMeta(freshMeta, storage);
+    // Preserve entityUpdatedAt when re-pairing to the same Relay so newer offline local edits survive
+    const freshMeta: RelaySyncMeta = {
+      lastServerSeq: 0,
+      lastSyncAt: isSameRelay ? prevMeta.lastSyncAt : null,
+      lastError: null,
+      needsRepairing: false,
+      entityUpdatedAt: isSameRelay ? { ...prevMeta.entityUpdatedAt } : {},
+      syncedHashes: {},
+    };
+    saveRelaySyncMeta(freshMeta, storage);
+    useRelaySyncUiStore.getState().bumpConfigVersion();
+    emitUiFromStorage({
+      isPaired: true,
+      isSyncing: true,
+      connectionState: 'syncing',
+      lastError: null,
+    });
+
+    try {
+      const wasDemoMode = store.getState().isDemoMode;
 
       // Step 1: Full pull from afterSeq = 0 so hub/other devices and AI outputs arrive first
       const { pulledEvents, latestSeq: pulledLatestSeq } = await pullAllSince(
         nextConfig,
         0,
       );
+      const latestMetaAfterPull = loadRelaySyncMeta(storage);
       const nowIso = new Date(getNowMs()).toISOString();
 
-      let postPullMeta = freshMeta;
+      let postPullMeta = latestMetaAfterPull;
       const serverKeys = new Set<string>();
 
       if (pulledEvents.length > 0) {
-        const applied = applyPulledEventsToStore(pulledEvents, freshMeta, nowIso);
+        // Clear sample demo data before applying real server records
+        if (wasDemoMode) {
+          clearDemoSeedBeforeRemoteApply();
+        }
+        const applied = applyPulledEventsToStore(
+          pulledEvents,
+          latestMetaAfterPull,
+          nowIso,
+        );
         postPullMeta = applied.nextMeta;
         for (const key of applied.appliedCompositeKeys) {
           serverKeys.add(key);
         }
+        pruneSupersededPendingEvents(applied.winningRemoteUpdatedAtByKey);
       }
 
       postPullMeta = {
         ...postPullMeta,
         lastServerSeq: Math.max(postPullMeta.lastServerSeq, pulledLatestSeq),
       };
-      saveRelaySyncMeta(postPullMeta, storage);
 
-      // Step 2: Push existing local records that were not already provided by the server
-      captureLocalChanges({
-        excludeCompositeKeys: serverKeys,
-        includeAllWhenUnsynced: true,
-      });
+      if (wasDemoMode) {
+        // Fresh demo device has no real user-authored records to upload; align hashes only
+        const currentEntities = extractClientEntitiesFromState(store.getState());
+        const alignedHashes: Record<string, string> = {};
+        for (const [composite, snap] of currentEntities.entries()) {
+          alignedHashes[composite] = snap.hash;
+        }
+        postPullMeta = {
+          ...postPullMeta,
+          syncedHashes: alignedHashes,
+        };
+        saveRelaySyncMeta(postPullMeta, storage);
+      } else {
+        saveRelaySyncMeta(postPullMeta, storage);
+
+        // Step 2: Push existing local records that were not already provided by the server
+        captureLocalChanges({
+          excludeCompositeKeys: serverKeys,
+          includeAllWhenUnsynced: true,
+        });
+      }
 
       const { pushedCount, latestSeq: pushedLatestSeq } =
         await pushPendingQueue(nextConfig);
@@ -1504,7 +1635,6 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         storage,
       );
 
-      useRelaySyncUiStore.getState().bumpConfigVersion();
       emitUiFromStorage({
         isPaired: true,
         isSyncing: false,
@@ -1516,21 +1646,37 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
       return {
         ok: true,
+        paired: true,
         deviceId: claimed.deviceId,
         pulledCount: pulledEvents.length,
         pushedCount,
       };
     } catch (error) {
-      const message =
-        error instanceof RelaySyncError
-          ? error.message
-          : '허브 페어링에 실패했어요. Relay 주소와 코드를 확인해 주세요.';
+      if (
+        error instanceof RelaySyncError &&
+        isAuthFailureStatus(error.status)
+      ) {
+        handleAuthRevoked(error.message);
+        return { ok: false, paired: false, error: error.message };
+      }
+
+      const partialMessage =
+        '기기는 연결됐지만 초기 동기화에 실패했어요. 지금 동기화를 눌러 다시 시도해 주세요.';
+      const latestMeta = loadRelaySyncMeta(storage);
+      saveRelaySyncMeta({ ...latestMeta, lastError: partialMessage }, storage);
       emitUiFromStorage({
+        isPaired: true,
         isSyncing: false,
-        connectionState: 'error',
-        lastError: message,
+        connectionState: checkOnline() ? 'error' : 'offline',
+        lastError: partialMessage,
       });
-      return { ok: false, error: message };
+      connectWebSocket();
+      return {
+        ok: false,
+        paired: true,
+        deviceId: claimed.deviceId,
+        error: partialMessage,
+      };
     }
   }
 

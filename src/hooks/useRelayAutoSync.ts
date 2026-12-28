@@ -4,6 +4,7 @@ import {
   useRelaySyncUiStore,
 } from '../services/relay-sync-manager';
 import {
+  hasPairingLinkParams,
   isRelaySyncConfigured,
   loadRelaySyncConfig,
   parsePairingLinkParams,
@@ -25,14 +26,21 @@ export function useRelayAutoSync(options?: UseRelayAutoSyncOptions): void {
   // Detect pairing link (#pair?relay=...&code=XXXXXX or ?pair=1&relay=...&code=XXXXXX) once on mount
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const prefill = parsePairingLinkParams({
+    const loc = {
       hash: window.location.hash,
       search: window.location.search,
-    });
+    };
+    if (!hasPairingLinkParams(loc)) return;
+
+    const prefill = parsePairingLinkParams(loc);
+    // Always clear pairing params from the URL regardless of parse validity
+    stripPairingParamsFromCurrentUrl();
+
     if (!prefill) return;
 
-    useRelaySyncUiStore.getState().setPendingPairingPrefill(prefill);
-    stripPairingParamsFromCurrentUrl();
+    useRelaySyncUiStore
+      .getState()
+      .setPendingPairingPrefill({ ...prefill, fromExternalLink: true });
     onPairingLinkDetectedRef.current?.();
   }, []);
 
