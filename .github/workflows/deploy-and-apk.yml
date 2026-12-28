@@ -79,6 +79,16 @@ jobs:
           VITE_APP_VERSION: ${{ steps.version.outputs.version }}
         run: npm ci && npm run build && npx cap sync android
 
+      # Capacitor Android WebView loads OTA bundles from local root, never the GitHub Pages subpath.
+      - name: Build Capacitor OTA bundle
+        run: |
+          node scripts/build-ota-bundle.mjs \
+            --dist-dir dist \
+            --out-dir ota-dist \
+            --version "${{ steps.version.outputs.version }}"
+          test -f "ota-dist/latest.json"
+          test -f "ota-dist/ota-bundle-${{ steps.version.outputs.version }}.zip"
+
       - name: Decode release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -125,19 +135,43 @@ jobs:
           name: power-hybrid-release-apk
           path: power-hybrid-release.apk
 
-      - name: Publish APK to GitHub Release v${{ steps.version.outputs.version }}
+      - name: Publish APK and OTA bundle to GitHub Release v${{ steps.version.outputs.version }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           target_commitish: ${{ github.sha }}
           name: 리프트로그 v${{ steps.version.outputs.version }}
-          body: 리프트로그 v${{ steps.version.outputs.version }} 서명 완료 설치 파일(APK)이에요.
+          body: 리프트로그 v${{ steps.version.outputs.version }} 서명 완료 설치 파일(APK) 및 OTA 업데이트 번들이에요.
           generate_release_notes: true
           make_latest: true
           draft: false
           prerelease: false
           fail_on_unmatched_files: true
-          files: power-hybrid-release.apk
+          files: |
+            power-hybrid-release.apk
+            ota-dist/ota-bundle-${{ steps.version.outputs.version }}.zip
+
+      - name: Publish OTA manifest to ota-manifest branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OTA_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          MANIFEST_DIR="${RUNNER_TEMP}/ota-manifest-publish"
+          rm -rf "$MANIFEST_DIR"
+          mkdir -p "$MANIFEST_DIR"
+          cp ota-dist/latest.json "$MANIFEST_DIR/latest.json"
+
+          cd "$MANIFEST_DIR"
+          git init -q
+          git checkout --orphan ota-manifest
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          git commit -m "chore(ota): publish manifest v${OTA_VERSION}"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push origin HEAD:refs/heads/ota-manifest --force
 
   deploy-pwa:
     name: Deploy GitHub Pages PWA
@@ -168,31 +202,14 @@ jobs:
           RUN=${{ github.run_number }}
           echo "version=$BASE.$RUN" >> "$GITHUB_OUTPUT"
 
-      # Capacitor Android WebView loads OTA bundles from local root, never the GitHub Pages subpath.
-      - name: Build Capacitor OTA bundle (root relative base path)
-        env:
-          VITE_BASE_PATH: ./
-          VITE_APP_VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          npm run build
-          node scripts/build-ota-bundle.mjs \
-            --dist-dir dist \
-            --out-dir ota-dist \
-            --version "${{ steps.version.outputs.version }}"
-
       - name: Build PWA for GitHub Pages subpath
         env:
           VITE_BASE_PATH: /hybrid-powerbuilding-pwa/
           VITE_APP_VERSION: ${{ steps.version.outputs.version }}
         run: npm run build
 
-      - name: Copy SPA 404 fallback and stage OTA artifacts
-        run: |
-          cp dist/index.html dist/404.html
-          mkdir -p dist/ota
-          cp -R ota-dist/. dist/ota/
-          test -f "dist/ota/latest.json"
-          test -f "dist/ota/bundle-${{ steps.version.outputs.version }}.zip"
+      - name: Copy SPA 404 fallback
+        run: cp dist/index.html dist/404.html
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

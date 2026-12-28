@@ -41,7 +41,7 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
       isNative: false,
       status: 'web',
       nativeVersion: null,
-      bundleVersion: '1.1.0.16',
+      bundleVersion: '1.1.0.17',
       readyBundle: null,
       bannerDismissedVersion: null,
       lastCheckedAt: null,
@@ -64,7 +64,7 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
     expect(
       within(otaSection).getByText('웹 앱 자동 업데이트 중'),
     ).toBeInTheDocument();
-    expect(within(otaSection).getByText('v1.1.0.16')).toBeInTheDocument();
+    expect(within(otaSection).getByText('v1.1.0.17')).toBeInTheDocument();
     expect(
       within(otaSection).queryByRole('button', { name: '업데이트 확인' }),
     ).not.toBeInTheDocument();
@@ -78,18 +78,18 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
       .mockResolvedValue({ ok: true, status: 'up_to_date' });
     const applySpy = vi
       .spyOn(otaUpdater, 'applyReadyUpdate')
-      .mockResolvedValue({ ok: true, appliedVersion: '1.1.0.17' });
+      .mockResolvedValue({ ok: true, appliedVersion: '1.1.0.18' });
 
     useOtaUiStore.getState().reset({
       isNative: true,
       status: 'ready',
-      nativeVersion: '1.1.0.16',
-      bundleVersion: '1.1.0.16',
-      latestVersion: '1.1.0.17',
+      nativeVersion: '1.1.0.17',
+      bundleVersion: '1.1.0.17',
+      latestVersion: '1.1.0.18',
       lastCheckedAt: '2026-12-28T06:00:00Z',
       readyBundle: {
-        id: 'bundle-17',
-        version: '1.1.0.17',
+        id: 'bundle-18',
+        version: '1.1.0.18',
         checksum: 'a'.repeat(64),
         publishedAt: '2026-12-28T06:00:00Z',
       },
@@ -103,8 +103,8 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
     expect(
       within(otaSection).getByText('업데이트 준비됨'),
     ).toBeInTheDocument();
-    expect(within(otaSection).getAllByText('v1.1.0.16').length).toBeGreaterThanOrEqual(2);
-    expect(within(otaSection).getByText('v1.1.0.17')).toBeInTheDocument();
+    expect(within(otaSection).getAllByText('v1.1.0.17').length).toBeGreaterThanOrEqual(2);
+    expect(within(otaSection).getByText('v1.1.0.18')).toBeInTheDocument();
 
     const checkBtn = within(otaSection).getByRole('button', {
       name: '업데이트 확인',
@@ -160,9 +160,9 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
     useOtaUiStore.getState().reset({
       isNative: true,
       status: 'native_update_required',
-      nativeVersion: '1.1.0.15',
-      bundleVersion: '1.1.0.15',
-      minNativeVersion: '1.1.0.16',
+      nativeVersion: '1.1.0.16',
+      bundleVersion: '1.1.0.16',
+      minNativeVersion: '1.1.0.17',
       releaseUrl,
       lastCheckedAt: '2026-12-28T06:00:00Z',
     });
@@ -175,7 +175,7 @@ describe('OTA update SettingsDrawer section and OtaUpdateBanner UI', () => {
     expect(
       within(otaSection).getByText('APK 업데이트 필요'),
     ).toBeInTheDocument();
-    expect(within(otaSection).getByText('v1.1.0.16 이상')).toBeInTheDocument();
+    expect(within(otaSection).getByText('v1.1.0.17 이상')).toBeInTheDocument();
 
     const releaseLink = within(otaSection).getByRole('link', {
       name: '릴리스 페이지에서 새 APK 받기',

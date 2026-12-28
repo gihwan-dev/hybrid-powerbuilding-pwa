@@ -9,12 +9,13 @@ const REPO_ROOT = path.resolve(
   '..',
 );
 
-const DEFAULT_BASE_URL =
-  'https://gihwan-dev.github.io/hybrid-powerbuilding-pwa/ota';
+const DEFAULT_RELEASE_DOWNLOAD_BASE_URL =
+  'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/download';
 const DEFAULT_RELEASE_BASE_URL =
   'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/tag';
 const FORBIDDEN_SUBPATH_MARKER = '/hybrid-powerbuilding-pwa/';
 const NUMERIC_VERSION_REGEX = /^\d+(?:\.\d+)*$/;
+const SHA256_LOWER_HEX_REGEX = /^[0-9a-f]{64}$/;
 
 export function readPackageVersion(repoRoot = REPO_ROOT) {
   const pkgPath = path.join(repoRoot, 'package.json');
@@ -138,15 +139,17 @@ export function buildOtaBundle(options = {}) {
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  const bundleFilename = `bundle-${version}.zip`;
+  const bundleFilename = `ota-bundle-${version}.zip`;
   const zipFilePath = path.join(outDir, bundleFilename);
   createZipFromDirectory(distDir, zipFilePath);
 
   const checksum = computeFileSha256(zipFilePath);
-  const baseUrl = String(options.baseUrl ?? DEFAULT_BASE_URL).replace(
-    /\/+$/,
-    '',
-  );
+  if (!SHA256_LOWER_HEX_REGEX.test(checksum)) {
+    throw new Error(`Invalid SHA-256 checksum generated: "${checksum}"`);
+  }
+  const baseUrl = String(
+    options.baseUrl ?? `${DEFAULT_RELEASE_DOWNLOAD_BASE_URL}/v${version}`,
+  ).replace(/\/+$/, '');
   const publishedAt = options.publishedAt ?? new Date().toISOString();
   const releaseUrl =
     options.releaseUrl ?? `${DEFAULT_RELEASE_BASE_URL}/v${version}`;
