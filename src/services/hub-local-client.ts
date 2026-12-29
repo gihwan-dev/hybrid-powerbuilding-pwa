@@ -209,6 +209,7 @@ export interface HubV3StateResponse {
   recentDynamicRecords: DynamicRecord[];
   coachMemories?: CoachMemoryItem[];
   archivedCoachMemories?: CoachMemoryItem[];
+  deletedCoachMemories?: Array<{ memoryId: string; deletedAt: string }>;
   chatSessionSummary?: ChatSessionSummary | null;
   lastPulledSeq: number;
 }

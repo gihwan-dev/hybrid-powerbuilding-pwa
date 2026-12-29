@@ -68,6 +68,24 @@ const fallbackMessageTimers = new Map<string, ReturnType<typeof setTimeout>>();
  */
 const locallyDeletedMemoryTimestamps = new Map<string, string>();
 
+function isIsoTimestampAtLeast(a: string, b: string): boolean {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs >= bMs;
+  }
+  return a >= b;
+}
+
+function isIsoTimestampStrictlyNewer(a: string, b: string): boolean {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs > bMs;
+  }
+  return a > b;
+}
+
 export function markCoachMemoryLocallyDeleted(
   memoryId: string,
   deletedAtIso: string = new Date().toISOString(),
@@ -671,30 +689,55 @@ export async function syncLocalHubChatAndV3State(
       store.saveDynamicRecord(record);
     }
   }
+  // Remove memories deleted via Relay tombstones (deleted=1) on Hub
+  for (const deletedEntry of v3State.deletedCoachMemories ?? []) {
+    const localMem = useWorkoutStore
+      .getState()
+      .coachMemories.find((item) => item.memoryId === deletedEntry.memoryId);
+    if (
+      localMem &&
+      isIsoTimestampAtLeast(deletedEntry.deletedAt, localMem.updatedAt)
+    ) {
+      store.removeCoachMemory(deletedEntry.memoryId);
+    }
+    const localDelTs = locallyDeletedMemoryTimestamps.get(
+      deletedEntry.memoryId,
+    );
+    if (localDelTs && isIsoTimestampAtLeast(deletedEntry.deletedAt, localDelTs)) {
+      locallyDeletedMemoryTimestamps.delete(deletedEntry.memoryId);
+    }
+  }
+
   // Remove memories that were archived on the Hub (unless client has a strictly newer edit)
   for (const archived of v3State.archivedCoachMemories ?? []) {
     const localMem = useWorkoutStore
       .getState()
       .coachMemories.find((item) => item.memoryId === archived.memoryId);
-    if (localMem && archived.updatedAt >= localMem.updatedAt) {
+    if (
+      localMem &&
+      isIsoTimestampAtLeast(archived.updatedAt, localMem.updatedAt)
+    ) {
       store.removeCoachMemory(archived.memoryId);
     }
     const localDelTs = locallyDeletedMemoryTimestamps.get(archived.memoryId);
-    if (localDelTs && archived.updatedAt >= localDelTs) {
+    if (localDelTs && isIsoTimestampAtLeast(archived.updatedAt, localDelTs)) {
       locallyDeletedMemoryTimestamps.delete(archived.memoryId);
     }
   }
 
   for (const memory of v3State.coachMemories ?? []) {
     const localDelTs = locallyDeletedMemoryTimestamps.get(memory.memoryId);
-    if (localDelTs && memory.updatedAt <= localDelTs) {
+    if (localDelTs && !isIsoTimestampStrictlyNewer(memory.updatedAt, localDelTs)) {
       continue;
     }
     if (memory.archived) {
       const localMem = useWorkoutStore
         .getState()
         .coachMemories.find((item) => item.memoryId === memory.memoryId);
-      if (localMem && memory.updatedAt >= localMem.updatedAt) {
+      if (
+        localMem &&
+        isIsoTimestampAtLeast(memory.updatedAt, localMem.updatedAt)
+      ) {
         store.removeCoachMemory(memory.memoryId);
       }
       continue;
@@ -702,7 +745,10 @@ export async function syncLocalHubChatAndV3State(
     const localMem = useWorkoutStore
       .getState()
       .coachMemories.find((item) => item.memoryId === memory.memoryId);
-    if (!localMem || memory.updatedAt > localMem.updatedAt) {
+    if (
+      !localMem ||
+      isIsoTimestampStrictlyNewer(memory.updatedAt, localMem.updatedAt)
+    ) {
       store.upsertCoachMemory(memory);
     }
   }

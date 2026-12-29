@@ -530,4 +530,70 @@ describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, Acti
     expect(remainingIds).not.toContain('mem_to_delete');
     expect(remainingIds).not.toContain('mem_hub_archived');
   });
+
+  it('M-1 (round 2): syncLocalHubChatAndV3State removes memories present in deletedCoachMemories when deletedAt >= updatedAt while keeping newer local edits', async () => {
+    const store = useWorkoutStore.getState();
+    store.upsertCoachMemory({
+      memoryId: 'mem_mobile_deleted',
+      category: 'preference',
+      content: '모바일에서 삭제된 기억',
+      source: 'user',
+      pinned: false,
+      updatedAt: '2026-12-28T10:00:00.000Z',
+    });
+    store.upsertCoachMemory({
+      memoryId: 'mem_newer_local',
+      category: 'diet_habit',
+      content: '삭제보다 최신 로컬 편집',
+      source: 'user',
+      pinned: false,
+      updatedAt: '2026-12-29T18:00:00.000Z',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/chat/messages')) {
+        return new Response(JSON.stringify({ messages: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v3/state')) {
+        return new Response(
+          JSON.stringify({
+            dailyWorkoutPlans: {},
+            dailyMealTimelines: {},
+            dietProfile: null,
+            a2uiSurfaces: {},
+            dynamicFormSchemas: {},
+            recentDynamicRecords: [],
+            coachMemories: [],
+            archivedCoachMemories: [],
+            deletedCoachMemories: [
+              {
+                memoryId: 'mem_mobile_deleted',
+                deletedAt: '2026-12-29T12:00:00.000Z',
+              },
+              {
+                memoryId: 'mem_newer_local',
+                deletedAt: '2026-12-29T12:00:00.000Z',
+              },
+            ],
+            chatSessionSummary: null,
+            lastPulledSeq: 5,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+
+    const remainingIds = useWorkoutStore
+      .getState()
+      .coachMemories.map((m) => m.memoryId);
+    expect(remainingIds).not.toContain('mem_mobile_deleted');
+    expect(remainingIds).toContain('mem_newer_local');
+  });
 });

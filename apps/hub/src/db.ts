@@ -161,6 +161,7 @@ export interface HubV3StateSnapshot {
   recentDynamicRecords: Array<Record<string, unknown>>;
   coachMemories: CoachMemoryItem[];
   archivedCoachMemories: CoachMemoryItem[];
+  deletedCoachMemories: Array<{ memoryId: string; deletedAt: string }>;
   chatSessionSummary: ChatSessionSummary | null;
   lastPulledSeq: number;
 }
@@ -1195,14 +1196,43 @@ export class HubDatabase {
 
   getV3StateSnapshot(options?: { recentLimit?: number }): HubV3StateSnapshot {
     const recentLimit = options?.recentLimit ?? 50;
-    const allMemories = this.listCoachMemories({
-      includeArchived: true,
-      limit: 200,
+    const allMemoryRows = this.listSnapshots('coach_memory', {
+      includeDeleted: true,
+      limit: 300,
     });
-    const coachMemories = allMemories.filter((m) => !m.archived).slice(0, 100);
-    const archivedCoachMemories = allMemories
-      .filter((m) => Boolean(m.archived))
+    const activeMemories: CoachMemoryItem[] = [];
+    const archivedMemories: CoachMemoryItem[] = [];
+    const deletedCoachMemories: Array<{ memoryId: string; deletedAt: string }> =
+      [];
+
+    for (const row of allMemoryRows) {
+      if (row.deleted) {
+        deletedCoachMemories.push({
+          memoryId: row.entityKey,
+          deletedAt: row.updatedAt,
+        });
+        continue;
+      }
+      if (!row.payload) continue;
+      const parsed = CoachMemoryItemSchema.safeParse(row.payload);
+      if (!parsed.success) continue;
+      if (parsed.data.archived) {
+        archivedMemories.push(parsed.data);
+      } else {
+        activeMemories.push(parsed.data);
+      }
+    }
+
+    const sortMemories = (a: CoachMemoryItem, b: CoachMemoryItem) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    };
+
+    const coachMemories = activeMemories.sort(sortMemories).slice(0, 100);
+    const archivedCoachMemories = archivedMemories
+      .sort(sortMemories)
       .slice(0, 100);
+
     return {
       dailyWorkoutPlans: this.mapSnapshotsByKey('daily_workout_plan', 60),
       dailyMealTimelines: this.mapSnapshotsByKey('daily_meal_timeline', 60),
@@ -1212,6 +1242,7 @@ export class HubDatabase {
       recentDynamicRecords: this.listRecentDynamicRecords(recentLimit),
       coachMemories,
       archivedCoachMemories,
+      deletedCoachMemories: deletedCoachMemories.slice(0, 200),
       chatSessionSummary: this.getChatSessionSummary(),
       lastPulledSeq: this.getLastPulledSeq(),
     };

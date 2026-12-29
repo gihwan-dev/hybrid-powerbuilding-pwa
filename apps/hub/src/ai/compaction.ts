@@ -581,11 +581,11 @@ export async function runChatCompaction(
   const coveredIdx = messages.findIndex(
     (m) => m.messageId === lastCompactedMsg.messageId,
   );
-  const coveredMessageCount =
-    coveredIdx >= 0
+  const coveredMessageCount = existingSummary
+    ? existingSummary.coveredMessageCount + assessment.messagesToCompact.length
+    : coveredIdx >= 0
       ? coveredIdx + 1
-      : (existingSummary?.coveredMessageCount ?? 0) +
-        assessment.messagesToCompact.length;
+      : assessment.messagesToCompact.length;
 
   const nextSummary: ChatSessionSummary = ChatSessionSummarySchema.parse({
     summaryId: 'current',

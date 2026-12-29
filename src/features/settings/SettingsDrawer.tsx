@@ -939,12 +939,19 @@ export function SettingsDrawer({
                             morningTimeHHMM: e.target.value,
                           };
                         }}
-                        onBlur={() =>
+                        onBlur={() => {
+                          const nextTime =
+                            latestMorningDraftRef.current.morningTimeHHMM.trim();
+                          if (
+                            nextTime ===
+                            confirmedMorningRef.current.morningTimeHHMM
+                          ) {
+                            return;
+                          }
                           void handleSaveMorningConfig({
-                            morningTimeHHMM:
-                              latestMorningDraftRef.current.morningTimeHHMM,
-                          })
-                        }
+                            morningTimeHHMM: nextTime,
+                          });
+                        }}
                         className="min-h-10 w-full rounded-[10px] border border-[#E5E8EB] bg-white px-3 text-[13px] font-semibold text-[#191F28] tabular-nums disabled:opacity-50"
                       />
                     </div>

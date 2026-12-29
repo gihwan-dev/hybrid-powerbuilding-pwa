@@ -9,6 +9,10 @@ const SECRET_REDACTION_PATTERNS: ReadonlyArray<{
     replacement: '[REDACTED]',
   },
   {
+    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
+    replacement: '[REDACTED]',
+  },
+  {
     regex: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
     replacement: '$1[REDACTED]',
   },

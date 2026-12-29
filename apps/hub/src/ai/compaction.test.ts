@@ -18,6 +18,7 @@ import {
 } from './compaction';
 import { AiPipeline } from './pipeline';
 import { AiRunQueue } from './queue';
+import { redactSecrets } from './sanitize';
 
 function seedChatMessages(
   db: HubDatabase,
@@ -425,10 +426,95 @@ describe('Chat auto-compaction engine and POST /api/chat/compact', () => {
           (m) => m.memoryId === 'mem_http_1' && m.archived === true,
         ),
       ).toBe(true);
+
+      // M-1 (round 2): Relay tombstone (deleted=1) exposed in deletedCoachMemories of /api/v3/state
+      db.applyPulledEvents([
+        {
+          serverSeq: 99,
+          eventId: 'evt_mobile_del_mem_99',
+          deviceId: 'mobile-phone-1',
+          entityType: 'coach_memory',
+          entityKey: 'mem_deleted_on_mobile',
+          payload: null,
+          deleted: true,
+          clientUpdatedAt: '2026-12-29T16:05:00.000Z',
+          receivedAt: '2026-12-29T16:05:01.000Z',
+        },
+      ]);
+      const stateAfterDelRes = await fetch(`${addr.url}/api/v3/state`);
+      const stateAfterDelBody = (await stateAfterDelRes.json()) as {
+        deletedCoachMemories: Array<{ memoryId: string; deletedAt: string }>;
+      };
+      expect(stateAfterDelBody.deletedCoachMemories).toContainEqual({
+        memoryId: 'mem_deleted_on_mobile',
+        deletedAt: '2026-12-29T16:05:00.000Z',
+      });
     } finally {
       aiQueue.stop();
       await server.close();
       db.close();
     }
+  });
+
+  it('L-1 & L-3 (round 2): accumulates coveredMessageCount past 200 messages and redacts standalone PEM BEGIN headers', async () => {
+    // L-3: standalone PEM header without END line is redacted
+    const pemHeader = `-----${'BEGIN'} RSA ${'PRIVATE'} ${'KEY'}-----`;
+    const redacted = redactSecrets(`error snippet: ${pemHeader} truncated`);
+    expect(redacted).not.toContain(pemHeader);
+    expect(redacted).toContain('[REDACTED]');
+
+    // L-1: coveredMessageCount accumulates accurately past 200 messages
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    seedChatMessages(db, 16, { textPrefix: '누적 카운트 테스트' });
+
+    // Pre-seed summary with coveredMessageCount = 210 covering msg_seq_002
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_summary_210',
+        entityType: 'chat_session_summary',
+        entityKey: 'current',
+        payload: {
+          summaryId: 'current',
+          summaryText: '이전 210건 요약',
+          coveredUntilMessageId: 'msg_seq_002',
+          coveredMessageCount: 210,
+          compactedAt: '2026-12-29T10:00:00.000Z',
+          updatedAt: '2026-12-29T10:00:00.000Z',
+          compactionCount: 15,
+        },
+        clientUpdatedAt: '2026-12-29T10:00:00.000Z',
+      },
+      'hub-primary',
+      '2026-12-29T10:00:00.000Z',
+    );
+
+    const res = await runChatCompaction({
+      db,
+      force: true,
+      now: () => new Date('2026-12-29T17:00:00.000Z'),
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          summaryText: '누적 218건 요약 완료',
+          memoryUpdates: [],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 5,
+      }),
+    });
+
+    // 14 uncompressed messages after msg_seq_002 -> preserve 6, compact 8 -> 210 + 8 = 218
+    expect(res.ok).toBe(true);
+    expect(res.compactedMessageCount).toBe(8);
+    expect(res.summary?.coveredMessageCount).toBe(218);
+    expect(res.summary?.compactionCount).toBe(16);
+    db.close();
   });
 });
