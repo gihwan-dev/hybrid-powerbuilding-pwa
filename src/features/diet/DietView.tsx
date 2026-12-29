@@ -171,21 +171,30 @@ export function DietView({
         </div>
       </div>
 
-      <A2UISurfaceSlot
-        surfaceId="meal_timeline_top"
-        dateISO={selectedDateISO}
-        onSendChatIntent={(text) => {
-          void sendCoachChatMessage({ text, dateISO: selectedDateISO });
-          if (!isDesktop) onNavigateCoach?.();
-        }}
-      />
-
-      <div className="space-y-4 lg:grid lg:min-h-0 lg:flex-1 lg:grid-cols-12 lg:gap-5 lg:space-y-0">
-        <div className="space-y-4 lg:col-span-5 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-4 lg:space-y-0">
-          <section
-            aria-label="남은 열량과 탄단지 요약"
-            className="shrink-0 space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+      <OverlayScrollArea
+        orientation="vertical"
+        className="lg:min-h-0 lg:flex-1"
+        contentClassName="flex flex-col gap-4 lg:min-h-full xl:h-full"
+      >
+        <div className="space-y-4 xl:grid xl:min-h-0 xl:flex-1 xl:grid-cols-12 xl:gap-5 xl:space-y-0">
+          <OverlayScrollArea
+            orientation="vertical"
+            className="xl:col-span-5 xl:h-full xl:min-h-0"
+            contentClassName="flex flex-col gap-4 xl:min-h-full"
           >
+            <A2UISurfaceSlot
+              surfaceId="meal_timeline_top"
+              dateISO={selectedDateISO}
+              onSendChatIntent={(text) => {
+                void sendCoachChatMessage({ text, dateISO: selectedDateISO });
+                if (!isDesktop) onNavigateCoach?.();
+              }}
+            />
+
+            <section
+              aria-label="남은 열량과 탄단지 요약"
+              className="shrink-0 space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+            >
             <div className="flex items-baseline justify-between gap-2">
               <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684]">
                 남은 열량
@@ -259,7 +268,7 @@ export function DietView({
 
           <section
             aria-label="식단 프로필과 AI 재설계"
-            className="flex flex-col justify-between gap-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:min-h-0 lg:flex-1"
+            className="flex flex-col justify-between gap-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:min-h-0 xl:flex-1"
           >
             <div className="space-y-3">
               <div className="space-y-1">
@@ -333,13 +342,13 @@ export function DietView({
               )}
             </button>
           </section>
-        </div>
+        </OverlayScrollArea>
 
         <section
           aria-label="시간대별 식단 타임라인"
-          className="space-y-3 lg:col-span-7 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:space-y-0 lg:gap-4 lg:rounded-[20px] lg:bg-white lg:p-5 lg:shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+          className="space-y-3 xl:col-span-7 xl:flex xl:h-full xl:min-h-0 xl:flex-col xl:gap-4 xl:space-y-0 xl:rounded-[20px] xl:bg-white xl:p-5 xl:shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
         >
-          <div className="flex shrink-0 items-center justify-between gap-2 px-1 lg:px-0">
+          <div className="flex shrink-0 items-center justify-between gap-2 px-1 xl:px-0">
             <h2 className="text-[16px] font-bold text-[#191F28] lg:text-[18px]">
               시간표 ({sortedSlots.length}개 슬롯)
             </h2>
@@ -349,7 +358,7 @@ export function DietView({
                 triggerHapticLight();
                 setAdjustTarget({ open: true, slot: null, defaultTab: 'manual' });
               }}
-              className="inline-flex min-h-10 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-white px-3.5 text-[13px] font-bold text-[#0064FF] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E8F3FF] lg:bg-[#E8F3FF] lg:shadow-none lg:hover:bg-[#D5E8FF]"
+              className="inline-flex min-h-10 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-white px-3.5 text-[13px] font-bold text-[#0064FF] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E8F3FF] xl:bg-[#E8F3FF] xl:shadow-none xl:hover:bg-[#D5E8FF]"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span>시간 슬롯 추가</span>
@@ -389,7 +398,7 @@ export function DietView({
           ) : null}
 
           {sortedSlots.length === 0 ? (
-            <div className="space-y-4 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:flex lg:flex-1 lg:flex-col lg:items-center lg:justify-center lg:bg-[#F8FAFC] lg:shadow-none">
+            <div className="space-y-4 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:flex xl:flex-1 xl:flex-col xl:items-center xl:justify-center xl:bg-[#F8FAFC] xl:shadow-none">
               <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-[16px] bg-[#E8F3FF] text-[#0064FF]">
                 <Clock className="h-6 w-6" aria-hidden="true" />
               </div>
@@ -441,7 +450,7 @@ export function DietView({
           ) : (
             <OverlayScrollArea
               orientation="vertical"
-              className="lg:min-h-0 lg:flex-1"
+              className="xl:min-h-0 xl:flex-1"
               contentClassName="space-y-3"
             >
               {sortedSlots.map((slot) => {
@@ -457,10 +466,10 @@ export function DietView({
                   <article
                     key={slot.slotId}
                     aria-label={`${slot.timeHHMM} ${slot.label}`}
-                    className={`space-y-3 rounded-[20px] p-4 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:shadow-none ${
+                    className={`space-y-3 rounded-[20px] p-4 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:shadow-none ${
                       isActive
                         ? 'border border-[#0064FF] bg-[#E8F3FF]/30'
-                        : 'border border-[#E5E8EB]/70 bg-white lg:bg-[#F8FAFC]'
+                        : 'border border-[#E5E8EB]/70 bg-white xl:bg-[#F8FAFC]'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -539,6 +548,7 @@ export function DietView({
           )}
         </section>
       </div>
+      </OverlayScrollArea>
 
       <MealAdjustSheet
         open={adjustTarget.open}

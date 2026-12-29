@@ -132,7 +132,7 @@ export function ChatPanel({
 
   const dispatchMessage = async (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || isSending) return;
+    if (!trimmed || isSending || isAiWaiting) return;
     triggerHapticLight();
     setIsSending(true);
     setSendingStartedAtMs(Date.now());
@@ -383,8 +383,9 @@ export function ChatPanel({
             <button
               key={chip}
               type="button"
+              disabled={isSending || isAiWaiting}
               onClick={() => void dispatchMessage(chip)}
-              className="shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-[#E5E8EB] bg-white px-3 py-1.5 text-[12px] font-semibold text-[#4E5968] transition-colors hover:border-[#0064FF] hover:bg-[#E8F3FF] hover:text-[#0064FF]"
+              className="shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-[#E5E8EB] bg-white px-3 py-1.5 text-[12px] font-semibold text-[#4E5968] transition-colors hover:border-[#0064FF] hover:bg-[#E8F3FF] hover:text-[#0064FF] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {chip}
             </button>
@@ -405,9 +406,9 @@ export function ChatPanel({
           />
           <button
             type="submit"
-            disabled={!inputText.trim() || isSending}
+            disabled={!inputText.trim() || isSending || isAiWaiting}
             aria-label="메시지 전송"
-            className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-[12px] bg-[#0064FF] text-white transition-transform hover:bg-[#1B64DA] active:scale-95 disabled:opacity-40"
+            className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-[12px] bg-[#0064FF] text-white transition-transform hover:bg-[#1B64DA] active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Send className="h-4 w-4" aria-hidden="true" />
           </button>

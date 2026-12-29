@@ -333,21 +333,26 @@ export function TodayView({
           )}
         </header>
 
-        <A2UISurfaceSlot
-          surfaceId="today_top"
-          dateISO={todayISO}
-          onSendChatIntent={(text) => {
-            void sendCoachChatMessage({ text, dateISO: todayISO });
-            if (!isDesktop) onNavigateCoach?.();
-          }}
-        />
+        <OverlayScrollArea
+          orientation="vertical"
+          className="lg:min-h-0 lg:flex-1"
+          contentClassName="flex flex-col gap-4 lg:min-h-full lg:gap-5"
+        >
+          <A2UISurfaceSlot
+            surfaceId="today_top"
+            dateISO={todayISO}
+            onSendChatIntent={(text) => {
+              void sendCoachChatMessage({ text, dateISO: todayISO });
+              if (!isDesktop) onNavigateCoach?.();
+            }}
+          />
 
-        <div className="grid grid-cols-1 gap-4 lg:min-h-0 lg:flex-1 lg:grid-cols-2 lg:gap-5">
-          {/* Hero Card 1: 오늘의 AI 운동 */}
-          <section
-            aria-label="오늘의 AI 운동"
-            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:h-full lg:min-h-0 lg:gap-4 lg:space-y-0"
-          >
+          <div className="grid grid-cols-1 gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-2 xl:gap-5">
+            {/* Hero Card 1: 오늘의 AI 운동 */}
+            <section
+              aria-label="오늘의 AI 운동"
+              className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:h-full xl:min-h-0 xl:gap-4 xl:space-y-0"
+            >
             {todayWorkoutPlan ? (
               <>
                 <div className="flex flex-col space-y-3 lg:min-h-0 lg:flex-1">
@@ -422,7 +427,7 @@ export function TodayView({
                   {todayWorkoutPlan.exercises.length > 0 ? (
                     <OverlayScrollArea
                       orientation="vertical"
-                      className="lg:min-h-[140px] lg:flex-1"
+                      className="xl:min-h-[140px] xl:flex-1"
                     >
                       <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
                         {todayWorkoutPlan.exercises.map((ex) => (
@@ -612,7 +617,7 @@ export function TodayView({
           {/* Hero Card 2: 오늘의 식단 시간표 */}
           <section
             aria-label="오늘의 식단 시간표"
-            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:h-full lg:min-h-0 lg:gap-4 lg:space-y-0"
+            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:h-full xl:min-h-0 xl:gap-4 xl:space-y-0"
           >
             {todayMealTimeline && mealSummary ? (
               <div className="flex flex-col space-y-4 lg:min-h-0 lg:flex-1">
@@ -734,7 +739,7 @@ export function TodayView({
 
                 <OverlayScrollArea
                   orientation="vertical"
-                  className="lg:min-h-[140px] lg:flex-1"
+                  className="xl:min-h-[140px] xl:flex-1"
                   contentClassName="space-y-2.5"
                 >
                   {sortedSlots.map((slot) => {
@@ -978,6 +983,7 @@ export function TodayView({
             />
           </section>
         ) : null}
+        </OverlayScrollArea>
       </main>
 
       {!isDesktop && !isWorkoutOverlayActive ? (

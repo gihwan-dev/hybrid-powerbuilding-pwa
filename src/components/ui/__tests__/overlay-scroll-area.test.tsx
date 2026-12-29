@@ -25,6 +25,8 @@ describe('OverlayScrollArea', () => {
     expect(verticalBars).toHaveLength(1);
     expect(verticalBars[0]).toHaveAttribute('data-orientation', 'vertical');
     expect(verticalBars[0]?.className).toContain('absolute');
+    expect(verticalBars[0]?.className).toContain('m-0.5');
+    expect(verticalBars[0]?.className).not.toContain('top-0.5');
     expect(verticalBars[0]?.className).toContain('opacity-0');
     expect(verticalBars[0]?.className).toContain('transition-opacity');
     expect(verticalBars[0]?.className).not.toContain('transition-all');

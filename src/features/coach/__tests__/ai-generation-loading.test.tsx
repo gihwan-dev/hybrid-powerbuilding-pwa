@@ -798,4 +798,271 @@ describe('Immediate AI generation loading UI and progress state', () => {
       await Promise.resolve();
     });
   });
+
+  it('R2-H1: desktop views defer multi-column splits to xl (>=1280px) and wrap left columns & TodayView body in OverlayScrollArea', () => {
+    mockMatchMedia(true);
+    vi.spyOn(hubLocalClient, 'detectLocalHub').mockResolvedValue({
+      detected: false,
+      baseUrl: null,
+    });
+
+    const { container } = render(<App />);
+    const sidebar = screen.getByRole('complementary', {
+      name: '데스크톱 사이드바',
+    });
+    const nav = within(sidebar).getByRole('navigation', { name: '주요 메뉴' });
+
+    // TodayView: body wrapped in OverlayScrollArea and 2-col split uses xl:grid-cols-2 (not lg:grid-cols-2)
+    let main = container.querySelector('main')!;
+    expect(main.querySelector('.overlay-scroll-viewport')).toBeInTheDocument();
+    expect(main.innerHTML).toContain('xl:grid-cols-2');
+    expect(main.innerHTML).not.toContain('lg:grid-cols-2');
+
+    // DietView: uses xl:grid-cols-12 and wraps left column in OverlayScrollArea
+    fireEvent.click(within(nav).getByRole('button', { name: '식단 시간표' }));
+    main = container.querySelector('main')!;
+    expect(main.innerHTML).toContain('xl:grid-cols-12');
+    expect(main.innerHTML).not.toContain('lg:grid-cols-12');
+    expect(
+      main.querySelectorAll('.overlay-scroll-viewport').length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // DashboardView: uses xl:grid-cols-12 and wraps both left & right columns in OverlayScrollArea
+    fireEvent.click(within(nav).getByRole('button', { name: '사이클과 신체' }));
+    main = container.querySelector('main')!;
+    expect(main.innerHTML).toContain('xl:grid-cols-12');
+    expect(main.innerHTML).not.toContain('lg:grid-cols-12');
+    expect(
+      main.querySelectorAll('.overlay-scroll-viewport').length,
+    ).toBeGreaterThanOrEqual(3);
+  });
+
+  it('R2-M1: disables ChatPanel chips/send while waiting and times out consecutive pending messages independently via per-messageId map', async () => {
+    const { unmount } = render(<ChatPanel variant="page" />);
+
+    fireEvent.click(
+      screen.getByRole('button', { name: '오늘 운동 새로 짜줘' }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Quick chips and send button disabled while waiting
+    expect(
+      screen.getByRole('button', { name: '오늘 운동 새로 짜줘' }),
+    ).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('AI 코치 메시지 입력'), {
+      target: { value: '추가 질문' },
+    });
+    expect(
+      screen.getByRole('button', { name: '메시지 전송' }),
+    ).toBeDisabled();
+    unmount();
+
+    // Even if two consecutive messages are dispatched programmatically, each keeps its own timeout
+    const msg1 = await sendCoachChatMessage({
+      text: '첫 번째 메시지',
+      dateISO: SAMPLE_DATE,
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+    });
+    const msg2 = await sendCoachChatMessage({
+      text: '두 번째 메시지',
+      dateISO: SAMPLE_DATE,
+    });
+    expect(msg1).not.toBeNull();
+    expect(msg2).not.toBeNull();
+
+    // Advance so msg1 hits 190s timeout first, then 5s later msg2 hits 190s timeout
+    await act(async () => {
+      vi.advanceTimersByTime(AI_FALLBACK_TIMEOUT_MS - 4_000);
+      await Promise.resolve();
+    });
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.find((m) => m.messageId === msg1!.messageId)?.status,
+    ).toBe('failed');
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.find((m) => m.messageId === msg2!.messageId)?.status,
+    ).toBe('pending');
+
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+      await Promise.resolve();
+    });
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.find((m) => m.messageId === msg2!.messageId)?.status,
+    ).toBe('failed');
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+  });
+
+  it('R2-M2: ignores stale previous failed lastAiRun ID when retrying within 5 seconds and only stops on a new failed run ID', async () => {
+    const staleFailedRun = {
+      id: 'run_old_failed',
+      trigger: `today_plans:meal:${SAMPLE_DATE}`,
+      provider: 'agy' as const,
+      status: 'failed' as const,
+      startedAt: '2026-12-29T09:59:58.000Z',
+      finishedAt: '2026-12-29T09:59:59.000Z',
+      basedOnSeq: 1,
+      producedPlanRevision: null,
+      producedCoachRevision: null,
+      errorMessage: '이전 실패',
+      summary: null,
+    };
+
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    useHubDetectionStore.getState().setCachedStatus({
+      relayUrl: null,
+      relayConnected: false,
+      relayState: 'unconfigured',
+      relayAuthError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      lastPulledSeq: 1,
+      hubDeviceId: 'hub-1',
+      aiConfig: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+      activeAiRun: null,
+      lastAiRun: staleFailedRun,
+      pendingOutboundCount: 0,
+    });
+
+    let currentLastRun = staleFailedRun;
+    vi.spyOn(hubLocalClient, 'generateTodayPlans').mockResolvedValue({
+      accepted: true,
+      status: 'queued',
+      dateISO: SAMPLE_DATE,
+      scope: 'meal',
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+    vi.spyOn(hubLocalClient, 'getStatus').mockImplementation(async () => ({
+      relayUrl: null,
+      relayConnected: false,
+      relayState: 'unconfigured',
+      relayAuthError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      lastPulledSeq: 1,
+      hubDeviceId: 'hub-1',
+      aiConfig: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+      activeAiRun: null,
+      lastAiRun: currentLastRun,
+      pendingOutboundCount: 0,
+    }));
+
+    await requestGenerateTodayPlans('meal', SAMPLE_DATE);
+
+    // Tick 1: Hub still reports stale run_old_failed (within 5s window) -> must KEEP waiting!
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS);
+      await Promise.resolve();
+    });
+    expect(useAiGenerationStore.getState().meal?.active).toBe(true);
+
+    // Tick 2: Hub reports a NEW failed run ID -> stops immediately
+    currentLastRun = {
+      ...staleFailedRun,
+      id: 'run_new_failed',
+      startedAt: '2026-12-29T10:00:00.000Z',
+      finishedAt: '2026-12-29T10:00:03.000Z',
+      errorMessage: '새 시도 실패',
+    };
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS);
+      await Promise.resolve();
+    });
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+  });
+
+  it('R2-L2: stops active hub generate poller immediately when store receives plan externally', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    vi.spyOn(hubLocalClient, 'generateTodayPlans').mockResolvedValue({
+      accepted: true,
+      status: 'queued',
+      dateISO: SAMPLE_DATE,
+      scope: 'workout',
+    });
+    const v3Spy = vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+    vi.spyOn(hubLocalClient, 'getStatus').mockResolvedValue({
+      relayUrl: null,
+      relayConnected: false,
+      relayState: 'unconfigured',
+      relayAuthError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      lastPulledSeq: 1,
+      hubDeviceId: 'hub-1',
+      aiConfig: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+      activeAiRun: null,
+      lastAiRun: null,
+      pendingOutboundCount: 0,
+    });
+
+    await requestGenerateTodayPlans('workout', SAMPLE_DATE);
+    expect(useAiGenerationStore.getState().workout?.active).toBe(true);
+
+    // External update delivers the workout plan into store before polling ticks
+    act(() => {
+      useWorkoutStore.getState().upsertDailyWorkoutPlan(GENERATED_WORKOUT_PLAN);
+    });
+
+    expect(useAiGenerationStore.getState().workout).toBeNull();
+
+    // Advancing timers must trigger ZERO background /api/v3/state polls
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+      await Promise.resolve();
+    });
+    expect(v3Spy).not.toHaveBeenCalled();
+  });
 });

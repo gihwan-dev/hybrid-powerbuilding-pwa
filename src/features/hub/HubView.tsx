@@ -702,13 +702,18 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         </p>
       ) : null}
 
-      <div className="space-y-5 lg:grid lg:min-h-0 lg:flex-1 lg:grid-cols-12 lg:gap-5 lg:space-y-0">
-        {/* Left column: Hub status + Pairing + Devices */}
-        <OverlayScrollArea
-          orientation="vertical"
-          className="lg:col-span-6 lg:h-full lg:min-h-0"
-          contentClassName="flex flex-col gap-4 lg:min-h-full"
-        >
+      <OverlayScrollArea
+        orientation="vertical"
+        className="lg:min-h-0 lg:flex-1"
+        contentClassName="flex flex-col gap-5 lg:min-h-full xl:h-full"
+      >
+        <div className="space-y-5 xl:grid xl:min-h-0 xl:flex-1 xl:grid-cols-12 xl:gap-5 xl:space-y-0">
+          {/* Left column: Hub status + Pairing + Devices */}
+          <OverlayScrollArea
+            orientation="vertical"
+            className="xl:col-span-6 xl:h-full xl:min-h-0"
+            contentClassName="flex flex-col gap-4 xl:min-h-full"
+          >
           {/* 1. 허브 상태 히어로 카드 */}
           <section
             aria-label="허브 상태"
@@ -907,7 +912,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           {/* 3. 연결된 기기 목록 카드 */}
           <section
             aria-label="연결된 기기 목록"
-            className="space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] lg:flex-1"
+            className="space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] xl:flex-1"
           >
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -1027,8 +1032,8 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         {/* Right column: Personal AI Config + Recent AI Run History */}
         <OverlayScrollArea
           orientation="vertical"
-          className="lg:col-span-6 lg:h-full lg:min-h-0"
-          contentClassName="flex flex-col gap-4 lg:min-h-full"
+          className="xl:col-span-6 xl:h-full xl:min-h-0"
+          contentClassName="flex flex-col gap-4 xl:min-h-full"
         >
           {/* 4. 개인 AI 코치 실행기 카드 */}
           <section
@@ -1191,7 +1196,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           {/* 5. 최근 AI 실행 이력 카드 */}
           <section
             aria-label="최근 AI 실행 이력"
-            className="flex flex-col space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] lg:min-h-0 lg:flex-1"
+            className="flex flex-col space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] xl:min-h-0 xl:flex-1"
           >
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div>
@@ -1216,7 +1221,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
             ) : (
               <OverlayScrollArea
                 orientation="vertical"
-                className="lg:min-h-[180px] lg:flex-1"
+                className="xl:min-h-[180px] xl:flex-1"
               >
                 <ul className="space-y-2.5">
                   {aiRuns.map((run) => {
@@ -1267,6 +1272,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           </section>
         </OverlayScrollArea>
       </div>
+      </OverlayScrollArea>
     </main>
   );
 }

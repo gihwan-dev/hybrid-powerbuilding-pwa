@@ -136,7 +136,7 @@ export function OverlayScrollArea({
         <ScrollArea.Scrollbar
           orientation="vertical"
           keepMounted
-          className="overlay-scroll-bar absolute top-0.5 right-0.5 bottom-0.5 z-20 flex w-1.5 touch-none select-none rounded-full p-0 opacity-0 transition-opacity duration-200 data-[hovering]:opacity-100 data-[scrolling]:opacity-100"
+          className="overlay-scroll-bar absolute z-20 m-0.5 flex w-1.5 touch-none select-none rounded-full opacity-0 transition-opacity duration-200 data-[hovering]:opacity-100 data-[scrolling]:opacity-100"
         >
           <ScrollArea.Thumb className="w-full rounded-full bg-[#191F28]/20 transition-colors duration-150 hover:bg-[#191F28]/35" />
         </ScrollArea.Scrollbar>
@@ -146,7 +146,7 @@ export function OverlayScrollArea({
         <ScrollArea.Scrollbar
           orientation="horizontal"
           keepMounted
-          className="overlay-scroll-bar absolute right-0.5 bottom-0.5 left-0.5 z-20 flex h-1.5 touch-none select-none rounded-full p-0 opacity-0 transition-opacity duration-200 data-[hovering]:opacity-100 data-[scrolling]:opacity-100"
+          className="overlay-scroll-bar absolute z-20 m-0.5 flex h-1.5 touch-none select-none rounded-full opacity-0 transition-opacity duration-200 data-[hovering]:opacity-100 data-[scrolling]:opacity-100"
         >
           <ScrollArea.Thumb className="h-full rounded-full bg-[#191F28]/20 transition-colors duration-150 hover:bg-[#191F28]/35" />
         </ScrollArea.Scrollbar>

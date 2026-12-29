@@ -215,9 +215,18 @@ export function DashboardView({
         </div>
       </header>
 
-      <div className="space-y-4 lg:grid lg:min-h-0 lg:flex-1 lg:grid-cols-12 lg:gap-5 lg:space-y-0">
-        {/* Left column: Cycle + Body KPIs */}
-        <div className="space-y-4 lg:col-span-5 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-4 lg:space-y-0">
+      <OverlayScrollArea
+        orientation="vertical"
+        className="lg:min-h-0 lg:flex-1"
+        contentClassName="flex flex-col gap-4 lg:min-h-full xl:h-full"
+      >
+        <div className="space-y-4 xl:grid xl:min-h-0 xl:flex-1 xl:grid-cols-12 xl:gap-5 xl:space-y-0">
+          {/* Left column: Cycle + Body KPIs */}
+          <OverlayScrollArea
+            orientation="vertical"
+            className="xl:col-span-5 xl:h-full xl:min-h-0"
+            contentClassName="flex flex-col gap-4 xl:min-h-full"
+          >
           {/* Card 1: 현재 사이클 방향 */}
           <section
             aria-label="현재 사이클 방향"
@@ -271,13 +280,13 @@ export function DashboardView({
           {/* Card 2: 신체 핵심 지표 2x2 그리드 */}
           <section
             aria-label="신체 핵심 지표"
-            className="flex flex-col space-y-3.5 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:min-h-0 lg:flex-1"
+            className="flex flex-col space-y-3.5 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:min-h-0 xl:flex-1"
           >
             <h2 className="shrink-0 text-[17px] font-bold text-[#191F28]">
               신체 핵심 지표
             </h2>
 
-            <div className="grid grid-cols-2 gap-2.5 lg:flex-1">
+            <div className="grid grid-cols-2 gap-2.5 xl:flex-1">
               {/* 1. 7일 평균 체중 */}
               <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
                 <span className="text-[12px] font-semibold text-[#6B7684]">
@@ -362,19 +371,19 @@ export function DashboardView({
               </div>
             </div>
           </section>
-        </div>
+          </OverlayScrollArea>
 
-        {/* Right column: Trend Chart + A2UI Widgets + Deep Analytics */}
-        <OverlayScrollArea
-          orientation="vertical"
-          className="lg:col-span-7 lg:h-full lg:min-h-0"
-          contentClassName="flex flex-col gap-4 lg:min-h-full"
-        >
-          {/* Card 3: 최근 체중 및 칼로리 준수 추세 */}
-          <section
-            aria-label="최근 체중 및 칼로리 준수 추세"
-            className="flex flex-col justify-between space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:flex-1"
+          {/* Right column: Trend Chart + A2UI Widgets + Deep Analytics */}
+          <OverlayScrollArea
+            orientation="vertical"
+            className="xl:col-span-7 xl:h-full xl:min-h-0"
+            contentClassName="flex flex-col gap-4 xl:min-h-full"
           >
+            {/* Card 3: 최근 체중 및 칼로리 준수 추세 */}
+            <section
+              aria-label="최근 체중 및 칼로리 준수 추세"
+              className="flex flex-col justify-between space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:flex-1"
+            >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[17px] font-bold text-[#191F28]">
                 최근 체중 및 칼로리 준수 추세
@@ -418,6 +427,7 @@ export function DashboardView({
           </CollapsibleSection>
         </OverlayScrollArea>
       </div>
+      </OverlayScrollArea>
 
       <BodyCheckInSheet
         open={isBodyCheckInOpen}
