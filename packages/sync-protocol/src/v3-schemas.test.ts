@@ -7,6 +7,7 @@ import {
   A2UISurfaceSchema,
   AiActivityStepSchema,
   ChatMessageSchema,
+  ChatProposalSchema,
   ChatSessionSummarySchema,
   CoachMemoryItemSchema,
   DailyMealTimelineSchema,
@@ -14,6 +15,8 @@ import {
   DietProfileSchema,
   DynamicFormSchemaDefSchema,
   DynamicRecordSchema,
+  WorkoutLogCompletionSchema,
+  WorkoutSessionSyncSchema,
   canRoleWriteEntity,
   type A2UINode,
 } from './index';
@@ -645,5 +648,187 @@ describe('CoachMemoryItemSchema, ChatSessionSummarySchema & AiActivityStepSchema
       `{"__proto__":{"polluted":true},"stepId":"step_1","kind":"context","label":"조회","status":"done","startedAt":"${NOW_ISO}"}`,
     ) as unknown;
     expect(AiActivityStepSchema.safeParse(protoStep).success).toBe(false);
+  });
+});
+
+describe('WorkoutLogCompletionSchema, ChatProposalSchema (7th kind), and WorkoutSessionSyncSchema', () => {
+  const validCompletionProposal = {
+    kind: 'workout_log_completion' as const,
+    proposalId: 'prop_pt_back_20261228',
+    summary: '등 PT 2종목 7세트 완료 기록을 오늘 운동에 반영해요.',
+    completion: {
+      dateISO: '2026-12-28',
+      title: '등 PT 완료 기록',
+      sessionKind: 'pt' as const,
+      mergeMode: 'replace' as const,
+      durationMinutes: 60,
+      overallNotes: '견갑 하강과 지면 압력 유지 집중',
+      exercises: [
+        {
+          exerciseId: 'straight_arm_pulldown',
+          name: '스트레이트 암 풀다운',
+          muscleGroup: 'back',
+          note: '팔 진행 방향 발 같이 누르기',
+          sets: [
+            { setNumber: 1, weightKg: 20, reps: 20, isWarmup: true },
+            { setNumber: 2, weightKg: 25, reps: 10 },
+            { setNumber: 3, weightKg: 30, reps: 10 },
+            { setNumber: 4, weightKg: 35, reps: 10, rir: 2 },
+            { setNumber: 5, weightKg: 35, reps: 10, rir: 1.5 },
+          ],
+        },
+        {
+          exerciseId: 'assisted_pullup',
+          name: '어시스트 풀업',
+          muscleGroup: 'back',
+          sets: [
+            { setNumber: 1, weightKg: 0, reps: 12 },
+            { setNumber: 2, weightKg: 0, reps: 10 },
+          ],
+        },
+      ],
+      updatedAt: NOW_ISO,
+    },
+  };
+
+  it('validates workout_log_completion proposal inside ChatProposalSchema and ChatMessageSchema', () => {
+    const parsedProposal = ChatProposalSchema.parse(validCompletionProposal);
+    expect(parsedProposal.kind).toBe('workout_log_completion');
+    if (parsedProposal.kind === 'workout_log_completion') {
+      expect(parsedProposal.completion.exercises).toHaveLength(2);
+      expect(parsedProposal.completion.exercises[1]?.sets[0]?.weightKg).toBe(0);
+    }
+
+    const msg = ChatMessageSchema.parse({
+      messageId: 'msg_ai_pt_1',
+      role: 'assistant',
+      text: '오늘 등 PT 완료 기록을 정리했어요.',
+      createdAt: NOW_ISO,
+      status: 'completed',
+      proposals: [validCompletionProposal],
+    });
+    expect(msg.proposals).toHaveLength(1);
+    expect(msg.proposals?.[0]?.kind).toBe('workout_log_completion');
+  });
+
+  it('blocks prototype pollution keys, secret values, and invalid exercise/set shapes', () => {
+    const protoCompletion = JSON.parse(
+      `{"__proto__":{"polluted":true},"dateISO":"2026-12-28","title":"등 PT","sessionKind":"pt","mergeMode":"replace","exercises":[{"exerciseId":"lat_pulldown","name":"랫 풀다운","muscleGroup":"back","sets":[{"setNumber":1,"weightKg":40,"reps":10}]}],"updatedAt":"${NOW_ISO}"}`,
+    ) as unknown;
+    expect(WorkoutLogCompletionSchema.safeParse(protoCompletion).success).toBe(
+      false,
+    );
+
+    expect(
+      ChatProposalSchema.safeParse({
+        ...validCompletionProposal,
+        proposalId: 'constructor',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChatProposalSchema.safeParse({
+        ...validCompletionProposal,
+        completion: {
+          ...validCompletionProposal.completion,
+          exercises: [
+            {
+              exerciseId: 'prototype',
+              name: '위험 키',
+              muscleGroup: 'back',
+              sets: [{ setNumber: 1, weightKg: 20, reps: 10 }],
+            },
+          ],
+        },
+      }).success,
+    ).toBe(false);
+
+    const fakeToken = 'sk' + '-test123456789012345678901234';
+    expect(
+      ChatProposalSchema.safeParse({
+        ...validCompletionProposal,
+        completion: {
+          ...validCompletionProposal.completion,
+          overallNotes: `누출 ${fakeToken}`,
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChatProposalSchema.safeParse({
+        ...validCompletionProposal,
+        summary: `요약 ${fakeToken}`,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WorkoutLogCompletionSchema.safeParse({
+        ...validCompletionProposal.completion,
+        exercises: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WorkoutLogCompletionSchema.safeParse({
+        ...validCompletionProposal.completion,
+        exercises: [
+          {
+            exerciseId: 'INVALID SLUG!',
+            name: '잘못된 슬러그',
+            muscleGroup: 'back',
+            sets: [{ setNumber: 1, weightKg: 20, reps: 10 }],
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates WorkoutSessionSyncSchema and rejects prototype pollution or secret keys', () => {
+    const validSession = WorkoutSessionSyncSchema.parse({
+      id: 'pt_workout_20261228_abc123',
+      dateISO: '2026-12-28',
+      dayKey: 'mon',
+      cycleWeek: 2,
+      title: '등 PT 완료 기록',
+      sessionKind: 'pt',
+      durationMinutes: 55,
+      note: '트레이너 큐잉 메모',
+      updatedAt: NOW_ISO,
+      exercises: [
+        {
+          exerciseId: 'lat_pulldown',
+          exerciseName: '랫 풀다운',
+          role: 'accessory',
+          muscleGroup: 'back',
+          note: '견갑 하강 집중',
+          usedAlternative: false,
+          sets: [
+            {
+              setNumber: 1,
+              weightKg: 40,
+              actualReps: 12,
+              rir: 2,
+              completed: true,
+            },
+          ],
+        },
+      ],
+    });
+    expect(validSession.id).toBe('pt_workout_20261228_abc123');
+
+    const protoSession = JSON.parse(
+      `{"__proto__":{"polluted":true},"id":"pt_1","dateISO":"2026-12-28","dayKey":"mon","cycleWeek":1,"title":"테스트","exercises":[{"exerciseId":"ex_1","exerciseName":"로우","role":"accessory","usedAlternative":false,"sets":[{"setNumber":1,"weightKg":30,"actualReps":10,"rir":null,"completed":true}]}]}`,
+    ) as unknown;
+    expect(WorkoutSessionSyncSchema.safeParse(protoSession).success).toBe(
+      false,
+    );
+
+    const fakePat = 'github_' + 'pat_11ABCDEF0123456789_secretValue999';
+    expect(
+      WorkoutSessionSyncSchema.safeParse({
+        ...validSession,
+        note: `토큰 ${fakePat}`,
+      }).success,
+    ).toBe(false);
   });
 });

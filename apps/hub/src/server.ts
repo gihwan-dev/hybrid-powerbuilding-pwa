@@ -20,6 +20,8 @@ import {
   PairCreateRequestSchema,
   SecretPayloadError,
   TIME_HHMM_REGEX,
+  WORKOUT_SESSION_ID_REGEX,
+  WorkoutSessionSyncSchema,
   assertNoSecretKeysInPayload,
   findPrototypePollutionPaths,
   isForbiddenPrototypeKey,
@@ -105,6 +107,7 @@ const LOCAL_HUB_WRITABLE_V3_ENTITY_TYPES = [
   'a2ui_surface',
   'dynamic_form_schema',
   'dynamic_record',
+  'workout_session',
 ] as const;
 
 type LocalHubWritableV3EntityType =
@@ -205,6 +208,15 @@ function validateV3EntityKeyFormat(
         return {
           ok: false,
           error: `Invalid dynamic_record entityKey "${entityKey}"`,
+        };
+      }
+      return { ok: true };
+    }
+    case 'workout_session': {
+      if (!WORKOUT_SESSION_ID_REGEX.test(entityKey)) {
+        return {
+          ok: false,
+          error: `Invalid workout_session entityKey "${entityKey}"`,
         };
       }
       return { ok: true };
@@ -480,6 +492,34 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.recordedAt,
+        revision: null,
+      };
+    }
+    case 'workout_session': {
+      const parsed = WorkoutSessionSyncSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid workout_session payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      if (parsed.data.id !== entityKey) {
+        return {
+          ok: false,
+          error: `entityKey "${entityKey}" must match workout_session id "${parsed.data.id}"`,
+        };
+      }
+      const resolvedUpdatedAt =
+        explicitClientUpdatedAt ?? parsed.data.updatedAt ?? fallbackNowIso;
+      const normalizedData: Record<string, unknown> = {
+        ...parsed.data,
+        updatedAt: parsed.data.updatedAt ?? resolvedUpdatedAt,
+      };
+      return {
+        ok: true,
+        data: normalizedData,
+        clientUpdatedAt: resolvedUpdatedAt,
         revision: null,
       };
     }

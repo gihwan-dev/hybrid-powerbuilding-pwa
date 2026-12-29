@@ -1341,6 +1341,20 @@ export interface WorkoutStoreActions {
     record: AppliedProposalRecord,
   ) => AppliedProposalRecord | null;
   removeAppliedProposal: (proposalId: string) => void;
+  upsertWeightSessionLog: (
+    log: WeightSessionLog,
+    options?: { clearDraftForDate?: boolean },
+  ) => WeightSessionLog | null;
+  removeWeightSessionLog: (sessionId: string) => void;
+  applyWorkoutLogCompletionTransaction: (params: {
+    dateISO: string;
+    nextLog: WeightSessionLog;
+    removeSessionIds?: readonly string[];
+  }) => WeightSessionLog | null;
+  restoreWorkoutLogsTransaction: (params: {
+    removeSessionIds?: readonly string[];
+    restoreLogs?: readonly WeightSessionLog[];
+  }) => void;
   saveDynamicWorkoutLog: (
     input: SaveDynamicWorkoutLogInput,
   ) => LastCompletedSummary | null;
@@ -1353,6 +1367,7 @@ export interface WorkoutStoreActions {
 
 export interface WorkoutStoreState extends PersistedAppState {
   isWorkoutOverlayOpen: boolean;
+  workoutDraftClearedAtByDate: Record<string, number>;
 }
 
 export type WorkoutStore = WorkoutStoreState & WorkoutStoreActions;
@@ -1385,6 +1400,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
     return {
       ...initialPersisted,
       isWorkoutOverlayOpen: false,
+      workoutDraftClearedAtByDate: {},
 
       selectDay: (dayKey) => {
         commitPersisted(() => ({ selectedDayOverride: dayKey }));
@@ -2335,6 +2351,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           dietCycle: state.dietCycle,
           trainingGoal: cloneTrainingGoal(state.trainingGoal),
           isWorkoutOverlayOpen: false,
+          workoutDraftClearedAtByDate: {},
         }));
       },
 
@@ -2347,6 +2364,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           dietCycle: state.dietCycle,
           trainingGoal: cloneTrainingGoal(state.trainingGoal),
           isWorkoutOverlayOpen: false,
+          workoutDraftClearedAtByDate: {},
         }));
       },
 
@@ -3451,6 +3469,217 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         });
       },
 
+      upsertWeightSessionLog: (log, options) => {
+        if (findPrototypePollutionPaths(log, 'workout_session').length > 0) {
+          return null;
+        }
+        const parsed = WeightSessionLogSchema.safeParse(log);
+        if (!parsed.success) return null;
+        if (findSecretIssuesInPayload(parsed.data, 'workout_session').length > 0) {
+          return null;
+        }
+        const storedLog = cloneDeep(parsed.data);
+        commitPersisted((state) => {
+          const exists = state.weightLogs.some((item) => item.id === storedLog.id);
+          const nextWeightLogs = exists
+            ? state.weightLogs.map((item) =>
+                item.id === storedLog.id ? storedLog : item,
+              )
+            : [...state.weightLogs, storedLog];
+          const shouldClearActive =
+            Boolean(options?.clearDraftForDate) &&
+            state.activeSession?.dateISO === storedLog.dateISO;
+          return {
+            weightLogs: nextWeightLogs,
+            ...(shouldClearActive
+              ? { activeSession: null, isWorkoutOverlayOpen: false }
+              : {}),
+            ...(options?.clearDraftForDate
+              ? {
+                  workoutDraftClearedAtByDate: {
+                    ...state.workoutDraftClearedAtByDate,
+                    [storedLog.dateISO]:
+                      (state.workoutDraftClearedAtByDate[storedLog.dateISO] ??
+                        0) + 1,
+                  },
+                }
+              : {}),
+            syncMeta: markLogDatePending(state.syncMeta, storedLog.dateISO, true),
+          };
+        });
+        return cloneDeep(storedLog);
+      },
+
+      removeWeightSessionLog: (sessionId) => {
+        const trimmed = sessionId.trim();
+        if (!trimmed) return;
+        commitPersisted((state) => {
+          const target = state.weightLogs.find((item) => item.id === trimmed);
+          if (!target) return null;
+          return {
+            weightLogs: state.weightLogs.filter((item) => item.id !== trimmed),
+            syncMeta: markLogDatePending(state.syncMeta, target.dateISO, true),
+          };
+        });
+      },
+
+      applyWorkoutLogCompletionTransaction: (params) => {
+        if (
+          findPrototypePollutionPaths(params.nextLog, 'workout_session').length > 0
+        ) {
+          return null;
+        }
+        const parsed = WeightSessionLogSchema.safeParse(params.nextLog);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'workout_session').length > 0
+        ) {
+          return null;
+        }
+        const storedLog = cloneDeep(parsed.data);
+        const removeSet = new Set(params.removeSessionIds ?? []);
+        removeSet.delete(storedLog.id);
+
+        commitPersisted((state) => {
+          const filtered = state.weightLogs.filter(
+            (item) => !removeSet.has(item.id),
+          );
+          const exists = filtered.some((item) => item.id === storedLog.id);
+          const nextWeightLogs = exists
+            ? filtered.map((item) =>
+                item.id === storedLog.id ? storedLog : item,
+              )
+            : [...filtered, storedLog];
+
+          const historicalPeakOneRm = extractHistoricalMaxLiftE1rms(
+            state.weightLogs.filter(
+              (item) => item.id !== storedLog.id && !removeSet.has(item.id),
+            ),
+            state.userProfile.baseOneRm,
+          );
+          const sessionPeakOneRm = extractHistoricalMaxLiftE1rms([storedLog], {
+            bench: 0,
+            squat: 0,
+            deadlift: 0,
+            ohp: 0,
+          });
+          const updatedOneRm = extractCurrentLiftE1rms(
+            nextWeightLogs,
+            state.userProfile.baseOneRm,
+          );
+          const newPrLabels: string[] = [];
+          (['bench', 'squat', 'deadlift', 'ohp'] as const).forEach((lift) => {
+            if (sessionPeakOneRm[lift] > historicalPeakOneRm[lift]) {
+              newPrLabels.push(
+                `${LIFT_LABELS[lift]} e1RM ${sessionPeakOneRm[lift]}kg`,
+              );
+            }
+          });
+          const sbdTotalKg = roundToHalf(
+            updatedOneRm.bench + updatedOneRm.squat + updatedOneRm.deadlift,
+          );
+          let completedSetCount = 0;
+          let totalTonnage = 0;
+          for (const ex of storedLog.exercises) {
+            for (const set of ex.sets) {
+              if (!set.completed) continue;
+              completedSetCount += 1;
+              totalTonnage += set.weightKg * set.actualReps;
+            }
+          }
+          const summary: LastCompletedSummary = {
+            sessionId: storedLog.id,
+            dateISO: storedLog.dateISO,
+            dayKey: storedLog.dayKey,
+            title: storedLog.title,
+            tonnageKg: Math.round(totalTonnage),
+            completedSetCount,
+            durationMinutes: storedLog.durationMinutes ?? 0,
+            newPrLabels,
+            updatedOneRm,
+            sbdTotalKg,
+          };
+
+          const shouldClearActive =
+            state.activeSession?.dateISO === params.dateISO;
+
+          return {
+            weightLogs: nextWeightLogs,
+            lastCompletedSummary: summary,
+            ...(shouldClearActive
+              ? { activeSession: null, isWorkoutOverlayOpen: false }
+              : {}),
+            workoutDraftClearedAtByDate: {
+              ...state.workoutDraftClearedAtByDate,
+              [params.dateISO]:
+                (state.workoutDraftClearedAtByDate[params.dateISO] ?? 0) + 1,
+            },
+            syncMeta: markLogDatePending(
+              state.syncMeta,
+              storedLog.dateISO,
+              true,
+            ),
+          };
+        });
+
+        return cloneDeep(storedLog);
+      },
+
+      restoreWorkoutLogsTransaction: (params) => {
+        const removeSet = new Set(params.removeSessionIds ?? []);
+        const validRestoreLogs: WeightSessionLog[] = [];
+        for (const candidate of params.restoreLogs ?? []) {
+          if (
+            findPrototypePollutionPaths(candidate, 'workout_session').length > 0
+          ) {
+            continue;
+          }
+          const parsed = WeightSessionLogSchema.safeParse(candidate);
+          if (!parsed.success) continue;
+          if (
+            findSecretIssuesInPayload(parsed.data, 'workout_session').length > 0
+          ) {
+            continue;
+          }
+          validRestoreLogs.push(cloneDeep(parsed.data));
+        }
+
+        commitPersisted((state) => {
+          let nextWeightLogs = state.weightLogs.filter(
+            (item) => !removeSet.has(item.id),
+          );
+          let nextSyncMeta = state.syncMeta;
+          for (const removed of state.weightLogs) {
+            if (removeSet.has(removed.id)) {
+              nextSyncMeta = markLogDatePending(
+                nextSyncMeta,
+                removed.dateISO,
+                true,
+              );
+            }
+          }
+          for (const restored of validRestoreLogs) {
+            const exists = nextWeightLogs.some(
+              (item) => item.id === restored.id,
+            );
+            nextWeightLogs = exists
+              ? nextWeightLogs.map((item) =>
+                  item.id === restored.id ? restored : item,
+                )
+              : [...nextWeightLogs, restored];
+            nextSyncMeta = markLogDatePending(
+              nextSyncMeta,
+              restored.dateISO,
+              true,
+            );
+          }
+          return {
+            weightLogs: nextWeightLogs,
+            syncMeta: nextSyncMeta,
+          };
+        });
+      },
+
       saveDynamicWorkoutLog: (input) => {
         const validDate = IsoDateSchema.safeParse(input.dateISO);
         const dateISO = validDate.success ? validDate.data : getLocalTodayIso();
@@ -3530,14 +3759,17 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         let createdSummary: LastCompletedSummary | null = null;
 
         commitPersisted((state) => {
+          const nowIso = new Date().toISOString();
           const rawSessionLog: WeightSessionLog = {
             id: sessionId,
             dateISO,
             dayKey,
             cycleWeek: state.currentCycleWeek,
             title: trimmedTitle,
+            sessionKind: 'ai_dynamic',
             durationMinutes,
             ...(input.note?.trim() ? { note: input.note.trim().slice(0, 300) } : {}),
+            updatedAt: nowIso,
             exercises: cleanExercises,
           };
 
@@ -3602,9 +3834,17 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         commitPersisted((state) => {
           const target = state.weightLogs.find((item) => item.id === sessionId);
           if (!target) return null;
+          const prevMs = target.updatedAt ? Date.parse(target.updatedAt) : 0;
+          const nextMs = Math.max(
+            Date.now(),
+            Number.isFinite(prevMs) ? prevMs + 1 : Date.now(),
+          );
+          const nextUpdatedAt = new Date(nextMs).toISOString();
           return {
             weightLogs: state.weightLogs.map((item) =>
-              item.id === sessionId ? { ...item, note: trimmed } : item,
+              item.id === sessionId
+                ? { ...item, note: trimmed, updatedAt: nextUpdatedAt }
+                : item,
             ),
             syncMeta: markLogDatePending(state.syncMeta, target.dateISO),
           };

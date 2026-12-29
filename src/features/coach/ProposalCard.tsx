@@ -9,12 +9,14 @@ import {
   Compass,
   Dumbbell,
   LayoutGrid,
+  RotateCcw,
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { triggerHapticSuccess } from '../../components/ui';
 import { CYCLE_PHASE_META } from '../../domain/mesocycle';
+import type { WeightSessionLog } from '../../domain/types';
 import { useWorkoutStore } from '../../store/workout-store';
 import {
   buildDefaultSurfaceForSchema,
@@ -22,13 +24,16 @@ import {
   persistV3EntityToLocalHub,
 } from './chat-service';
 import {
+  formatCompletedExerciseSetsSummary,
   nextMonotonicIsoTimestamp,
   prepareA2uiSurfaceForApply,
   prepareDietProfileForApply,
   prepareDynamicFormSchemaForApply,
   prepareMealTimelineForApply,
+  prepareWorkoutLogCompletionForApply,
   prepareWorkoutPlanForApply,
   resolveProposalApplyStatus,
+  summarizeWorkoutLogCompletion,
 } from './proposal-apply';
 
 const SURFACE_LABELS: Record<A2UISurfaceId, string> = {
@@ -66,6 +71,7 @@ export function ProposalCard({
   const cycleHistory = useWorkoutStore((s) => s.cycleHistory);
   const a2uiSurfaces = useWorkoutStore((s) => s.a2uiSurfaces);
   const dynamicFormSchemas = useWorkoutStore((s) => s.dynamicFormSchemas);
+  const weightLogs = useWorkoutStore((s) => s.weightLogs);
   const appliedProposals = useWorkoutStore((s) => s.appliedProposals);
 
   const upsertDailyWorkoutPlan = useWorkoutStore((s) => s.upsertDailyWorkoutPlan);
@@ -79,6 +85,12 @@ export function ProposalCard({
   const removeDynamicFormSchema = useWorkoutStore((s) => s.removeDynamicFormSchema);
   const upsertA2uiSurface = useWorkoutStore((s) => s.upsertA2uiSurface);
   const removeA2uiSurface = useWorkoutStore((s) => s.removeA2uiSurface);
+  const applyWorkoutLogCompletionTransaction = useWorkoutStore(
+    (s) => s.applyWorkoutLogCompletionTransaction,
+  );
+  const restoreWorkoutLogsTransaction = useWorkoutStore(
+    (s) => s.restoreWorkoutLogsTransaction,
+  );
   const recordAppliedProposal = useWorkoutStore((s) => s.recordAppliedProposal);
   const removeAppliedProposal = useWorkoutStore((s) => s.removeAppliedProposal);
 
@@ -92,10 +104,77 @@ export function ProposalCard({
     cycleHistory,
     a2uiSurfaces,
     dynamicFormSchemas,
+    weightLogs,
     appliedProposals,
   });
 
   const applied = applyStatus !== 'available';
+  const appliedRecord = appliedProposals[proposal.proposalId];
+
+  const handleUndoWorkoutLogCompletion = (params: {
+    appliedSessionId: string;
+    appliedUpdatedAt: string;
+    previousWeightLogs: readonly WeightSessionLog[];
+  }) => {
+    const nowState = useWorkoutStore.getState();
+    const currentLog = nowState.weightLogs.find(
+      (log) => log.id === params.appliedSessionId,
+    );
+    if (
+      !currentLog ||
+      !currentLog.updatedAt ||
+      currentLog.updatedAt !== params.appliedUpdatedAt
+    ) {
+      toast('이후에 변경된 내용이 있어 되돌릴 수 없어요');
+      return;
+    }
+
+    const undoTs = nextMonotonicIsoTimestamp(
+      currentLog.updatedAt,
+      ...params.previousWeightLogs.map((log) => log.updatedAt),
+    );
+
+    if (params.previousWeightLogs.length > 0) {
+      const restoredLogs: WeightSessionLog[] = params.previousWeightLogs.map(
+        (prevLog) => ({
+          ...prevLog,
+          updatedAt: nextMonotonicIsoTimestamp(undoTs, prevLog.updatedAt),
+        }),
+      );
+      const restoredIds = new Set(restoredLogs.map((log) => log.id));
+      const idsToDelete = restoredIds.has(params.appliedSessionId)
+        ? []
+        : [params.appliedSessionId];
+
+      restoreWorkoutLogsTransaction({
+        removeSessionIds: idsToDelete,
+        restoreLogs: restoredLogs,
+      });
+      for (const idToDelete of idsToDelete) {
+        deleteV3EntityFromLocalHub('workout_session', idToDelete, undoTs);
+      }
+      for (const restored of restoredLogs) {
+        persistV3EntityToLocalHub(
+          'workout_session',
+          restored.id,
+          restored,
+          restored.updatedAt,
+        );
+      }
+    } else {
+      restoreWorkoutLogsTransaction({
+        removeSessionIds: [params.appliedSessionId],
+      });
+      deleteV3EntityFromLocalHub(
+        'workout_session',
+        params.appliedSessionId,
+        undoTs,
+      );
+    }
+
+    removeAppliedProposal(proposal.proposalId);
+    toast('완료된 운동 기록을 되돌렸어요');
+  };
 
   const handleApply = () => {
     if (applied) return;
@@ -167,6 +246,59 @@ export function ProposalCard({
               removeAppliedProposal(proposal.proposalId);
               toast('이전 운동 계획으로 되돌렸어요');
             },
+          },
+        });
+        return;
+      }
+
+      case 'workout_log_completion': {
+        const prepared = prepareWorkoutLogCompletionForApply(
+          stateBefore.weightLogs,
+          proposal.completion,
+          stateBefore.currentCycleWeek,
+        );
+        const saved = applyWorkoutLogCompletionTransaction({
+          dateISO: proposal.completion.dateISO,
+          nextLog: prepared.nextLog,
+          removeSessionIds: prepared.removeSessionIds,
+        });
+        if (!saved || !saved.updatedAt) {
+          toast.error('완료된 운동 기록을 반영하지 못했어요');
+          return;
+        }
+        const savedUpdatedAt = saved.updatedAt;
+        recordAppliedProposal({
+          proposalId: proposal.proposalId,
+          kind: 'workout_log_completion',
+          entityKey: saved.id,
+          appliedAt: savedUpdatedAt,
+          appliedUpdatedAt: savedUpdatedAt,
+          appliedSessionId: saved.id,
+          previousWeightLogs: prepared.previousLogsForDate,
+        });
+        persistV3EntityToLocalHub(
+          'workout_session',
+          saved.id,
+          saved,
+          savedUpdatedAt,
+        );
+        for (const removedId of prepared.removeSessionIds) {
+          deleteV3EntityFromLocalHub(
+            'workout_session',
+            removedId,
+            savedUpdatedAt,
+          );
+        }
+        triggerHapticSuccess();
+        toast.success('운동 완료 기록으로 반영했어요', {
+          action: {
+            label: '되돌리기',
+            onClick: () =>
+              handleUndoWorkoutLogCompletion({
+                appliedSessionId: saved.id,
+                appliedUpdatedAt: savedUpdatedAt,
+                previousWeightLogs: prepared.previousLogsForDate,
+              }),
           },
         });
         return;
@@ -781,6 +913,104 @@ export function ProposalCard({
         );
       }
 
+      case 'workout_log_completion': {
+        const { completion } = proposal;
+        const stats = summarizeWorkoutLogCompletion(completion);
+        const hasExistingForDate = weightLogs.some(
+          (log) => log.dateISO === completion.dateISO,
+        );
+        return (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F8F0] px-2.5 py-1 text-[11px] font-bold text-[#03B26C]">
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>운동 완료 기록 반영</span>
+                </span>
+                {completion.sessionKind === 'pt' ? (
+                  <span className="inline-flex items-center rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                    PT
+                  </span>
+                ) : null}
+              </div>
+              <span className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                {completion.dateISO}
+                {completion.durationMinutes
+                  ? `, ${completion.durationMinutes}분`
+                  : ''}
+              </span>
+            </div>
+
+            <div>
+              <p className="text-[15px] font-bold text-[#191F28]">
+                {completion.title}
+              </p>
+              <p className="mt-0.5 text-[13px] text-[#6B7684]">
+                {proposal.summary}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+              <span className="rounded-full bg-[#F2F4F6] px-2.5 py-0.5 text-[11px] font-bold text-[#191F28]">
+                {stats.exerciseCount}개 종목
+              </span>
+              <span className="rounded-full bg-[#F2F4F6] px-2.5 py-0.5 text-[11px] font-bold text-[#191F28]">
+                {stats.setCount}세트
+              </span>
+              <span className="rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                총 볼륨 {stats.totalVolumeKg.toLocaleString()} kg
+              </span>
+              {hasExistingForDate && !applied ? (
+                completion.mergeMode === 'append' ? (
+                  <span className="rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                    기존 기록에 추가
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-[#FFF4E5] px-2.5 py-0.5 text-[11px] font-bold text-[#B45309]">
+                    기존 기록 덮어쓰기
+                  </span>
+                )
+              ) : !hasExistingForDate &&
+                !applied &&
+                completion.mergeMode === 'append' ? (
+                <span className="rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                  기존 기록에 추가
+                </span>
+              ) : null}
+            </div>
+
+            <ul className="divide-y divide-[#E5E8EB]/70 rounded-[14px] bg-[#F2F4F6] px-3 py-1.5 text-[13px]">
+              {completion.exercises.map((ex) => (
+                <li key={ex.exerciseId} className="space-y-0.5 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate font-semibold text-[#191F28]">
+                      {ex.name}
+                    </span>
+                    <span className="shrink-0 whitespace-nowrap text-[11px] font-bold text-[#4E5968] tabular-nums">
+                      {ex.sets.length}세트
+                    </span>
+                  </div>
+                  <p className="break-words text-[12px] font-medium text-[#4E5968] tabular-nums">
+                    {formatCompletedExerciseSetsSummary(ex.sets)}
+                  </p>
+                  {ex.note ? (
+                    <p className="break-words text-[11px] text-[#6B7684]">
+                      메모: {ex.note}
+                    </p>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+
+            {completion.overallNotes ? (
+              <p className="rounded-[12px] bg-[#F8FAFC] px-3 py-2 text-[12px] font-medium text-[#4E5968]">
+                {completion.overallNotes}
+              </p>
+            ) : null}
+          </>
+        );
+      }
+
       case 'meal_timeline': {
         const { timeline } = proposal;
         return (
@@ -956,6 +1186,8 @@ export function ProposalCard({
     switch (proposal.kind) {
       case 'workout_plan':
         return '오늘 운동으로 적용하기';
+      case 'workout_log_completion':
+        return '운동 완료로 기록하기';
       case 'meal_timeline':
         return '오늘 식단에 바로 적용하기';
       case 'diet_profile':
@@ -967,6 +1199,13 @@ export function ProposalCard({
         return '화면에 바로 추가하기';
     }
   })();
+
+  const canInlineUndoCompletion = Boolean(
+    proposal.kind === 'workout_log_completion' &&
+      applyStatus === 'applied' &&
+      appliedRecord?.appliedSessionId &&
+      appliedRecord.appliedUpdatedAt,
+  );
 
   return (
     <div className="space-y-3 rounded-[18px] border border-[#E5E8EB] bg-white p-4">
@@ -996,6 +1235,23 @@ export function ProposalCard({
             <span>{primaryCtaLabel}</span>
           )}
         </button>
+
+        {canInlineUndoCompletion && appliedRecord ? (
+          <button
+            type="button"
+            onClick={() =>
+              handleUndoWorkoutLogCompletion({
+                appliedSessionId: appliedRecord.appliedSessionId!,
+                appliedUpdatedAt: appliedRecord.appliedUpdatedAt!,
+                previousWeightLogs: appliedRecord.previousWeightLogs ?? [],
+              })
+            }
+            className="flex min-h-10 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#4E5968] transition-colors hover:bg-[#E5E8EB] hover:text-[#191F28]"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>되돌리기</span>
+          </button>
+        ) : null}
 
         {!applied && onRetryPrompt ? (
           <button

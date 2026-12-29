@@ -1216,6 +1216,186 @@ process.stdout.write(JSON.stringify({
         }),
       });
       expect(secretDelRes.status).toBe(400);
+
+      // 7. workout_session upsert, /api/v3/state + /api/overview visibility, LWW guard, and delete tombstone
+      const ptSessionPayload = {
+        id: 'pt_workout_20261229_a1',
+        dateISO: '2026-12-29',
+        dayKey: 'tue',
+        cycleWeek: 2,
+        title: '등 PT 완료 기록',
+        sessionKind: 'pt',
+        durationMinutes: 60,
+        note: '견갑 하강 집중',
+        updatedAt: '2026-12-29T11:00:00.000Z',
+        exercises: [
+          {
+            exerciseId: 'straight_arm_pulldown',
+            exerciseName: '스트레이트 암 풀다운',
+            role: 'accessory',
+            muscleGroup: 'back',
+            note: '팔 진행 방향 발 같이 누르기',
+            usedAlternative: false,
+            sets: [
+              {
+                setNumber: 1,
+                weightKg: 20,
+                actualReps: 20,
+                rir: null,
+                completed: true,
+              },
+              {
+                setNumber: 2,
+                weightKg: 35,
+                actualReps: 10,
+                rir: 2,
+                completed: true,
+              },
+            ],
+          },
+        ],
+      };
+
+      const upWorkoutRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'workout_session',
+          entityKey: ptSessionPayload.id,
+          payload: ptSessionPayload,
+          clientUpdatedAt: ptSessionPayload.updatedAt,
+        }),
+      });
+      expect(upWorkoutRes.status).toBe(200);
+      expect(
+        ((await upWorkoutRes.json()) as { ignored: boolean }).ignored,
+      ).toBe(false);
+
+      const v3WithWorkout = (await (
+        await fetch(`${addr.url}/api/v3/state`)
+      ).json()) as {
+        workoutSessions: Array<{ id: string; title: string }>;
+        deletedWorkoutSessions: Array<{ sessionId: string; deletedAt: string }>;
+      };
+      expect(
+        v3WithWorkout.workoutSessions.some(
+          (w) => w.id === 'pt_workout_20261229_a1' && w.title === '등 PT 완료 기록',
+        ),
+      ).toBe(true);
+
+      const overviewWithWorkout = (await (
+        await fetch(`${addr.url}/api/overview`)
+      ).json()) as {
+        workouts: Array<{ id: string; title: string }>;
+      };
+      expect(
+        overviewWithWorkout.workouts.some(
+          (w) => w.id === 'pt_workout_20261229_a1',
+        ),
+      ).toBe(true);
+
+      // Stale workout_session upsert is ignored by LWW
+      const staleWorkoutRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'workout_session',
+          entityKey: ptSessionPayload.id,
+          payload: {
+            ...ptSessionPayload,
+            title: '오래된 제목',
+            updatedAt: '2026-12-29T10:00:00.000Z',
+          },
+          clientUpdatedAt: '2026-12-29T10:00:00.000Z',
+        }),
+      });
+      expect(staleWorkoutRes.status).toBe(200);
+      expect(
+        ((await staleWorkoutRes.json()) as { ignored: boolean }).ignored,
+      ).toBe(true);
+
+      // Mismatched entityKey/id or invalid key format or secret rejected (400)
+      const mismatchWorkoutRes = await fetch(
+        `${addr.url}/api/v3/entities/upsert`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            entityType: 'workout_session',
+            entityKey: 'different_session_id',
+            payload: ptSessionPayload,
+          }),
+        },
+      );
+      expect(mismatchWorkoutRes.status).toBe(400);
+
+      const secretWorkoutRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'workout_session',
+          entityKey: ptSessionPayload.id,
+          payload: {
+            ...ptSessionPayload,
+            note: '키 ' + 'sk' + '-1234567890abcdefghij123456',
+          },
+        }),
+      });
+      expect(secretWorkoutRes.status).toBe(400);
+
+      // Stale delete ignored, newer delete creates tombstone exposed in /api/v3/state
+      const staleWorkoutDelRes = await fetch(
+        `${addr.url}/api/v3/entities/delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            entityType: 'workout_session',
+            entityKey: ptSessionPayload.id,
+            deletedAt: '2026-12-29T10:30:00.000Z',
+          }),
+        },
+      );
+      expect(staleWorkoutDelRes.status).toBe(200);
+      expect(
+        ((await staleWorkoutDelRes.json()) as { ignored: boolean }).ignored,
+      ).toBe(true);
+
+      const newerWorkoutDelRes = await fetch(
+        `${addr.url}/api/v3/entities/delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            entityType: 'workout_session',
+            entityKey: ptSessionPayload.id,
+            deletedAt: '2026-12-29T11:05:00.000Z',
+          }),
+        },
+      );
+      expect(newerWorkoutDelRes.status).toBe(200);
+      expect(
+        ((await newerWorkoutDelRes.json()) as { ignored: boolean }).ignored,
+      ).toBe(false);
+
+      const v3AfterWorkoutDel = (await (
+        await fetch(`${addr.url}/api/v3/state`)
+      ).json()) as {
+        workoutSessions: Array<{ id: string }>;
+        deletedWorkoutSessions: Array<{ sessionId: string; deletedAt: string }>;
+      };
+      expect(
+        v3AfterWorkoutDel.workoutSessions.some(
+          (w) => w.id === 'pt_workout_20261229_a1',
+        ),
+      ).toBe(false);
+      expect(
+        v3AfterWorkoutDel.deletedWorkoutSessions.some(
+          (d) =>
+            d.sessionId === 'pt_workout_20261229_a1' &&
+            d.deletedAt === '2026-12-29T11:05:00.000Z',
+        ),
+      ).toBe(true);
     } finally {
       await server.close();
       await aiQueue.stopAndWait();

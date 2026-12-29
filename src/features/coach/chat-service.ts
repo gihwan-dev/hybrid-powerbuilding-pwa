@@ -1046,6 +1046,46 @@ export async function syncLocalHubChatAndV3State(
       store.saveDynamicRecord(record);
     }
   }
+  // Reconcile workout_session deletions (tombstones) from Hub
+  for (const deletedSession of v3State.deletedWorkoutSessions ?? []) {
+    if (
+      isBlockedByLocalV3EntityState(
+        'workout_session',
+        deletedSession.sessionId,
+        deletedSession.deletedAt,
+      )
+    ) {
+      continue;
+    }
+    const localSession = useWorkoutStore
+      .getState()
+      .weightLogs.find((item) => item.id === deletedSession.sessionId);
+    if (
+      localSession &&
+      (!localSession.updatedAt ||
+        isIsoTimestampAtLeast(deletedSession.deletedAt, localSession.updatedAt))
+    ) {
+      store.removeWeightSessionLog(deletedSession.sessionId);
+    }
+  }
+  // Reconcile active workout_session logs from Hub without rolling back newer local edits or Undos
+  for (const session of v3State.workoutSessions ?? []) {
+    const remoteTs = session.updatedAt ?? `${session.dateISO}T00:00:00.000Z`;
+    if (isBlockedByLocalV3EntityState('workout_session', session.id, remoteTs)) {
+      continue;
+    }
+    const localSession = useWorkoutStore
+      .getState()
+      .weightLogs.find((item) => item.id === session.id);
+    if (
+      !localSession ||
+      (session.updatedAt &&
+        (!localSession.updatedAt ||
+          isIsoTimestampStrictlyNewer(session.updatedAt, localSession.updatedAt)))
+    ) {
+      store.upsertWeightSessionLog(session);
+    }
+  }
   // Remove memories deleted via Relay tombstones (deleted=1) on Hub
   for (const deletedEntry of v3State.deletedCoachMemories ?? []) {
     const localMem = useWorkoutStore

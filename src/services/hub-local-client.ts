@@ -12,6 +12,7 @@ import type {
   DynamicRecord,
 } from '@liftlog/sync-protocol';
 import { create } from 'zustand';
+import type { WeightSessionLog } from '../domain/types';
 
 export const ALLOWED_HUB_AI_PROVIDERS = [
   'agy',
@@ -160,7 +161,8 @@ export type LocalHubWritableV3EntityType =
   | 'active_cycle'
   | 'a2ui_surface'
   | 'dynamic_form_schema'
-  | 'dynamic_record';
+  | 'dynamic_record'
+  | 'workout_session';
 
 export interface HubV3EntityUpsertRequest {
   entityType: LocalHubWritableV3EntityType;
@@ -247,6 +249,8 @@ export interface HubV3StateResponse {
   a2uiSurfaces: Record<string, A2UISurface>;
   dynamicFormSchemas: Record<string, DynamicFormSchemaDef>;
   recentDynamicRecords: DynamicRecord[];
+  workoutSessions?: WeightSessionLog[];
+  deletedWorkoutSessions?: Array<{ sessionId: string; deletedAt: string }>;
   coachMemories?: CoachMemoryItem[];
   archivedCoachMemories?: CoachMemoryItem[];
   deletedCoachMemories?: Array<{ memoryId: string; deletedAt: string }>;

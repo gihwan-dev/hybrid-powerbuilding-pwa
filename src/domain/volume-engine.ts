@@ -35,6 +35,77 @@ export const WEEKLY_VOLUME_TARGETS: Record<
   functional_core: { min: 10, max: 14 },
 };
 
+const MUSCLE_GROUP_SET = new Set<string>(MUSCLE_GROUP_ORDER);
+
+/**
+ * Resolves a dynamic/PT exercise's muscle group label or exercise name into a
+ * canonical `MuscleGroupId` so completed PT and custom workouts contribute to
+ * weekly muscle volume summaries alongside static routine exercises.
+ */
+export function resolveMuscleGroupId(
+  muscleGroup?: string,
+  exerciseName?: string,
+): MuscleGroupId | null {
+  const raw = muscleGroup?.trim().toLowerCase() ?? '';
+  if (raw && MUSCLE_GROUP_SET.has(raw)) {
+    return raw as MuscleGroupId;
+  }
+
+  const combined = `${raw} ${exerciseName?.trim().toLowerCase() ?? ''}`.trim();
+  if (!combined) return null;
+
+  if (
+    /\b(back|lats?|rhomboids?|traps?|upper[_ -]?back|mid[_ -]?back)\b/.test(
+      combined,
+    ) ||
+    /등|광배|승모|풀다운|pulldown|로우|row|풀업|pull[\s_-]?up|친업|chin[\s_-]?up/.test(
+      combined,
+    )
+  ) {
+    return 'back';
+  }
+  if (
+    /\b(chest|pecs?|pectorals?)\b/.test(combined) ||
+    /가슴|흉근|벤치|bench|체스트|딥스|dip|플라이|fly|푸쉬업|push[\s_-]?up/.test(
+      combined,
+    )
+  ) {
+    return 'chest';
+  }
+  if (
+    /\b(posterior[_ -]?chain|hamstrings?|glutes?|hinge)\b/.test(combined) ||
+    /후면|햄스트링|둔근|엉덩이|데드리프트|deadlift|\brdl\b|힙\s*쓰러스트|hip\s*thrust|레그\s*컬|leg\s*curl/.test(
+      combined,
+    )
+  ) {
+    return 'posterior_chain';
+  }
+  if (
+    /\b(quads?|quadriceps?|legs?|lower[_ -]?body)\b/.test(combined) ||
+    /하체|대퇴|허벅지|스쿼트|squat|레그\s*프레스|leg\s*press|레그\s*익스텐션|leg\s*extension|런지|lunge/.test(
+      combined,
+    )
+  ) {
+    return 'quads';
+  }
+  if (
+    /\b(shoulders?|delts?|arms?|biceps?|triceps?)\b/.test(combined) ||
+    /어깨|삼각근|팔|이두|삼두|숄더|사이드\s*레터럴|레터럴\s*레이즈|lateral\s*raise|컬|curl|트라이셉|오버헤드|\bohp\b/.test(
+      combined,
+    )
+  ) {
+    return 'shoulders_arms';
+  }
+  if (
+    /\b(core|abs?|functional|carry|conditioning)\b/.test(combined) ||
+    /코어|복근|플랭크|plank|레그\s*레이즈|캐리|carry|파머스/.test(combined)
+  ) {
+    return 'functional_core';
+  }
+
+  return null;
+}
+
 function roundVolumeSets(value: number): number {
   return Number(value.toFixed(1));
 }
@@ -108,17 +179,28 @@ export function calculateWeeklyMuscleVolume(
     if (logDays < startDays || logDays > endDays) continue;
 
     for (const exLog of log.exercises) {
-      const completedSetCount = exLog.sets.filter((s) => s.completed).length;
-      if (completedSetCount <= 0) continue;
+      const completedWorkingSets = exLog.sets.filter(
+        (s) => s.completed && !s.isWarmup,
+      ).length;
+      if (completedWorkingSets <= 0) continue;
 
       const def = findExerciseById(exLog.exerciseId);
-      if (!def) continue;
-
-      for (const primary of def.primaryMuscles) {
-        completedByMuscle[primary] += completedSetCount;
+      if (def) {
+        for (const primary of def.primaryMuscles) {
+          completedByMuscle[primary] += completedWorkingSets;
+        }
+        for (const secondary of def.secondaryMuscles) {
+          completedByMuscle[secondary] += completedWorkingSets * 0.5;
+        }
+        continue;
       }
-      for (const secondary of def.secondaryMuscles) {
-        completedByMuscle[secondary] += completedSetCount * 0.5;
+
+      const inferredMuscle = resolveMuscleGroupId(
+        exLog.muscleGroup,
+        exLog.alternativeName ?? exLog.exerciseName,
+      );
+      if (inferredMuscle) {
+        completedByMuscle[inferredMuscle] += completedWorkingSets;
       }
     }
   }

@@ -502,7 +502,9 @@ function getLocalUpdatedAtForEntity(
   const tracked = meta.entityUpdatedAt[composite];
   let intrinsic: string | undefined;
 
-  if (entityType === 'body_checkin') {
+  if (entityType === 'workout_session') {
+    intrinsic = state.weightLogs.find((w) => w.id === entityKey)?.updatedAt;
+  } else if (entityType === 'body_checkin') {
     intrinsic = state.bodyCheckInLogs[entityKey]?.updatedAt;
   } else if (entityType === 'coach_request') {
     intrinsic = state.coachRequests.find((r) => r.id === entityKey)?.createdAt;
@@ -1144,6 +1146,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
           const localTs = getLocalUpdatedAtForEntity(
             {
               ...prev,
+              weightLogs,
               bodyCheckInLogs,
               coachRequests,
               chatMessages,

@@ -116,6 +116,7 @@ export interface CompletedSetLog {
   rir: number | null;
   completed: boolean;
   e1rmKg?: number;
+  isWarmup?: boolean;
 }
 
 export interface WeightExerciseLog {
@@ -123,10 +124,14 @@ export interface WeightExerciseLog {
   exerciseName: string;
   role: SetRole;
   liftKey?: LiftKey;
+  muscleGroup?: string;
+  note?: string;
   usedAlternative: boolean;
   alternativeName?: string;
   sets: CompletedSetLog[];
 }
+
+export type WeightSessionKind = 'pt' | 'ai_dynamic' | 'manual';
 
 export interface WeightSessionLog {
   id: string;
@@ -135,8 +140,10 @@ export interface WeightSessionLog {
   templateId?: string;
   cycleWeek: CycleWeek;
   title: string;
+  sessionKind?: WeightSessionKind;
   durationMinutes?: number;
   note?: string;
+  updatedAt?: string;
   exercises: WeightExerciseLog[];
 }
 

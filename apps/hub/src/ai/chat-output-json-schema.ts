@@ -20,6 +20,9 @@ import {
   ISO_DATE_PATTERN,
   ISO_TIMESTAMP_PATTERN,
   TIME_HHMM_REGEX,
+  WORKOUT_EXERCISE_ID_REGEX,
+  WORKOUT_LOG_MERGE_MODES,
+  WORKOUT_LOG_SESSION_KINDS,
   findPrototypePollutionPaths,
   findSecretIssuesInPayload,
   isForbiddenPrototypeKey,
@@ -455,6 +458,65 @@ const A2UI_SURFACE_JSON_SCHEMA: JsonSchemaObject = {
   },
 };
 
+const WORKOUT_LOG_COMPLETION_SET_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['setNumber', 'weightKg', 'reps'],
+  properties: {
+    setNumber: { type: 'integer', minimum: 1, maximum: 30 },
+    weightKg: { type: 'number', minimum: 0, maximum: 1000 },
+    reps: { type: 'integer', minimum: 1, maximum: 200 },
+    rir: { type: 'number', minimum: 0, maximum: 10 },
+    isWarmup: { type: 'boolean' },
+  },
+};
+
+const WORKOUT_LOG_COMPLETION_EXERCISE_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['exerciseId', 'name', 'muscleGroup', 'sets'],
+  properties: {
+    exerciseId: { type: 'string', pattern: WORKOUT_EXERCISE_ID_REGEX.source },
+    name: { type: 'string', minLength: 1, maxLength: 100 },
+    muscleGroup: { type: 'string', minLength: 1, maxLength: 48 },
+    note: { type: 'string', maxLength: 300 },
+    sets: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 20,
+      items: WORKOUT_LOG_COMPLETION_SET_JSON_SCHEMA,
+    },
+  },
+};
+
+const WORKOUT_LOG_COMPLETION_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'dateISO',
+    'title',
+    'sessionKind',
+    'mergeMode',
+    'exercises',
+    'updatedAt',
+  ],
+  properties: {
+    dateISO: ISO_DATE_JSON_SCHEMA,
+    title: { type: 'string', minLength: 1, maxLength: 120 },
+    sessionKind: { type: 'string', enum: [...WORKOUT_LOG_SESSION_KINDS] },
+    mergeMode: { type: 'string', enum: [...WORKOUT_LOG_MERGE_MODES] },
+    durationMinutes: { type: 'integer', minimum: 1, maximum: 360 },
+    overallNotes: { type: 'string', maxLength: 600 },
+    exercises: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 20,
+      items: WORKOUT_LOG_COMPLETION_EXERCISE_JSON_SCHEMA,
+    },
+    updatedAt: ISO_TIMESTAMP_JSON_SCHEMA,
+  },
+};
+
 const WORKOUT_PLAN_PROPOSAL_JSON_SCHEMA: JsonSchemaObject = {
   type: 'object',
   additionalProperties: false,
@@ -464,6 +526,18 @@ const WORKOUT_PLAN_PROPOSAL_JSON_SCHEMA: JsonSchemaObject = {
     proposalId: { type: 'string', minLength: 1, maxLength: 128 },
     summary: { type: 'string', minLength: 1, maxLength: 240 },
     plan: DAILY_WORKOUT_PLAN_JSON_SCHEMA,
+  },
+};
+
+const WORKOUT_LOG_COMPLETION_PROPOSAL_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['kind', 'proposalId', 'summary', 'completion'],
+  properties: {
+    kind: { type: 'string', enum: ['workout_log_completion'] },
+    proposalId: { type: 'string', minLength: 1, maxLength: 128 },
+    summary: { type: 'string', minLength: 1, maxLength: 240 },
+    completion: WORKOUT_LOG_COMPLETION_JSON_SCHEMA,
   },
 };
 
@@ -559,6 +633,7 @@ export const HUB_CHAT_AI_OUTPUT_JSON_SCHEMA: JsonSchemaObject = {
       items: {
         anyOf: [
           WORKOUT_PLAN_PROPOSAL_JSON_SCHEMA,
+          WORKOUT_LOG_COMPLETION_PROPOSAL_JSON_SCHEMA,
           MEAL_TIMELINE_PROPOSAL_JSON_SCHEMA,
           DIET_PROFILE_PROPOSAL_JSON_SCHEMA,
           CYCLE_DIRECTION_PROPOSAL_JSON_SCHEMA,
