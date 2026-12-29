@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AiCoachReportSchema,
+  AiPipelineOutputSchema,
   AiPlanSchema,
   type AiPipelineOutput,
   type StoredSyncEvent,
@@ -11,7 +12,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryCredentialsStore } from '../credentials';
 import { HubDatabase } from '../db';
 import { createHubDaemon } from '../index';
-import { AiPipeline, extractJsonFromCliOutput } from './pipeline';
+import {
+  AI_PIPELINE_OUTPUT_JSON_SCHEMA,
+  type JsonSchemaObject,
+} from './output-json-schema';
+import {
+  AiPipeline,
+  buildCoachingPrompt,
+  extractJsonFromCliOutput,
+} from './pipeline';
 import {
   buildAugmentedPathDirs,
   buildProviderInvocation,
@@ -174,11 +183,26 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
         debounceMs: 0,
       },
       samplePrompt,
-      { homeDir: dir, currentPath: '', nodeExecPath: process.execPath },
+      {
+        homeDir: dir,
+        currentPath: '',
+        nodeExecPath: process.execPath,
+        tempDir: dir,
+      },
     );
-    // H1: agy binds prompt via --print=<prompt> at the end with --sandbox (no --mode plan warning) and stdinInput: null
+    // agy enforces --json-schema with --output-format json, passes prompt via --print=<prompt>, and uses --sandbox
     expect(agyInv.stdinInput).toBeNull();
-    expect(agyInv.args).toContain('--output-format');
+    const outputFormatIdx = agyInv.args.indexOf('--output-format');
+    expect(outputFormatIdx).toBeGreaterThanOrEqual(0);
+    expect(agyInv.args[outputFormatIdx + 1]).toBe('json');
+    const jsonSchemaIdx = agyInv.args.indexOf('--json-schema');
+    expect(jsonSchemaIdx).toBeGreaterThanOrEqual(0);
+    const schemaFilePath = agyInv.args[jsonSchemaIdx + 1]!;
+    expect(fs.existsSync(schemaFilePath)).toBe(true);
+    expect(fs.statSync(schemaFilePath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(schemaFilePath, 'utf8'))).toEqual(
+      AI_PIPELINE_OUTPUT_JSON_SCHEMA,
+    );
     expect(agyInv.args).toContain('--disable-slash-commands');
     expect(agyInv.args).toContain('--sandbox');
     expect(agyInv.args).not.toContain('--mode');
@@ -187,6 +211,8 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
     expect(agyInv.args[agyInv.args.length - 1]).toBe(
       `--print=${samplePrompt}`,
     );
+    agyInv.cleanup?.();
+    expect(fs.existsSync(schemaFilePath)).toBe(false);
 
     // L2: gemini includes --approval-mode plan and passes prompt via stdinInput
     const geminiInv = buildProviderInvocation(
@@ -220,20 +246,48 @@ describe('AI providers, CLI runner, and safety/validation pipeline', () => {
     expect(codexInv.args).toContain('-m');
     expect(codexInv.args).toContain('o3');
 
-    // H1 end-to-end: fake agy script receives prompt via --print=<prompt> with immediate EOF stdin
+    // H1 end-to-end: fake agy script receives --output-format json, --json-schema <file>, --print=<prompt>
+    // with immediate EOF stdin and emits an agy JSON envelope with structured_output and usage.*_tokens
     const validForAgy = makeValidAiPayload();
+    const capturedSchemaPathFile = path.join(dir, 'captured-schema-path.txt');
     const fakeAgyScript = path.join(fakeLocalBin, 'agy');
     fs.writeFileSync(
       fakeAgyScript,
       `#!${process.execPath}
+import fs from 'node:fs';
 let stdinText = '';
 for await (const chunk of process.stdin) stdinText += chunk;
 const printArg = process.argv.find((arg) => arg.startsWith('--print='));
-if (!printArg || printArg.length <= '--print='.length || stdinText.length !== 0) {
+const fmtIdx = process.argv.indexOf('--output-format');
+const schemaIdx = process.argv.indexOf('--json-schema');
+const schemaPath = schemaIdx >= 0 ? process.argv[schemaIdx + 1] : '';
+if (
+  !printArg ||
+  printArg.length <= '--print='.length ||
+  stdinText.length !== 0 ||
+  fmtIdx < 0 ||
+  process.argv[fmtIdx + 1] !== 'json' ||
+  !schemaPath ||
+  !fs.existsSync(schemaPath)
+) {
   process.stderr.write('invalid agy invocation');
   process.exit(2);
 }
-process.stdout.write(JSON.stringify(${JSON.stringify(validForAgy)}));
+fs.writeFileSync(${JSON.stringify(capturedSchemaPathFile)}, schemaPath, 'utf8');
+const parsedSchema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
+if (parsedSchema.type !== 'object' || !parsedSchema.properties?.aiPlan) {
+  process.stderr.write('invalid schema file content');
+  process.exit(3);
+}
+const payload = ${JSON.stringify(validForAgy)};
+process.stdout.write(JSON.stringify({
+  conversation_id: 'conv-test-1',
+  status: 'SUCCESS',
+  response: JSON.stringify(payload),
+  structured_output: payload,
+  json_schema: parsedSchema,
+  usage: { input_tokens: 1200, output_tokens: 340, total_tokens: 1540 },
+}));
 `,
       { encoding: 'utf8', mode: 0o755 },
     );
@@ -245,12 +299,16 @@ process.stdout.write(JSON.stringify(${JSON.stringify(validForAgy)}));
         homeDir: dir,
         currentPath: '',
         nodeExecPath: process.execPath,
+        tempDir: dir,
       },
       now: () => new Date('2026-04-14T10:00:00.000Z'),
     });
     const agyRes = await agyPipeline.run('manual');
     expect(agyRes.ok).toBe(true);
     expect(agyRes.run.provider).toBe('agy');
+    // Temp schema file must be cleaned up in finally after agy execution finishes
+    const usedSchemaPath = fs.readFileSync(capturedSchemaPathFile, 'utf8');
+    expect(fs.existsSync(usedSchemaPath)).toBe(false);
     agyDb.close();
   });
 
@@ -828,6 +886,480 @@ process.stdout.write(JSON.stringify(${JSON.stringify(validOutput)}));
     expect(result.ok).toBe(true);
     expect(syncNowSpy).not.toHaveBeenCalled();
     expect(db.countPendingOutbound()).toBe(2);
+
+    db.close();
+  });
+
+  it('aligns AI_PIPELINE_OUTPUT_JSON_SCHEMA required fields and types with AiPipelineOutputSchema', () => {
+    const validateAgainstJsonSchema = (
+      schema: JsonSchemaObject,
+      value: unknown,
+      currentPath = '<root>',
+    ): string[] => {
+      const errors: string[] = [];
+
+      if (Array.isArray(schema.anyOf)) {
+        const branches = schema.anyOf as JsonSchemaObject[];
+        const anyMatched = branches.some(
+          (branch) =>
+            validateAgainstJsonSchema(branch, value, currentPath).length === 0,
+        );
+        if (!anyMatched) {
+          errors.push(`${currentPath}: failed anyOf constraint`);
+        }
+      }
+
+      if (schema.type === 'null') {
+        if (value !== null) {
+          errors.push(`${currentPath}: expected null`);
+        }
+        return errors;
+      }
+
+      if (schema.type === 'boolean') {
+        if (typeof value !== 'boolean') {
+          errors.push(`${currentPath}: expected boolean`);
+        }
+        return errors;
+      }
+
+      if (schema.type === 'integer') {
+        if (typeof value !== 'number' || !Number.isInteger(value)) {
+          errors.push(`${currentPath}: expected integer`);
+          return errors;
+        }
+      } else if (schema.type === 'number') {
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          errors.push(`${currentPath}: expected number`);
+          return errors;
+        }
+      } else if (schema.type === 'string') {
+        if (typeof value !== 'string') {
+          errors.push(`${currentPath}: expected string`);
+          return errors;
+        }
+        if (
+          typeof schema.minLength === 'number' &&
+          value.length < schema.minLength
+        ) {
+          errors.push(`${currentPath}: minLength ${schema.minLength}`);
+        }
+        if (
+          typeof schema.pattern === 'string' &&
+          !new RegExp(schema.pattern).test(value)
+        ) {
+          errors.push(`${currentPath}: pattern ${schema.pattern}`);
+        }
+      } else if (schema.type === 'array') {
+        if (!Array.isArray(value)) {
+          errors.push(`${currentPath}: expected array`);
+          return errors;
+        }
+        if (schema.items && typeof schema.items === 'object') {
+          value.forEach((item, idx) => {
+            errors.push(
+              ...validateAgainstJsonSchema(
+                schema.items as JsonSchemaObject,
+                item,
+                `${currentPath}[${idx}]`,
+              ),
+            );
+          });
+        }
+        return errors;
+      } else if (schema.type === 'object') {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+          errors.push(`${currentPath}: expected object`);
+          return errors;
+        }
+        const record = value as Record<string, unknown>;
+        const properties =
+          (schema.properties as Record<string, JsonSchemaObject> | undefined) ??
+          {};
+        if (Array.isArray(schema.required)) {
+          for (const key of schema.required as string[]) {
+            if (!(key in record) || record[key] === undefined) {
+              errors.push(`${currentPath}.${key}: required`);
+            }
+          }
+        }
+        if (schema.additionalProperties === false) {
+          for (const key of Object.keys(record)) {
+            if (!(key in properties)) {
+              errors.push(`${currentPath}.${key}: additionalProperty`);
+            }
+          }
+        }
+        for (const [key, propSchema] of Object.entries(properties)) {
+          if (key in record && record[key] !== undefined) {
+            errors.push(
+              ...validateAgainstJsonSchema(
+                propSchema,
+                record[key],
+                `${currentPath}.${key}`,
+              ),
+            );
+          }
+        }
+      } else if (Array.isArray(schema.required)) {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+          errors.push(`${currentPath}: expected object for required`);
+        } else {
+          const record = value as Record<string, unknown>;
+          for (const key of schema.required as string[]) {
+            if (!(key in record) || record[key] === undefined) {
+              errors.push(`${currentPath}.${key}: required`);
+            }
+          }
+        }
+      }
+
+      if (
+        typeof schema.minimum === 'number' &&
+        typeof value === 'number' &&
+        value < schema.minimum
+      ) {
+        errors.push(`${currentPath}: minimum ${schema.minimum}`);
+      }
+      if (
+        typeof schema.maximum === 'number' &&
+        typeof value === 'number' &&
+        value > schema.maximum
+      ) {
+        errors.push(`${currentPath}: maximum ${schema.maximum}`);
+      }
+      if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+        errors.push(`${currentPath}: enum mismatch`);
+      }
+
+      return errors;
+    };
+
+    // Inspect key structural declarations explicitly
+    const rootProps = AI_PIPELINE_OUTPUT_JSON_SCHEMA.properties as Record<
+      string,
+      JsonSchemaObject
+    >;
+    const aiPlanSchema = rootProps.aiPlan!;
+    const aiPlanProps = aiPlanSchema.properties as Record<
+      string,
+      JsonSchemaObject
+    >;
+    expect(aiPlanSchema.required).toEqual(
+      expect.arrayContaining([
+        'schemaVersion',
+        'revision',
+        'generatedAt',
+        'basedOnLogDate',
+        'summary',
+        'sessionOverrides',
+      ]),
+    );
+    expect(aiPlanProps.schemaVersion).toEqual({ type: 'integer', enum: [1] });
+
+    const sessionOverrideSchema = aiPlanProps.sessionOverrides!
+      .items as JsonSchemaObject;
+    expect(sessionOverrideSchema.required).toEqual(
+      expect.arrayContaining(['reason', 'exerciseOverrides']),
+    );
+    expect(sessionOverrideSchema.anyOf).toEqual([
+      { required: ['targetDateISO'] },
+      { required: ['dayKey'] },
+      { required: ['templateId'] },
+    ]);
+
+    const exerciseOverrideSchema = (
+      sessionOverrideSchema.properties as Record<string, JsonSchemaObject>
+    ).exerciseOverrides!.items as JsonSchemaObject;
+    expect(exerciseOverrideSchema.required).toEqual(
+      expect.arrayContaining(['exerciseId', 'reason']),
+    );
+
+    const aiCoachSchema = rootProps.aiCoach!;
+    const aiCoachProps = aiCoachSchema.properties as Record<
+      string,
+      JsonSchemaObject
+    >;
+    expect(aiCoachSchema.required).toEqual(
+      expect.arrayContaining([
+        'schemaVersion',
+        'revision',
+        'generatedAt',
+        'basedOnLogDate',
+        'headline',
+        'sections',
+        'actionItems',
+        'handledRequestIds',
+        'replyToRequests',
+      ]),
+    );
+    const sectionsSchema = aiCoachProps.sections!;
+    expect(sectionsSchema.required).toEqual(
+      expect.arrayContaining(['training', 'recovery', 'nextFocus']),
+    );
+    expect(
+      (sectionsSchema.properties as Record<string, JsonSchemaObject>).nutrition,
+    ).toEqual({ type: 'string' });
+
+    const weeklyAdjSchema = (
+      aiCoachProps.cycleProposal!.properties as Record<string, JsonSchemaObject>
+    ).weeklyAdjustments!;
+    expect(weeklyAdjSchema.required).toEqual(
+      expect.arrayContaining([
+        'repRange',
+        'rirTarget',
+        'volumeBand',
+        'hiitPerWeek',
+        'dietAlignment',
+      ]),
+    );
+    expect(
+      (weeklyAdjSchema.properties as Record<string, JsonSchemaObject>)
+        .hiitPerWeek,
+    ).toEqual({ type: 'string', minLength: 1 });
+
+    // Valid full sample passes both Zod and JSON Schema
+    const fullSample = makeValidAiPayload();
+    expect(AiPipelineOutputSchema.safeParse(fullSample).success).toBe(true);
+    expect(
+      validateAgainstJsonSchema(AI_PIPELINE_OUTPUT_JSON_SCHEMA, fullSample),
+    ).toEqual([]);
+
+    // Valid minimal sample (empty sessionOverrides, null basedOnLogDate, no cycleProposal)
+    const minimalSample: AiPipelineOutput = {
+      aiPlan: {
+        schemaVersion: 1,
+        revision: 'plan-minimal-1',
+        generatedAt: '2026-04-14T10:00:00.000Z',
+        basedOnLogDate: null,
+        summary: '이번 주는 기존 루틴을 그대로 유지해요',
+        sessionOverrides: [],
+      },
+      aiCoach: {
+        schemaVersion: 1,
+        revision: 'coach-minimal-1',
+        generatedAt: '2026-04-14T10:00:00.000Z',
+        basedOnLogDate: null,
+        headline: '안정적인 리듬을 유지하고 있어요',
+        sections: {
+          training: '주요 리프트가 계획대로 진행되고 있어요',
+          recovery: '회복 컨디션이 무난해요',
+          nextFocus: '다음 세션도 호흡에 집중해요',
+        },
+        actionItems: [],
+        handledRequestIds: [],
+        replyToRequests: [],
+      },
+    };
+    expect(AiPipelineOutputSchema.safeParse(minimalSample).success).toBe(true);
+    expect(
+      validateAgainstJsonSchema(AI_PIPELINE_OUTPUT_JSON_SCHEMA, minimalSample),
+    ).toEqual([]);
+
+    // Invalid: missing sessionOverrides[0].reason fails both Zod and JSON Schema
+    const missingSessionReason = structuredClone(fullSample) as unknown as {
+      aiPlan: { sessionOverrides: Array<Record<string, unknown>> };
+    };
+    delete missingSessionReason.aiPlan.sessionOverrides[0]!.reason;
+    expect(AiPipelineOutputSchema.safeParse(missingSessionReason).success).toBe(
+      false,
+    );
+    expect(
+      validateAgainstJsonSchema(
+        AI_PIPELINE_OUTPUT_JSON_SCHEMA,
+        missingSessionReason,
+      ).length,
+    ).toBeGreaterThan(0);
+
+    // Invalid: missing session locator (targetDateISO/dayKey/templateId) fails both
+    const missingSessionLocator = structuredClone(fullSample) as unknown as {
+      aiPlan: { sessionOverrides: Array<Record<string, unknown>> };
+    };
+    delete missingSessionLocator.aiPlan.sessionOverrides[0]!.targetDateISO;
+    delete missingSessionLocator.aiPlan.sessionOverrides[0]!.dayKey;
+    expect(
+      AiPipelineOutputSchema.safeParse(missingSessionLocator).success,
+    ).toBe(false);
+    expect(
+      validateAgainstJsonSchema(
+        AI_PIPELINE_OUTPUT_JSON_SCHEMA,
+        missingSessionLocator,
+      ).length,
+    ).toBeGreaterThan(0);
+
+    // Invalid: numeric hiitPerWeek fails both Zod and JSON Schema
+    const numericHiit = structuredClone(fullSample) as unknown as {
+      aiCoach: { cycleProposal: { weeklyAdjustments: Record<string, unknown> } };
+    };
+    numericHiit.aiCoach.cycleProposal.weeklyAdjustments.hiitPerWeek = 2;
+    expect(AiPipelineOutputSchema.safeParse(numericHiit).success).toBe(false);
+    expect(
+      validateAgainstJsonSchema(AI_PIPELINE_OUTPUT_JSON_SCHEMA, numericHiit)
+        .length,
+    ).toBeGreaterThan(0);
+  });
+
+  it('includes sessionOverrides reason requirement and valid JSON example in buildCoachingPrompt, and retries on missing sessionOverrides.0.reason', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const overview = db.getOverviewSnapshot({ recentLimit: 10 });
+    const prompt = buildCoachingPrompt(
+      overview,
+      '2026-04-14',
+      '2026-04-14T10:00:00.000Z',
+    );
+
+    // Prompt explicitly spells out required fields and contains a complete valid JSON example
+    expect(prompt).toContain('sessionOverrides');
+    expect(prompt).toContain('reason');
+    expect(prompt).toContain('exerciseOverrides');
+    expect(prompt).toContain('hiitPerWeek');
+    expect(prompt).toContain('최소 완전한 출력 JSON 예시');
+    expect(prompt.includes('\u00b7')).toBe(false);
+    expect(prompt.includes('\u2014')).toBe(false);
+
+    // The embedded minimal example in the prompt parses cleanly against AiPipelineOutputSchema
+    const exampleStart = prompt.indexOf('최소 완전한 출력 JSON 예시');
+    const snapshotStart = prompt.indexOf('입력 스냅샷 JSON:');
+    expect(exampleStart).toBeGreaterThan(-1);
+    expect(snapshotStart).toBeGreaterThan(exampleStart);
+    const exampleBlock = prompt.slice(exampleStart, snapshotStart);
+    const parsedExample = extractJsonFromCliOutput(exampleBlock);
+    expect(AiPipelineOutputSchema.safeParse(parsedExample).success).toBe(true);
+
+    // End-to-end retry when 1st attempt omits aiPlan.sessionOverrides.0.reason
+    const validOutput = makeValidAiPayload();
+    const missingReasonFirst = structuredClone(validOutput) as unknown as {
+      aiPlan: { sessionOverrides: Array<Record<string, unknown>> };
+    };
+    delete missingReasonFirst.aiPlan.sessionOverrides[0]!.reason;
+
+    const dir = makeTempDir();
+    const stateFile = path.join(dir, 'reason-attempts.txt');
+    const retryPromptFile = path.join(dir, 'reason-retry-prompt.txt');
+
+    const fakeCli = writeFakeScript(
+      dir,
+      'fake-missing-reason-cli.mjs',
+      `
+import fs from 'node:fs';
+let promptText = '';
+for await (const chunk of process.stdin) promptText += chunk;
+const statePath = ${JSON.stringify(stateFile)};
+const attempt = fs.existsSync(statePath) ? Number(fs.readFileSync(statePath, 'utf8')) + 1 : 1;
+fs.writeFileSync(statePath, String(attempt), 'utf8');
+if (attempt === 1) {
+  process.stdout.write(JSON.stringify(${JSON.stringify(missingReasonFirst)}));
+} else {
+  fs.writeFileSync(${JSON.stringify(retryPromptFile)}, promptText, 'utf8');
+  process.stdout.write(JSON.stringify(${JSON.stringify(validOutput)}));
+}
+`,
+    );
+
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, fakeCli],
+      debounceMs: 0,
+    });
+
+    const pipeline = new AiPipeline({
+      db,
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+
+    const result = await pipeline.run('manual');
+    expect(result.ok).toBe(true);
+    expect(result.attempts).toBe(2);
+    expect(result.run.status).toBe('succeeded');
+
+    const retryPrompt = fs.readFileSync(retryPromptFile, 'utf8');
+    expect(retryPrompt).toContain('validationErrors');
+    expect(retryPrompt).toContain('aiPlan.sessionOverrides.0.reason');
+    expect(retryPrompt).toContain('누락된 필수 필드를 반드시 채우고');
+    expect(retryPrompt).toContain('순수 JSON');
+
+    const savedOverview = db.getOverviewSnapshot();
+    expect(AiPlanSchema.safeParse(savedOverview.aiPlan).success).toBe(true);
+    expect(AiCoachReportSchema.safeParse(savedOverview.aiCoach).success).toBe(
+      true,
+    );
+    expect(db.countPendingOutbound()).toBe(2);
+
+    db.close();
+  });
+
+  it('unwraps agy --output-format json envelopes (structured_output, response fallback, and non-SUCCESS errors)', () => {
+    const valid = makeValidAiPayload();
+
+    const fromStructured = extractJsonFromCliOutput(
+      JSON.stringify({
+        conversation_id: 'conv-1',
+        status: 'SUCCESS',
+        response: JSON.stringify(valid),
+        structured_output: valid,
+        usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+      }),
+    );
+    expect(fromStructured).toEqual(valid);
+
+    const fromResponseFallback = extractJsonFromCliOutput(
+      JSON.stringify({
+        conversation_id: 'conv-2',
+        status: 'SUCCESS',
+        response: `\`\`\`json\n${JSON.stringify(valid)}\n\`\`\``,
+        usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+      }),
+    );
+    expect(fromResponseFallback).toEqual(valid);
+
+    expect(() =>
+      extractJsonFromCliOutput(
+        JSON.stringify({
+          conversation_id: '',
+          status: 'ERROR',
+          response: '',
+          error: 'schema constraint failed',
+        }),
+      ),
+    ).toThrow(/AI CLI returned status ERROR: schema constraint failed/);
+  });
+
+  it('cleans up temporary agy schema file even when CLI execution fails', async () => {
+    const dir = makeTempDir();
+    const fakeLocalBin = path.join(dir, '.local', 'bin');
+    fs.mkdirSync(fakeLocalBin, { recursive: true });
+    const capturedPathFile = path.join(dir, 'failed-schema-path.txt');
+
+    fs.writeFileSync(
+      path.join(fakeLocalBin, 'agy'),
+      `#!${process.execPath}
+import fs from 'node:fs';
+const schemaIdx = process.argv.indexOf('--json-schema');
+if (schemaIdx >= 0 && process.argv[schemaIdx + 1]) {
+  fs.writeFileSync(${JSON.stringify(capturedPathFile)}, process.argv[schemaIdx + 1], 'utf8');
+}
+process.stderr.write('simulated agy failure');
+process.exit(1);
+`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const pipeline = new AiPipeline({
+      db,
+      pathOptions: {
+        homeDir: dir,
+        currentPath: '',
+        nodeExecPath: process.execPath,
+        tempDir: dir,
+      },
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+
+    const result = await pipeline.run('manual');
+    expect(result.ok).toBe(false);
+    const schemaPath = fs.readFileSync(capturedPathFile, 'utf8');
+    expect(fs.existsSync(schemaPath)).toBe(false);
 
     db.close();
   });
