@@ -70,6 +70,7 @@ export interface DailyBodyCheckInLog {
   readiness?: ReadinessData;
   jointPain: JointPainEntry[];
   functionalCheck?: FunctionalCheckData;
+  note?: string;
 }
 
 export const TRAINING_GOAL_PRIMARY_ORDER: readonly TrainingGoalPrimary[] = [
@@ -274,6 +275,7 @@ export const DailyBodyCheckInLogSchema = z.object({
   readiness: ReadinessDataSchema.optional(),
   jointPain: z.array(JointPainEntrySchema).default([]),
   functionalCheck: FunctionalCheckDataSchema.optional(),
+  note: z.string().max(300).optional(),
 }) satisfies z.ZodType<DailyBodyCheckInLog, z.ZodTypeDef, unknown>;
 
 export type WhtrStatus = 'optimal' | 'caution' | 'cut_signal';
@@ -416,6 +418,9 @@ export interface DynamicJointPainInput {
   bodyRegion: string;
   label: string;
   score: number;
+  recordedAt?: string;
+  schemaId?: string;
+  fieldKey?: string;
 }
 
 export interface CustomJointPainSummary {
@@ -982,6 +987,8 @@ export function calculateBodyMetricsSummary(
     }
   >();
 
+  // Deduplicate dynamic joint pain per (dateISO, schemaId, fieldKey/region) keeping the latest recordedAt
+  const latestDynamicByDayKey = new Map<string, DynamicJointPainInput>();
   for (const dyn of dynamicJointPain) {
     let dynDays: number;
     try {
@@ -992,9 +999,24 @@ export function calculateBodyMetricsSummary(
     const deltaDays = referenceDays - dynDays;
     if (deltaDays < 0 || deltaDays > 13) continue;
 
+    const dedupeKey = `${dyn.dateISO}|${dyn.schemaId ?? ''}|${dyn.fieldKey ?? ''}|${dyn.area ?? dyn.bodyRegion.trim()}`;
+    const prev = latestDynamicByDayKey.get(dedupeKey);
+    if (!prev) {
+      latestDynamicByDayKey.set(dedupeKey, dyn);
+      continue;
+    }
+    const incomingTime = dyn.recordedAt ?? '';
+    const prevTime = prev.recordedAt ?? '';
+    if (incomingTime >= prevTime) {
+      latestDynamicByDayKey.set(dedupeKey, dyn);
+    }
+  }
+
+  for (const dyn of latestDynamicByDayKey.values()) {
     const score = Number.isFinite(dyn.score)
       ? Math.max(0, Math.min(10, Math.round(dyn.score)))
       : 0;
+    if (score <= 0) continue;
 
     if (dyn.area) {
       const existing = painByArea.get(dyn.area);

@@ -15,7 +15,11 @@ import { useRelaySyncUiStore } from '../../services/relay-sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import { ProposalCard } from './ProposalCard';
-import { sendCoachChatMessage, syncLocalHubChatAndV3State } from './chat-service';
+import {
+  sendCoachChatMessage,
+  stopHubChatPolling,
+  syncLocalHubChatAndV3State,
+} from './chat-service';
 
 const QUICK_CHIPS = [
   '오늘 운동 새로 짜줘',
@@ -45,6 +49,7 @@ export function ChatPanel({
 
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [pendingHubText, setPendingHubText] = useState<string | null>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
   const todayISO = getLocalTodayIso();
 
@@ -52,6 +57,9 @@ export function ChatPanel({
     if (hubDetected && hubBaseUrl) {
       void syncLocalHubChatAndV3State(hubBaseUrl).catch(() => {});
     }
+    return () => {
+      stopHubChatPolling();
+    };
   }, [hubDetected, hubBaseUrl]);
 
   useEffect(() => {
@@ -91,9 +99,19 @@ export function ChatPanel({
     triggerHapticLight();
     setIsSending(true);
     setInputText('');
+    if (hubDetected && hubBaseUrl) {
+      setPendingHubText(trimmed);
+    }
     try {
-      await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
+      const sent = await sendCoachChatMessage({
+        text: trimmed,
+        dateISO: todayISO,
+      });
+      if (!sent) {
+        setInputText(trimmed);
+      }
     } finally {
+      setPendingHubText(null);
       setIsSending(false);
     }
   };
@@ -264,6 +282,18 @@ export function ChatPanel({
             );
           })
         )}
+
+        {pendingHubText ? (
+          <div className="flex flex-col items-end gap-1">
+            <div className="max-w-[85%] rounded-[20px] rounded-tr-[6px] bg-[#0064FF]/80 px-4 py-3 text-[14px] leading-relaxed text-white">
+              <p className="whitespace-pre-wrap">{pendingHubText}</p>
+            </div>
+            <span className="inline-flex items-center gap-1 px-1 text-[11px] font-semibold text-[#6B7684]">
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              <span>전송 중</span>
+            </span>
+          </div>
+        ) : null}
 
         <div ref={threadEndRef} />
       </div>

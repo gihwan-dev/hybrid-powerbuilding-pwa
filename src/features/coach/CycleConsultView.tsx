@@ -89,7 +89,21 @@ export function CycleConsultView({
     ? CYCLE_PHASE_META[activeCycle.phase].label
     : '사이클 미설정';
 
-  const topPain = metrics.jointPain14d.areas[0] ?? null;
+  const topPain = useMemo(() => {
+    const all = [
+      ...metrics.jointPain14d.areas.map((a) => ({
+        label: a.label,
+        maxScore: a.maxScore,
+      })),
+      ...(metrics.jointPain14d.customAreas ?? []).map((a) => ({
+        label: a.label,
+        maxScore: a.maxScore,
+      })),
+    ];
+    if (all.length === 0) return null;
+    all.sort((a, b) => b.maxScore - a.maxScore);
+    return all[0] ?? null;
+  }, [metrics.jointPain14d]);
 
   const strategies: readonly StrategyOption[] = [
     {
@@ -126,11 +140,15 @@ export function CycleConsultView({
     triggerHapticSuccess();
     setSelectedStrategyId(strategy.id);
     startManualCycle(strategy.phase, strategy.weeks, strategy.title);
-    await sendCoachChatMessage({
+    const sent = await sendCoachChatMessage({
       text: strategy.prompt,
       dateISO: todayISO,
       contextHint: `cycle_consult:${strategy.phase}`,
     });
+    if (!sent) {
+      toast.error('사이클은 변경했지만 AI 코치에게 메시지를 보내지 못했어요');
+      return;
+    }
     toast.success(`${strategy.title} 방향을 반영하고 코치에게 전달했어요`);
     onClose();
     onNavigateCoach?.();
@@ -140,12 +158,15 @@ export function CycleConsultView({
     const trimmed = text.trim();
     if (!trimmed) return;
     triggerHapticLight();
-    setQuestionDraft('');
-    await sendCoachChatMessage({
+    const sent = await sendCoachChatMessage({
       text: trimmed,
       dateISO: todayISO,
       contextHint: 'cycle_consult',
     });
+    if (!sent) {
+      return;
+    }
+    setQuestionDraft('');
     toast.success('AI 코치에게 사이클 상담 질문을 보냈어요');
     onClose();
     onNavigateCoach?.();

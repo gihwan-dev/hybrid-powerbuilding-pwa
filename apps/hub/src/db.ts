@@ -957,6 +957,12 @@ export class HubDatabase {
           typeof b.payload.messageId === 'string'
             ? b.payload.messageId
             : b.entityKey;
+        if (b.payload.inReplyToMessageId === idA) return -1;
+        if (a.payload.inReplyToMessageId === idB) return 1;
+        const roleRank = (role: unknown) =>
+          role === 'user' ? 0 : role === 'assistant' ? 1 : 2;
+        const roleCmp = roleRank(a.payload.role) - roleRank(b.payload.role);
+        if (roleCmp !== 0) return roleCmp;
         return idA.localeCompare(idB);
       });
 

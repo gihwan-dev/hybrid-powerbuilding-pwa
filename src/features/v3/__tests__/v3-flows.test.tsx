@@ -440,9 +440,17 @@ describe('Liftlog v3 Phase 3 core end-to-end UI flows', () => {
       useWorkoutStore.getState().dynamicFormSchemas.shoulder_checkin,
     ).toBeDefined();
 
-    // Sonner toast exposes 1-tap '되돌리기' button which restores prior empty state
-    const undoBtn = await screen.findByRole('button', { name: '되돌리기' });
-    fireEvent.click(undoBtn);
+    // Sonner toast exposes 1-tap '되돌리기' button which restores prior empty state (newest toast is at index 0 or last)
+    const undoButtons = await screen.findAllByRole('button', {
+      name: '되돌리기',
+    });
+    const latestUndoBtn = undoButtons.find((btn) =>
+      btn
+        .closest('[data-sonner-toast]')
+        ?.textContent?.includes('신체 체크인 폼에 바로 추가했어요'),
+    );
+    expect(latestUndoBtn).toBeDefined();
+    fireEvent.click(latestUndoBtn!);
 
     await waitFor(() => {
       expect(useWorkoutStore.getState().a2uiSurfaces.checkin_form).toBeUndefined();

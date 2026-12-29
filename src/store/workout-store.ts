@@ -109,6 +109,7 @@ import type {
 import {
   IsoDateSchema,
   PersistedAppStateSchema,
+  WeightSessionLogSchema,
   type ActiveExerciseState,
   type ActiveSetDraft,
   type ActiveWorkoutSession,
@@ -1157,6 +1158,7 @@ export interface SaveBodyCheckInInput {
   readiness?: ReadinessData;
   jointPain?: JointPainEntry[];
   functionalCheck?: FunctionalCheckData;
+  note?: string;
 }
 
 export interface SaveDynamicWorkoutLogInput {
@@ -1290,9 +1292,11 @@ export interface WorkoutStoreActions {
   upsertDailyWorkoutPlan: (
     plan: DailyWorkoutPlan,
   ) => DailyWorkoutPlan | null;
+  removeDailyWorkoutPlan: (dateISO: string) => void;
   upsertDailyMealTimeline: (
     timeline: DailyMealTimeline,
   ) => DailyMealTimeline | null;
+  removeDailyMealTimeline: (dateISO: string) => void;
   setDietProfile: (profile: DietProfile | null) => DietProfile | null;
   appendChatMessage: (message: ChatMessage) => ChatMessage | null;
   saveDynamicWorkoutLog: (
@@ -2430,6 +2434,13 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 }
               : undefined;
 
+          const mergedNote =
+            input.note !== undefined
+              ? input.note.trim().slice(0, 300) || undefined
+              : shouldReplace
+                ? undefined
+                : existing?.note;
+
           const savedLog: DailyBodyCheckInLog = {
             dateISO,
             updatedAt: new Date().toISOString(),
@@ -2444,6 +2455,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             Object.keys(mergedFunctionalCheck).length > 0
               ? { functionalCheck: mergedFunctionalCheck }
               : {}),
+            ...(mergedNote ? { note: mergedNote } : {}),
           };
           committedLog = savedLog;
 
@@ -3157,6 +3169,21 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         return validPlan;
       },
 
+      removeDailyWorkoutPlan: (dateISO) => {
+        if (!dateISO.trim()) return;
+        commitPersisted((state) => {
+          if (!Object.prototype.hasOwnProperty.call(state.dailyWorkoutPlans, dateISO)) {
+            return null;
+          }
+          const nextPlans = { ...state.dailyWorkoutPlans };
+          delete nextPlans[dateISO];
+          return {
+            dailyWorkoutPlans: nextPlans,
+            syncMeta: markLogDatePending(state.syncMeta, dateISO),
+          };
+        });
+      },
+
       upsertDailyMealTimeline: (timeline) => {
         const parsed = DailyMealTimelineSchema.safeParse(timeline);
         if (!parsed.success) return null;
@@ -3175,6 +3202,21 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           syncMeta: markLogDatePending(state.syncMeta, validTimeline.dateISO),
         }));
         return validTimeline;
+      },
+
+      removeDailyMealTimeline: (dateISO) => {
+        if (!dateISO.trim()) return;
+        commitPersisted((state) => {
+          if (!Object.prototype.hasOwnProperty.call(state.dailyMealTimelines, dateISO)) {
+            return null;
+          }
+          const nextTimelines = { ...state.dailyMealTimelines };
+          delete nextTimelines[dateISO];
+          return {
+            dailyMealTimelines: nextTimelines,
+            syncMeta: markLogDatePending(state.syncMeta, dateISO),
+          };
+        });
       },
 
       setDietProfile: (profile) => {
@@ -3238,23 +3280,60 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         const cleanExercises: WeightExerciseLog[] = [];
 
         for (const ex of input.exercises) {
-          const completedSets = ex.sets.filter((s) => s.completed);
-          if (completedSets.length === 0) continue;
-          for (const set of completedSets) {
+          const completedSets: CompletedSetLog[] = [];
+          for (const set of ex.sets) {
+            if (!set.completed) continue;
+            const safeSetNumber = Math.max(
+              1,
+              Math.round(Number.isFinite(set.setNumber) ? set.setNumber : completedSets.length + 1),
+            );
+            const safeWeight = Math.max(
+              0,
+              Number((Number.isFinite(set.weightKg) ? set.weightKg : 0).toFixed(2)),
+            );
+            const safeReps = Math.max(
+              0,
+              Math.round(Number.isFinite(set.actualReps) ? set.actualReps : 0),
+            );
+            const safeRir =
+              set.rir === null || set.rir === undefined
+                ? null
+                : Number.isFinite(set.rir)
+                  ? clamp(Number(set.rir.toFixed(1)), 0, 10)
+                  : null;
             completedSetCount += 1;
-            totalTonnage += Math.max(0, set.weightKg) * Math.max(0, set.actualReps);
+            totalTonnage += safeWeight * safeReps;
+            completedSets.push({
+              setNumber: safeSetNumber,
+              weightKg: safeWeight,
+              actualReps: safeReps,
+              ...(set.distanceMeters !== undefined &&
+              Number.isFinite(set.distanceMeters)
+                ? { distanceMeters: Math.max(0, Math.round(set.distanceMeters)) }
+                : {}),
+              rir: safeRir,
+              completed: true,
+              ...(set.e1rmKg !== undefined && Number.isFinite(set.e1rmKg) && set.e1rmKg >= 0
+                ? { e1rmKg: Number(set.e1rmKg.toFixed(2)) }
+                : {}),
+            });
           }
+          if (completedSets.length === 0) continue;
           cleanExercises.push({
             ...ex,
             sets: completedSets,
           });
         }
 
+        if (completedSetCount === 0 || cleanExercises.length === 0) {
+          return null;
+        }
+
         const sessionId = createSessionId('dyn_session');
         let createdSummary: LastCompletedSummary | null = null;
 
         commitPersisted((state) => {
-          const sessionLog: WeightSessionLog = {
+          const rawSessionLog: WeightSessionLog = {
             id: sessionId,
             dateISO,
             dayKey,
@@ -3264,6 +3343,12 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             ...(input.note?.trim() ? { note: input.note.trim().slice(0, 300) } : {}),
             exercises: cleanExercises,
           };
+
+          const parsedSession = WeightSessionLogSchema.safeParse(rawSessionLog);
+          if (!parsedSession.success) {
+            return null;
+          }
+          const sessionLog = parsedSession.data;
 
           const historicalPeakOneRm = extractHistoricalMaxLiftE1rms(
             state.weightLogs,

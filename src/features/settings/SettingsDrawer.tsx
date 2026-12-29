@@ -27,7 +27,10 @@ import {
   saveGitHubSyncConfig,
   type GitHubSyncConfig,
 } from '../../services/github-sync-storage';
-import { useHubDetectionStore } from '../../services/hub-local-client';
+import {
+  useHubDetectionStore,
+  type HubAiProvider,
+} from '../../services/hub-local-client';
 import {
   DEFAULT_OTA_RELEASE_URL,
   otaUpdater,
@@ -52,6 +55,13 @@ export interface SettingsDrawerProps {
   canInstallPwa?: boolean;
   onInstallPwa?: () => void;
 }
+
+const AI_PROVIDER_LABELS: Record<HubAiProvider, string> = {
+  agy: 'Antigravity CLI',
+  gemini: 'Gemini CLI',
+  codex: 'Codex CLI',
+  custom: '사용자 지정 CLI',
+};
 
 const APK_DOWNLOAD_URL =
   'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/latest/download/power-hybrid-release.apk';
@@ -112,6 +122,7 @@ export function SettingsDrawer({
   const importBackupJson = useWorkoutStore((s) => s.importBackupJson);
 
   const hubDetected = useHubDetectionStore((s) => s.detected);
+  const hubAiProvider = useHubDetectionStore((s) => s.aiProvider);
   const isSyncing = useSyncUiStore((s) => s.isSyncing);
   const isTesting = useSyncUiStore((s) => s.isTesting);
   const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
@@ -615,6 +626,11 @@ export function SettingsDrawer({
   const weightUnit = settings.weightUnit ?? 'kg';
   const autoMacroCalc = settings.autoMacroCalc ?? true;
   const autoCoachReplanNotice = settings.autoCoachReplanNotice ?? true;
+  const aiEngineLabel = hubAiProvider
+    ? AI_PROVIDER_LABELS[hubAiProvider]
+    : hubDetected || isRelayPaired
+      ? '허브 설정 따름'
+      : '허브 미연결';
 
   return (
     <BottomSheet
@@ -848,7 +864,7 @@ export function SettingsDrawer({
                 </span>
               </div>
               <span className="rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF]">
-                Antigravity
+                {aiEngineLabel}
               </span>
             </div>
 
@@ -883,37 +899,42 @@ export function SettingsDrawer({
             신체 및 단위 설정
           </h3>
           <div className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[14px] font-bold text-[#191F28]">
-                체중 단위
-              </span>
-              <div
-                role="group"
-                aria-label="체중 단위 선택"
-                className="inline-flex rounded-full bg-[#F2F4F6] p-1"
-              >
-                {(['kg', 'lb'] as const).map((unit) => {
-                  const selected = weightUnit === unit;
-                  return (
-                    <button
-                      key={unit}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => {
-                        triggerHapticLight();
-                        updateSettings({ weightUnit: unit });
-                      }}
-                      className={`min-h-8 cursor-pointer rounded-full px-3.5 text-[13px] font-bold transition-colors ${
-                        selected
-                          ? 'bg-[#E8F3FF] text-[#0064FF]'
-                          : 'text-[#6B7684] hover:text-[#191F28]'
-                      }`}
-                    >
-                      {unit}
-                    </button>
-                  );
-                })}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[14px] font-bold text-[#191F28]">
+                  체중 단위
+                </span>
+                <div
+                  role="group"
+                  aria-label="체중 단위 선택"
+                  className="inline-flex rounded-full bg-[#F2F4F6] p-1"
+                >
+                  {(['kg', 'lb'] as const).map((unit) => {
+                    const selected = weightUnit === unit;
+                    return (
+                      <button
+                        key={unit}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          triggerHapticLight();
+                          updateSettings({ weightUnit: unit });
+                        }}
+                        className={`min-h-8 cursor-pointer rounded-full px-3.5 text-[13px] font-bold transition-colors ${
+                          selected
+                            ? 'bg-[#E8F3FF] text-[#0064FF]'
+                            : 'text-[#6B7684] hover:text-[#191F28]'
+                        }`}
+                      >
+                        {unit}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+              <p className="text-[11px] text-[#6B7684]">
+                선호 표시 단위로 저장되며 내부 기록은 kg 기준으로 안전하게 보관돼요
+              </p>
             </div>
 
             <ToggleSwitch

@@ -1,3 +1,4 @@
+import type { DailyWorkoutPlan } from '@liftlog/sync-protocol';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
   BarChart3,
@@ -16,7 +17,12 @@ import { DietView } from './features/diet';
 import { HubView } from './features/hub';
 import { OtaUpdateBanner, SettingsDrawer } from './features/settings';
 import { TodayView } from './features/today';
-import { WorkoutHistoryView } from './features/workout';
+import {
+  DynamicWorkoutSession,
+  WorkoutCompleteView,
+  WorkoutHistoryView,
+  type CompletedDynamicWorkoutResult,
+} from './features/workout';
 import { useGitHubAutoSync } from './hooks/useGitHubAutoSync';
 import { useIsDesktop } from './hooks/useIsDesktop';
 import { useOtaAutoUpdate } from './hooks/useOtaAutoUpdate';
@@ -24,6 +30,7 @@ import { useRelayAutoSync } from './hooks/useRelayAutoSync';
 import {
   hubLocalClient,
   useHubDetectionStore,
+  type HubAiProvider,
 } from './services/hub-local-client';
 import { useRelaySyncUiStore } from './services/relay-sync-manager';
 
@@ -59,10 +66,21 @@ const DESKTOP_NAV_ITEMS: readonly {
   { id: 'hub', label: '허브 관리', Icon: Server },
 ];
 
+const AI_PROVIDER_LABELS: Record<HubAiProvider, string> = {
+  agy: 'Antigravity CLI',
+  gemini: 'Gemini CLI',
+  codex: 'Codex CLI',
+  custom: '사용자 지정 CLI',
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('today');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isDesktopConsultOpen, setIsDesktopConsultOpen] = useState(false);
+  const [activeWorkoutPlan, setActiveWorkoutPlan] =
+    useState<DailyWorkoutPlan | null>(null);
+  const [completedWorkoutResult, setCompletedWorkoutResult] =
+    useState<CompletedDynamicWorkoutResult | null>(null);
   const [deferredInstallPrompt, setDeferredInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
 
@@ -70,6 +88,7 @@ export default function App() {
   const shouldReduceMotion = useReducedMotion();
   const hubDetected = useHubDetectionStore((s) => s.detected);
   const hubRelayState = useHubDetectionStore((s) => s.relayState);
+  const hubAiProvider = useHubDetectionStore((s) => s.aiProvider);
   const setHubDetection = useHubDetectionStore((s) => s.setDetection);
 
   const isRelayPaired = useRelaySyncUiStore((s) => s.isPaired);
@@ -183,6 +202,15 @@ export default function App() {
     };
   })();
 
+  const sidebarAiEngineLabel = hubAiProvider
+    ? AI_PROVIDER_LABELS[hubAiProvider]
+    : hubDetected || isRelayPaired
+      ? '허브 설정 따름'
+      : '허브 미연결';
+
+  const isOverlayActive =
+    Boolean(activeWorkoutPlan) || Boolean(completedWorkoutResult);
+  const isBackgroundInert = isSettingsOpen || isOverlayActive;
   const effectiveDesktopTab: DesktopTab =
     activeTab === 'coach' ? 'today' : (activeTab as DesktopTab);
   const effectiveMobileTab: MobileTab =
@@ -219,6 +247,8 @@ export default function App() {
             onOpenSettings={handleOpenSettings}
             onNavigateCoach={navigateToCoach}
             onNavigateDiet={navigateToDiet}
+            onStartWorkout={(plan) => setActiveWorkoutPlan(plan)}
+            isWorkoutOverlayActive={isOverlayActive}
           />
         );
     }
@@ -227,8 +257,8 @@ export default function App() {
   return (
     <div className="min-h-dvh bg-[#F2F4F6] text-[#191F28]">
       <div
-        inert={isSettingsOpen || undefined}
-        aria-hidden={isSettingsOpen || undefined}
+        inert={isBackgroundInert || undefined}
+        aria-hidden={isBackgroundInert || undefined}
       >
         {isDesktop ? (
           <div className="flex h-screen w-full overflow-hidden">
@@ -295,7 +325,7 @@ export default function App() {
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-semibold text-[#6B7684]">AI 엔진</span>
                     <span className="font-bold text-[#191F28]">
-                      Antigravity CLI
+                      {sidebarAiEngineLabel}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -414,6 +444,28 @@ export default function App() {
         open={isDesktopConsultOpen}
         onClose={() => setIsDesktopConsultOpen(false)}
       />
+
+      {activeWorkoutPlan ? (
+        <DynamicWorkoutSession
+          plan={activeWorkoutPlan}
+          onBack={() => setActiveWorkoutPlan(null)}
+          onNavigateCoach={() => {
+            setActiveWorkoutPlan(null);
+            if (!isDesktop) setActiveTab('coach');
+          }}
+          onCompleted={(result) => {
+            setActiveWorkoutPlan(null);
+            setCompletedWorkoutResult(result);
+          }}
+        />
+      ) : null}
+
+      {completedWorkoutResult ? (
+        <WorkoutCompleteView
+          result={completedWorkoutResult}
+          onBackHome={() => setCompletedWorkoutResult(null)}
+        />
+      ) : null}
 
       <Toast />
       <AppToaster />

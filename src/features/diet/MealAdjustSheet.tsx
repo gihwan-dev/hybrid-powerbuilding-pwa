@@ -154,11 +154,14 @@ export function MealAdjustSheet({
       const detailText = aiNote.trim() ? ` 상세 내용: ${aiNote.trim()}` : '';
       const prompt = `${dateISO} ${slotDesc} 상황: ${selectedSituation}.${detailText} ${remainingText} 남은 시간표 식단을 재분배해줘.`.trim();
 
-      await sendCoachChatMessage({
+      const sent = await sendCoachChatMessage({
         text: prompt,
         dateISO,
         contextHint: `meal_adjust:${slot?.slotId ?? 'new'}`,
       });
+      if (!sent) {
+        return;
+      }
       toast.success('AI 코치에게 남은 식단 재분배를 요청했어요');
       onClose();
       onAiRequestSent?.();
@@ -373,11 +376,11 @@ export function MealAdjustSheet({
               <p className="tabular-nums">{remainingSlotTimesText}</p>
             </div>
 
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center">
               <button
                 type="button"
                 onClick={() => setActiveTab('manual')}
-                className="min-h-12 shrink-0 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
+                className="min-h-12 min-w-0 shrink-0 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
               >
                 수동으로 바꾸기
               </button>
@@ -385,7 +388,7 @@ export function MealAdjustSheet({
                 type="button"
                 disabled={isSendingAi}
                 onClick={() => void handleSendAiRedistribution()}
-                className="min-h-12 flex-1 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-50"
+                className="min-h-12 min-w-0 flex-1 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-50"
               >
                 {isSendingAi ? '요청 중...' : 'AI로 남은 식단 재분배하기'}
               </button>

@@ -11,7 +11,6 @@ import {
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useState } from 'react';
 import { toast } from 'sonner';
 import { triggerHapticSuccess } from '../../components/ui';
 import { CYCLE_PHASE_META } from '../../domain/mesocycle';
@@ -46,73 +45,182 @@ export function ProposalCard({
   siblingProposals = [],
   onRetryPrompt,
 }: ProposalCardProps) {
-  const [applied, setApplied] = useState(false);
+  const dailyWorkoutPlans = useWorkoutStore((s) => s.dailyWorkoutPlans);
+  const dailyMealTimelines = useWorkoutStore((s) => s.dailyMealTimelines);
+  const dietProfile = useWorkoutStore((s) => s.dietProfile);
+  const activeCycle = useWorkoutStore((s) => s.activeCycle);
+  const a2uiSurfaces = useWorkoutStore((s) => s.a2uiSurfaces);
+  const dynamicFormSchemas = useWorkoutStore((s) => s.dynamicFormSchemas);
 
   const upsertDailyWorkoutPlan = useWorkoutStore((s) => s.upsertDailyWorkoutPlan);
+  const removeDailyWorkoutPlan = useWorkoutStore((s) => s.removeDailyWorkoutPlan);
   const upsertDailyMealTimeline = useWorkoutStore((s) => s.upsertDailyMealTimeline);
+  const removeDailyMealTimeline = useWorkoutStore((s) => s.removeDailyMealTimeline);
   const setDietProfile = useWorkoutStore((s) => s.setDietProfile);
   const acceptCycleProposal = useWorkoutStore((s) => s.acceptCycleProposal);
+  const applyRelayStatePatch = useWorkoutStore((s) => s.applyRelayStatePatch);
   const upsertDynamicFormSchema = useWorkoutStore((s) => s.upsertDynamicFormSchema);
   const removeDynamicFormSchema = useWorkoutStore((s) => s.removeDynamicFormSchema);
   const upsertA2uiSurface = useWorkoutStore((s) => s.upsertA2uiSurface);
   const revertA2uiSurface = useWorkoutStore((s) => s.revertA2uiSurface);
   const removeA2uiSurface = useWorkoutStore((s) => s.removeA2uiSurface);
 
-  const handleApply = () => {
+  // Derive applied state directly from persisted store so sibling cards and remounts stay in sync
+  const applied = (() => {
     switch (proposal.kind) {
       case 'workout_plan': {
+        const current = dailyWorkoutPlans[proposal.plan.dateISO];
+        return Boolean(
+          current &&
+            current.revision === proposal.plan.revision &&
+            current.generatedAt === proposal.plan.generatedAt &&
+            current.title === proposal.plan.title,
+        );
+      }
+      case 'meal_timeline': {
+        const current = dailyMealTimelines[proposal.timeline.dateISO];
+        return Boolean(
+          current &&
+            current.revision === proposal.timeline.revision &&
+            current.updatedAt === proposal.timeline.updatedAt,
+        );
+      }
+      case 'diet_profile': {
+        return Boolean(
+          dietProfile &&
+            dietProfile.updatedAt === proposal.profile.updatedAt &&
+            dietProfile.dailyCalories === proposal.profile.dailyCalories &&
+            dietProfile.goalSummary === proposal.profile.goalSummary,
+        );
+      }
+      case 'cycle_direction': {
+        return activeCycle?.proposalId === proposal.proposal.proposalId;
+      }
+      case 'dynamic_form_schema': {
+        const current = dynamicFormSchemas[proposal.schema.schemaId];
+        return Boolean(
+          current &&
+            current.version === proposal.schema.version &&
+            current.updatedAt === proposal.schema.updatedAt,
+        );
+      }
+      case 'a2ui_surface': {
+        const current = a2uiSurfaces[proposal.surface.surfaceId];
+        return Boolean(
+          current &&
+            current.revision === proposal.surface.revision &&
+            current.updatedAt === proposal.surface.updatedAt,
+        );
+      }
+    }
+  })();
+
+  const handleApply = () => {
+    if (applied) return;
+    const stateBefore = useWorkoutStore.getState();
+
+    switch (proposal.kind) {
+      case 'workout_plan': {
+        const prevPlan = stateBefore.dailyWorkoutPlans[proposal.plan.dateISO];
         const saved = upsertDailyWorkoutPlan(proposal.plan);
-        if (saved) {
-          triggerHapticSuccess();
-          setApplied(true);
-          toast.success('오늘 운동으로 적용했어요');
-        } else {
+        if (!saved) {
           toast.error('운동 계획을 적용하지 못했어요');
+          return;
         }
+        triggerHapticSuccess();
+        toast.success('오늘 운동으로 적용했어요', {
+          action: {
+            label: '되돌리기',
+            onClick: () => {
+              if (prevPlan) {
+                upsertDailyWorkoutPlan(prevPlan);
+              } else {
+                removeDailyWorkoutPlan(proposal.plan.dateISO);
+              }
+              toast('이전 운동 계획으로 되돌렸어요');
+            },
+          },
+        });
         return;
       }
 
       case 'meal_timeline': {
+        const prevTimeline =
+          stateBefore.dailyMealTimelines[proposal.timeline.dateISO];
         const saved = upsertDailyMealTimeline(proposal.timeline);
-        if (saved) {
-          triggerHapticSuccess();
-          setApplied(true);
-          toast.success('오늘 식단 시간표에 적용했어요');
-        } else {
+        if (!saved) {
           toast.error('식단 시간표를 적용하지 못했어요');
+          return;
         }
+        triggerHapticSuccess();
+        toast.success('오늘 식단 시간표에 적용했어요', {
+          action: {
+            label: '되돌리기',
+            onClick: () => {
+              if (prevTimeline) {
+                upsertDailyMealTimeline(prevTimeline);
+              } else {
+                removeDailyMealTimeline(proposal.timeline.dateISO);
+              }
+              toast('이전 식단 시간표로 되돌렸어요');
+            },
+          },
+        });
         return;
       }
 
       case 'diet_profile': {
+        const prevProfile = stateBefore.dietProfile;
         const saved = setDietProfile(proposal.profile);
-        if (saved) {
-          triggerHapticSuccess();
-          setApplied(true);
-          toast.success('식단 목표 프로필을 저장했어요');
-        } else {
+        if (!saved) {
           toast.error('식단 목표를 저장하지 못했어요');
+          return;
         }
+        triggerHapticSuccess();
+        toast.success('식단 목표 프로필을 저장했어요', {
+          action: {
+            label: '되돌리기',
+            onClick: () => {
+              setDietProfile(prevProfile);
+              toast('이전 식단 목표로 되돌렸어요');
+            },
+          },
+        });
         return;
       }
 
       case 'cycle_direction': {
+        const prevActiveCycle = stateBefore.activeCycle;
+        const prevHistory = stateBefore.cycleHistory;
+        const prevDismissed = stateBefore.dismissedCycleProposalIds;
         const created = acceptCycleProposal(proposal.proposal);
-        if (created) {
-          triggerHapticSuccess();
-          setApplied(true);
-          toast.success(
-            `${CYCLE_PHASE_META[created.phase].label} ${created.plannedWeeks}주 사이클을 적용했어요`,
-          );
-        } else {
+        if (!created) {
           toast.error('사이클을 적용하지 못했어요');
+          return;
         }
+        triggerHapticSuccess();
+        toast.success(
+          `${CYCLE_PHASE_META[created.phase].label} ${created.plannedWeeks}주 사이클을 적용했어요`,
+          {
+            action: {
+              label: '되돌리기',
+              onClick: () => {
+                applyRelayStatePatch(() => ({
+                  activeCycle: prevActiveCycle,
+                  cycleHistory: prevHistory,
+                  dismissedCycleProposalIds: prevDismissed,
+                }));
+                toast('이전 사이클로 되돌렸어요');
+              },
+            },
+          },
+        );
         return;
       }
 
       case 'dynamic_form_schema': {
-        const stateBefore = useWorkoutStore.getState();
-        const prevSchema = stateBefore.dynamicFormSchemas[proposal.schema.schemaId];
+        const prevSchema =
+          stateBefore.dynamicFormSchemas[proposal.schema.schemaId];
         const targetSurfaceId = proposal.schema.targetSurfaceId;
         const prevSurface = stateBefore.a2uiSurfaces[targetSurfaceId];
 
@@ -132,12 +240,24 @@ export function ProposalCard({
           : !prevSurface
             ? buildDefaultSurfaceForSchema(savedSchema)
             : null;
+
+        let appliedSurface = false;
         if (surfaceToApply) {
-          upsertA2uiSurface(surfaceToApply);
+          const savedSurface = upsertA2uiSurface(surfaceToApply);
+          if (!savedSurface) {
+            // Rollback schema on companion surface failure
+            if (prevSchema) {
+              upsertDynamicFormSchema(prevSchema);
+            } else {
+              removeDynamicFormSchema(proposal.schema.schemaId);
+            }
+            toast.error('화면 구성을 추가하지 못해 변경을 취소했어요');
+            return;
+          }
+          appliedSurface = true;
         }
 
         triggerHapticSuccess();
-        setApplied(true);
         toast.success(`${SURFACE_LABELS[targetSurfaceId]}에 항목을 추가했어요`, {
           action: {
             label: '되돌리기',
@@ -147,14 +267,13 @@ export function ProposalCard({
               } else {
                 removeDynamicFormSchema(proposal.schema.schemaId);
               }
-              if (surfaceToApply) {
+              if (appliedSurface) {
                 if (prevSurface) {
                   revertA2uiSurface(targetSurfaceId);
                 } else {
                   removeA2uiSurface(targetSurfaceId);
                 }
               }
-              setApplied(false);
               toast('화면 구성을 이전 상태로 되돌렸어요');
             },
           },
@@ -163,32 +282,49 @@ export function ProposalCard({
       }
 
       case 'a2ui_surface': {
-        const stateBefore = useWorkoutStore.getState();
         const surfaceId = proposal.surface.surfaceId;
         const prevSurface = stateBefore.a2uiSurfaces[surfaceId];
 
         const linkedSchemaProposal = proposal.surface.schemaId
           ? siblingProposals.find(
-              (item): item is Extract<ChatProposal, { kind: 'dynamic_form_schema' }> =>
+              (
+                item,
+              ): item is Extract<ChatProposal, { kind: 'dynamic_form_schema' }> =>
                 item.kind === 'dynamic_form_schema' &&
                 item.schema.schemaId === proposal.surface.schemaId,
             )
           : undefined;
         let prevLinkedSchema: DynamicFormSchemaDef | undefined;
+        let appliedLinkedSchema = false;
+
         if (linkedSchemaProposal) {
           prevLinkedSchema =
             stateBefore.dynamicFormSchemas[linkedSchemaProposal.schema.schemaId];
-          upsertDynamicFormSchema(linkedSchemaProposal.schema);
+          const savedSchema = upsertDynamicFormSchema(
+            linkedSchemaProposal.schema,
+          );
+          if (!savedSchema) {
+            toast.error('연결된 폼 정의를 추가하지 못했어요');
+            return;
+          }
+          appliedLinkedSchema = true;
         }
 
         const savedSurface = upsertA2uiSurface(proposal.surface);
         if (!savedSurface) {
+          // Rollback linked schema when surface validation/save fails
+          if (appliedLinkedSchema && linkedSchemaProposal) {
+            if (prevLinkedSchema) {
+              upsertDynamicFormSchema(prevLinkedSchema);
+            } else {
+              removeDynamicFormSchema(linkedSchemaProposal.schema.schemaId);
+            }
+          }
           toast.error('화면 구성을 적용하지 못했어요');
           return;
         }
 
         triggerHapticSuccess();
-        setApplied(true);
         toast.success(`${SURFACE_LABELS[surfaceId]}에 바로 추가했어요`, {
           action: {
             label: '되돌리기',
@@ -198,14 +334,13 @@ export function ProposalCard({
               } else {
                 removeA2uiSurface(surfaceId);
               }
-              if (linkedSchemaProposal) {
+              if (appliedLinkedSchema && linkedSchemaProposal) {
                 if (prevLinkedSchema) {
                   upsertDynamicFormSchema(prevLinkedSchema);
                 } else {
                   removeDynamicFormSchema(linkedSchemaProposal.schema.schemaId);
                 }
               }
-              setApplied(false);
               toast('화면 구성을 이전 상태로 되돌렸어요');
             },
           },
@@ -231,7 +366,9 @@ export function ProposalCard({
             </div>
             <div>
               <p className="text-[15px] font-bold text-[#191F28]">{plan.title}</p>
-              <p className="mt-0.5 text-[13px] text-[#6B7684]">{plan.focusSummary}</p>
+              <p className="mt-0.5 text-[13px] text-[#6B7684]">
+                {plan.focusSummary}
+              </p>
             </div>
             {plan.safetyBadges.length > 0 ? (
               <div className="flex flex-wrap gap-1.5">
@@ -462,7 +599,7 @@ export function ProposalCard({
           onClick={handleApply}
           className={`flex min-h-11 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] px-4 text-[14px] font-bold transition-colors active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
             applied
-              ? 'bg-[#E8F3FF] text-[#0064FF] cursor-default'
+              ? 'cursor-default bg-[#E8F3FF] text-[#0064FF]'
               : 'bg-[#0064FF] text-white hover:bg-[#1B64DA]'
           }`}
         >

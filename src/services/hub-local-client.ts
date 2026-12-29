@@ -186,8 +186,13 @@ export interface HubDetectionState {
   baseUrl: string | null;
   relayState: HubRelayState | null;
   lastSyncAt: string | null;
+  aiProvider: HubAiProvider | null;
   setDetection: (result: HubDetectionResult) => void;
-  setLiveStatus: (relayState: HubRelayState, lastSyncAt: string | null) => void;
+  setLiveStatus: (
+    relayState: HubRelayState,
+    lastSyncAt: string | null,
+    aiProvider?: HubAiProvider | null,
+  ) => void;
   reset: () => void;
 }
 
@@ -197,13 +202,19 @@ export const useHubDetectionStore = create<HubDetectionState>()((set) => ({
   baseUrl: null,
   relayState: null,
   lastSyncAt: null,
+  aiProvider: null,
   setDetection: (result) =>
     set({
       checked: true,
       detected: result.detected,
       baseUrl: result.baseUrl,
     }),
-  setLiveStatus: (relayState, lastSyncAt) => set({ relayState, lastSyncAt }),
+  setLiveStatus: (relayState, lastSyncAt, aiProvider) =>
+    set((prev) => ({
+      relayState,
+      lastSyncAt,
+      ...(aiProvider !== undefined ? { aiProvider } : { aiProvider: prev.aiProvider }),
+    })),
   reset: () =>
     set({
       checked: false,
@@ -211,6 +222,7 @@ export const useHubDetectionStore = create<HubDetectionState>()((set) => ({
       baseUrl: null,
       relayState: null,
       lastSyncAt: null,
+      aiProvider: null,
     }),
 }));
 

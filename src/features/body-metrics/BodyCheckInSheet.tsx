@@ -63,6 +63,7 @@ export function BodyCheckInSheet({
   );
   const hiddenSurfaceIds = useWorkoutStore((s) => s.hiddenA2uiSurfaceIds);
   const dynamicFormSchemas = useWorkoutStore((s) => s.dynamicFormSchemas);
+  const dynamicRecords = useWorkoutStore((s) => s.dynamicRecords);
   const saveBodyCheckIn = useWorkoutStore((s) => s.saveBodyCheckIn);
   const saveDynamicRecord = useWorkoutStore((s) => s.saveDynamicRecord);
 
@@ -116,7 +117,7 @@ export function BodyCheckInSheet({
 
     const existingKnee = existing?.jointPain.find((p) => p.area === 'knee');
     setKneePainScore(existingKnee?.score ?? 0);
-    setMemo(existingKnee?.note ?? '');
+    setMemo(existing?.note ?? existingKnee?.note ?? '');
 
     const energy = existing?.readiness?.energyScore;
     if (energy === 5 || energy === 4 || energy === 2 || energy === 1) {
@@ -169,7 +170,8 @@ export function BodyCheckInSheet({
     const preservedOtherPain: JointPainEntry[] = (existing?.jointPain ?? []).filter(
       (item) => item.area !== 'knee',
     );
-    const trimmedMemo = memo.trim().slice(0, 200);
+    const trimmedMemo = memo.trim().slice(0, 300);
+    const kneeNote = trimmedMemo.slice(0, 200);
     const nextJointPain: JointPainEntry[] = [
       ...preservedOtherPain,
       ...(kneePainScore > 0
@@ -177,13 +179,26 @@ export function BodyCheckInSheet({
             {
               area: 'knee' as const,
               score: kneePainScore,
-              ...(trimmedMemo ? { note: trimmedMemo } : {}),
+              ...(kneeNote ? { note: kneeNote } : {}),
             },
           ]
         : []),
     ];
 
+    const preservedBodyFields = {
+      ...(existing?.bodyCheckIn?.bodyFatPct !== undefined
+        ? { bodyFatPct: existing.bodyCheckIn.bodyFatPct }
+        : {}),
+      ...(existing?.bodyCheckIn?.skeletalMuscleKg !== undefined
+        ? { skeletalMuscleKg: existing.bodyCheckIn.skeletalMuscleKg }
+        : {}),
+      ...(existing?.bodyCheckIn?.restingHrBpm !== undefined
+        ? { restingHrBpm: existing.bodyCheckIn.restingHrBpm }
+        : {}),
+    };
+
     const bodyCheckIn = {
+      ...preservedBodyFields,
       ...(weightKg !== null ? { weightKg, measuredFasted } : {}),
       ...(waistCm !== null ? { waistCm } : {}),
     };
@@ -209,6 +224,7 @@ export function BodyCheckInSheet({
       ...(existing?.functionalCheck
         ? { functionalCheck: existing.functionalCheck }
         : {}),
+      note: trimmedMemo,
     });
 
     if (!savedCore) {
@@ -217,7 +233,15 @@ export function BodyCheckInSheet({
     }
 
     if (activeDynamicSchema && validatedDynamicValues) {
+      const existingDynamicRecord = dynamicRecords.find(
+        (rec) =>
+          rec.schemaId === activeDynamicSchema.schemaId &&
+          rec.dateISO === targetDateISO,
+      );
       const savedDynamic = saveDynamicRecord({
+        ...(existingDynamicRecord?.recordId
+          ? { recordId: existingDynamicRecord.recordId }
+          : {}),
         schemaId: activeDynamicSchema.schemaId,
         schemaVersion: activeDynamicSchema.version,
         dateISO: targetDateISO,

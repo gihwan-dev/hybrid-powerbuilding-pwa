@@ -283,7 +283,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         if (!mountedRef.current) return;
 
         setStatus(statusRes);
-        setLiveStatus(statusRes.relayState, statusRes.lastSyncAt);
+        setLiveStatus(
+          statusRes.relayState,
+          statusRes.lastSyncAt,
+          statusRes.aiConfig?.provider ?? null,
+        );
         setProviders(aiCfgRes.availableProviders);
         setAiRuns(runsRes.runs);
 
@@ -358,7 +362,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         .then(([nextStatus, nextRuns]) => {
           if (!mountedRef.current) return;
           setStatus(nextStatus);
-          setLiveStatus(nextStatus.relayState, nextStatus.lastSyncAt);
+          setLiveStatus(
+            nextStatus.relayState,
+            nextStatus.lastSyncAt,
+            nextStatus.aiConfig?.provider ?? null,
+          );
           setAiRuns(nextRuns.runs);
         })
         .catch(() => {
@@ -505,6 +513,13 @@ export function HubView({ onOpenSettings }: HubViewProps) {
 
       setProviders(updated.availableProviders);
       syncFormFromConfig(updated.config);
+      if (status) {
+        setLiveStatus(
+          status.relayState,
+          status.lastSyncAt,
+          updated.config.provider,
+        );
+      }
       setAiFeedback({
         tone: 'success',
         text: '개인 AI 코치 설정을 저장했어요.',

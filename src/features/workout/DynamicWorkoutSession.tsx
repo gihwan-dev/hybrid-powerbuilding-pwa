@@ -8,7 +8,7 @@ import {
   Sparkles,
   Timer,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { triggerHapticLight, triggerHapticSuccess } from '../../components/ui';
 import type { WeightExerciseLog } from '../../domain/types';
@@ -97,8 +97,11 @@ export function DynamicWorkoutSession({
   );
 
   const [expandedIndex, setExpandedIndex] = useState<number>(0);
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
-  const [restSecondsLeft, setRestSecondsLeft] = useState<number>(0);
+  const startedAtMsRef = useRef<number>(Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => startedAtMsRef.current);
+  const [restTargetEndTimeMs, setRestTargetEndTimeMs] = useState<number | null>(
+    null,
+  );
 
   const [isAddingExercise, setIsAddingExercise] = useState(false);
   const [newExName, setNewExName] = useState('');
@@ -107,19 +110,34 @@ export function DynamicWorkoutSession({
   const [newExWeight, setNewExWeight] = useState('20');
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1_000);
-    return () => clearInterval(timer);
+    const tick = () => setNowMs(Date.now());
+    const timer = setInterval(tick, 500);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, []);
 
+  const elapsedSeconds = Math.max(
+    0,
+    Math.floor((nowMs - startedAtMsRef.current) / 1000),
+  );
+  const restSecondsLeft =
+    restTargetEndTimeMs !== null
+      ? Math.max(0, Math.ceil((restTargetEndTimeMs - nowMs) / 1000))
+      : 0;
+
   useEffect(() => {
-    if (restSecondsLeft <= 0) return;
-    const timer = setInterval(() => {
-      setRestSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1_000);
-    return () => clearInterval(timer);
-  }, [restSecondsLeft > 0]);
+    if (restTargetEndTimeMs !== null && restSecondsLeft <= 0) {
+      setRestTargetEndTimeMs(null);
+    }
+  }, [restTargetEndTimeMs, restSecondsLeft]);
 
   const handleUpdateSet = (
     exIdx: number,
@@ -128,7 +146,12 @@ export function DynamicWorkoutSession({
     raw: string,
   ) => {
     const num = Number(raw);
-    const safeVal = Number.isFinite(num) && num >= 0 ? num : 0;
+    const safeVal =
+      !Number.isFinite(num) || num < 0
+        ? 0
+        : field === 'reps'
+          ? Math.max(0, Math.round(num))
+          : Math.max(0, Number(num.toFixed(2)));
     setExercises((prev) =>
       prev.map((ex, i) =>
         i !== exIdx
@@ -164,7 +187,9 @@ export function DynamicWorkoutSession({
 
     if (nextCompleted) {
       triggerHapticSuccess();
-      setRestSecondsLeft(targetEx.restSeconds || 75);
+      const now = Date.now();
+      setNowMs(now);
+      setRestTargetEndTimeMs(now + (targetEx.restSeconds || 75) * 1000);
     } else {
       triggerHapticLight();
     }
@@ -230,11 +255,15 @@ export function DynamicWorkoutSession({
     const prompt = exerciseName
       ? `오늘 운동 중 ${exerciseName} 대신 관절 부담이 적은 대체 종목을 추천해줘`
       : `오늘 운동(${plan.title})에서 대체 종목을 추천해줘`;
-    await sendCoachChatMessage({
+    const sent = await sendCoachChatMessage({
       text: prompt,
       dateISO: plan.dateISO,
       contextHint: 'workout_swap',
     });
+    if (!sent) {
+      toast.error('AI 코치에게 요청을 보내지 못했어요');
+      return;
+    }
     toast.success('AI 코치에게 대체 종목을 요청했어요');
     onNavigateCoach?.();
   };
@@ -253,12 +282,14 @@ export function DynamicWorkoutSession({
         completedExercises += 1;
       }
       for (const s of doneSets) {
+        const safeReps = Math.max(0, Math.round(s.reps));
+        const safeWeight = Math.max(0, Number(s.weightKg.toFixed(2)));
         completedSets += 1;
-        const setVol = s.weightKg * s.reps;
+        const setVol = safeWeight * safeReps;
         tonnageKg += setVol;
         if (setVol > maxSetScore) {
           maxSetScore = setVol;
-          topSetHighlight = `${ex.name} ${s.weightKg}kg ${s.reps}회`;
+          topSetHighlight = `${ex.name} ${safeWeight}kg ${safeReps}회`;
         }
       }
       if (doneSets.length > 0) {
@@ -269,8 +300,8 @@ export function DynamicWorkoutSession({
           usedAlternative: false,
           sets: doneSets.map((s) => ({
             setNumber: s.setNumber,
-            weightKg: s.weightKg,
-            actualReps: s.reps,
+            weightKg: Math.max(0, Number(s.weightKg.toFixed(2))),
+            actualReps: Math.max(0, Math.round(s.reps)),
             rir: ex.targetRir,
             completed: true,
           })),
@@ -278,19 +309,31 @@ export function DynamicWorkoutSession({
       }
     }
 
-    const durationMinutes = Math.max(1, Math.round(elapsedSeconds / 60));
+    if (completedSets === 0 || weightExercises.length === 0) {
+      toast.error('완료한 세트가 없어요. 최소 1세트를 체크해 주세요');
+      return;
+    }
+
+    const durationMinutes = Math.max(
+      1,
+      Math.round((Date.now() - startedAtMsRef.current) / 60_000),
+    );
     const savedSummary = saveDynamicWorkoutLog({
       dateISO: plan.dateISO,
       title: plan.title,
       durationMinutes,
       exercises: weightExercises,
     });
+    if (!savedSummary) {
+      toast.error('운동 기록을 저장하지 못했어요. 입력값을 확인해 주세요');
+      return;
+    }
 
     triggerHapticSuccess();
     toast.success('오늘의 운동 기록을 저장했어요');
 
     onCompleted({
-      sessionId: savedSummary?.sessionId ?? `dyn_${Date.now()}`,
+      sessionId: savedSummary.sessionId,
       dateISO: plan.dateISO,
       title: plan.title,
       durationMinutes,
@@ -438,6 +481,7 @@ export function DynamicWorkoutSession({
                           type="number"
                           min={0}
                           step="0.5"
+                          inputMode="decimal"
                           aria-label={`${ex.name} ${setRow.setNumber}세트 무게`}
                           value={setRow.weightKg}
                           onChange={(e) =>
@@ -453,6 +497,8 @@ export function DynamicWorkoutSession({
                         <input
                           type="number"
                           min={0}
+                          step={1}
+                          inputMode="numeric"
                           aria-label={`${ex.name} ${setRow.setNumber}세트 횟수`}
                           value={setRow.reps}
                           onChange={(e) =>
@@ -610,7 +656,11 @@ export function DynamicWorkoutSession({
                   type="button"
                   onClick={() => {
                     triggerHapticLight();
-                    setRestSecondsLeft((prev) => prev + 30);
+                    const now = Date.now();
+                    setNowMs(now);
+                    setRestTargetEndTimeMs((prev) =>
+                      prev !== null ? Math.max(prev, now) + 30_000 : now + 30_000,
+                    );
                   }}
                   className="cursor-pointer whitespace-nowrap rounded-full bg-white/15 px-2.5 py-1 text-[12px] font-bold text-white transition-colors hover:bg-white/25"
                 >
@@ -620,7 +670,7 @@ export function DynamicWorkoutSession({
                   type="button"
                   onClick={() => {
                     triggerHapticLight();
-                    setRestSecondsLeft(0);
+                    setRestTargetEndTimeMs(null);
                   }}
                   className="cursor-pointer whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-semibold text-white/80 transition-colors hover:bg-white/15"
                 >

@@ -345,7 +345,13 @@ export function A2UISurfaceRenderer({
     const nextDraft = buildInitialDynamicFormValues(formSchema, initialValues);
     setDraftValues(nextDraft);
     setFieldErrors({});
-  }, [surface?.surfaceId, surface?.revision, formSchema?.schemaId, formSchema?.version]);
+  }, [
+    surface?.surfaceId,
+    surface?.revision,
+    formSchema?.schemaId,
+    formSchema?.version,
+    dateISO,
+  ]);
 
   useEffect(() => {
     onValuesChangeRef.current?.(draftValues);

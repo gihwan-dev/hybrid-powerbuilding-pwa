@@ -33,7 +33,9 @@ export function WorkoutCompleteView({
   const updateLatestWorkoutNote = useWorkoutStore(
     (s) => s.updateLatestWorkoutNote,
   );
-  const [selectedCondition, setSelectedCondition] = useState<string>('적당함');
+  const [selectedCondition, setSelectedCondition] = useState<string | null>(
+    null,
+  );
 
   const handleSelectCondition = (chip: string) => {
     triggerHapticLight();

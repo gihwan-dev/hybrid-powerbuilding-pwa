@@ -8,7 +8,7 @@ import {
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import {
   BottomSheet,
@@ -24,6 +24,7 @@ import {
   CycleConsultView,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
+  stopHubGeneratePolling,
 } from '../coach';
 import {
   MEAL_SLOT_STATUS_LABELS,
@@ -35,16 +36,12 @@ import {
   summarizeMealTimeline,
   toggleMealSlotCompleted,
 } from '../diet';
-import {
-  DynamicWorkoutSession,
-  WorkoutCompleteView,
-  type CompletedDynamicWorkoutResult,
-} from '../workout';
-
 export interface TodayViewProps {
   onOpenSettings: () => void;
   onNavigateCoach?: () => void;
   onNavigateDiet?: () => void;
+  onStartWorkout?: (plan: DailyWorkoutPlan) => void;
+  isWorkoutOverlayActive?: boolean;
 }
 
 const WEEKDAY_KO = ['일', '월', '화', '수', '목', '금', '토'] as const;
@@ -61,6 +58,8 @@ export function TodayView({
   onOpenSettings,
   onNavigateCoach,
   onNavigateDiet,
+  onStartWorkout,
+  isWorkoutOverlayActive = false,
 }: TodayViewProps) {
   const dailyWorkoutPlans = useWorkoutStore((s) => s.dailyWorkoutPlans);
   const dailyMealTimelines = useWorkoutStore((s) => s.dailyMealTimelines);
@@ -80,10 +79,13 @@ export function TodayView({
   const todayMealTimeline = dailyMealTimelines[todayISO] ?? null;
 
   const [quickPrompt, setQuickPrompt] = useState('');
-  const [isWorkoutActive, setIsWorkoutActive] = useState(false);
-  const [completedResult, setCompletedResult] =
-    useState<CompletedDynamicWorkoutResult | null>(null);
   const [isCycleConsultOpen, setIsCycleConsultOpen] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      stopHubGeneratePolling();
+    };
+  }, []);
 
   const [mealAdjustState, setMealAdjustState] = useState<{
     open: boolean;
@@ -137,8 +139,11 @@ export function TodayView({
     const trimmed = quickPrompt.trim();
     if (!trimmed) return;
     triggerHapticLight();
+    const sent = await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
+    if (!sent) {
+      return;
+    }
     setQuickPrompt('');
-    await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
     toast.success('AI 코치에게 요청을 보냈어요');
     if (!isDesktop) {
       onNavigateCoach?.();
@@ -147,16 +152,16 @@ export function TodayView({
 
   const handleGenerateWorkout = async () => {
     triggerHapticLight();
-    await requestGenerateTodayPlans('workout', todayISO);
-    if (!isDesktop) {
+    const ok = await requestGenerateTodayPlans('workout', todayISO);
+    if (ok && !isDesktop) {
       onNavigateCoach?.();
     }
   };
 
   const handleGenerateMeal = async () => {
     triggerHapticLight();
-    await requestGenerateTodayPlans('meal', todayISO);
-    if (!isDesktop) {
+    const ok = await requestGenerateTodayPlans('meal', todayISO);
+    if (ok && !isDesktop) {
       onNavigateCoach?.();
     }
   };
@@ -343,7 +348,7 @@ export function TodayView({
                     type="button"
                     onClick={() => {
                       triggerHapticSuccess();
-                      setIsWorkoutActive(true);
+                      onStartWorkout?.(todayWorkoutPlan);
                     }}
                     className="flex min-h-12 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA] active:scale-[0.98]"
                   >
@@ -660,7 +665,7 @@ export function TodayView({
         ) : null}
       </main>
 
-      {!isDesktop && !isWorkoutActive && !completedResult ? (
+      {!isDesktop && !isWorkoutOverlayActive ? (
         <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] z-20 px-4">
           <div className="pointer-events-auto mx-auto max-w-md">
             <form
@@ -774,28 +779,6 @@ export function TodayView({
           </button>
         </div>
       </BottomSheet>
-
-      {isWorkoutActive && todayWorkoutPlan ? (
-        <DynamicWorkoutSession
-          plan={todayWorkoutPlan}
-          onBack={() => setIsWorkoutActive(false)}
-          onNavigateCoach={() => {
-            setIsWorkoutActive(false);
-            if (!isDesktop) onNavigateCoach?.();
-          }}
-          onCompleted={(res) => {
-            setIsWorkoutActive(false);
-            setCompletedResult(res);
-          }}
-        />
-      ) : null}
-
-      {completedResult ? (
-        <WorkoutCompleteView
-          result={completedResult}
-          onBackHome={() => setCompletedResult(null)}
-        />
-      ) : null}
     </>
   );
 }
