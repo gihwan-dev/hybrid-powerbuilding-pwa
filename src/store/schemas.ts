@@ -1,3 +1,13 @@
+import {
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  ChatMessageSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutPlanSchema,
+  DietProfileSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicRecordSchema,
+} from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
   AiCoachReportSchema,
@@ -410,6 +420,22 @@ export const PersistedAppStateSchema = z.object({
   activeCycle: ActiveMesocycleSchema.nullable().default(null),
   cycleHistory: z.array(MesocycleHistoryEntrySchema).default([]),
   dismissedCycleProposalIds: z.array(z.string()).default([]),
+  // v3 state slice: defaults keep v1/v2 saved data and backups 100% compatible.
+  chatMessages: z.array(ChatMessageSchema).default([]),
+  dailyWorkoutPlans: z.record(IsoDateSchema, DailyWorkoutPlanSchema).default({}),
+  dailyMealTimelines: z
+    .record(IsoDateSchema, DailyMealTimelineSchema)
+    .default({}),
+  dietProfile: DietProfileSchema.nullable().default(null),
+  a2uiSurfaces: z.record(z.string(), A2UISurfaceSchema).default({}),
+  a2uiSurfaceHistory: z
+    .record(z.string(), z.array(A2UISurfaceSchema).max(5))
+    .default({}),
+  hiddenA2uiSurfaceIds: z.array(A2UISurfaceIdSchema).default([]),
+  dynamicFormSchemas: z
+    .record(z.string(), DynamicFormSchemaDefSchema)
+    .default({}),
+  dynamicRecords: z.array(DynamicRecordSchema).default([]),
 });
 
 export {
@@ -483,6 +509,55 @@ export type {
   AiSessionOverride,
   SyncMeta,
 } from '../domain/ai-plan';
+
+export {
+  A2UI_ACTION_TYPES,
+  A2UI_COMPONENT_TYPES,
+  A2UI_MAX_DEPTH,
+  A2UI_MAX_NODES,
+  A2UI_SURFACE_IDS,
+  A2UIActionTypeSchema,
+  A2UIComponentTypeSchema,
+  A2UINodeSchema,
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  ChatMessageSchema,
+  ChatProposalSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutExerciseSchema,
+  DailyWorkoutPlanSchema,
+  DietProfileSchema,
+  DynamicFormFieldSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicRecordSchema,
+  MealSlotItemSchema,
+  MealSlotSchema,
+} from '@liftlog/sync-protocol';
+export type {
+  A2UIActionType,
+  A2UIComponentType,
+  A2UICreatedBy,
+  A2UINode,
+  A2UISurface,
+  A2UISurfaceId,
+  ChatMessage,
+  ChatMessageStatus,
+  ChatProposal,
+  DailyMealTimeline,
+  DailyWorkoutExercise,
+  DailyWorkoutPlan,
+  DietProfile,
+  DynamicFieldOption,
+  DynamicFieldSafetyTag,
+  DynamicFieldType,
+  DynamicFieldValue,
+  DynamicFormField,
+  DynamicFormSchemaDef,
+  DynamicRecord,
+  MealSlot,
+  MealSlotItem,
+  MealSlotStatus,
+} from '@liftlog/sync-protocol';
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 export type ActiveSetDraft = z.infer<typeof ActiveSetDraftSchema>;

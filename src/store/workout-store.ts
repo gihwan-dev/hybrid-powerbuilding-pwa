@@ -1,4 +1,24 @@
+import {
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  ChatMessageSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutPlanSchema,
+  DietProfileSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicRecordSchema,
+  findSecretIssuesInPayload,
+  type A2UISurface,
+  type A2UISurfaceId,
+  type ChatMessage,
+  type DailyMealTimeline,
+  type DailyWorkoutPlan,
+  type DietProfile,
+  type DynamicFormSchemaDef,
+  type DynamicRecord,
+} from '@liftlog/sync-protocol';
 import { create } from 'zustand';
+import { validateDynamicFormValues } from '../features/a2ui/dynamic-form-validator';
 import type { AiCoachReport, CoachRequest } from '../domain/ai-coach';
 import {
   DEFAULT_SYNC_META,
@@ -419,6 +439,15 @@ function buildDefaultDemoPersistedState(
     activeCycle: null,
     cycleHistory: [],
     dismissedCycleProposalIds: [],
+    chatMessages: [],
+    dailyWorkoutPlans: {},
+    dailyMealTimelines: {},
+    dietProfile: null,
+    a2uiSurfaces: {},
+    a2uiSurfaceHistory: {},
+    hiddenA2uiSurfaceIds: [],
+    dynamicFormSchemas: {},
+    dynamicRecords: [],
   };
 }
 
@@ -454,6 +483,15 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     activeCycle: null,
     cycleHistory: [],
     dismissedCycleProposalIds: [],
+    chatMessages: [],
+    dailyWorkoutPlans: {},
+    dailyMealTimelines: {},
+    dietProfile: null,
+    a2uiSurfaces: {},
+    a2uiSurfaceHistory: {},
+    hiddenA2uiSurfaceIds: [],
+    dynamicFormSchemas: {},
+    dynamicRecords: [],
   };
 }
 
@@ -513,6 +551,15 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     activeCycle: state.activeCycle,
     cycleHistory: state.cycleHistory,
     dismissedCycleProposalIds: state.dismissedCycleProposalIds,
+    chatMessages: state.chatMessages,
+    dailyWorkoutPlans: state.dailyWorkoutPlans,
+    dailyMealTimelines: state.dailyMealTimelines,
+    dietProfile: state.dietProfile,
+    a2uiSurfaces: state.a2uiSurfaces,
+    a2uiSurfaceHistory: state.a2uiSurfaceHistory,
+    hiddenA2uiSurfaceIds: state.hiddenA2uiSurfaceIds,
+    dynamicFormSchemas: state.dynamicFormSchemas,
+    dynamicRecords: state.dynamicRecords,
   };
 }
 
@@ -1204,6 +1251,21 @@ export interface WorkoutStoreActions {
   applyRelayStatePatch: (
     updater: (state: PersistedAppState) => Partial<PersistedAppState> | null,
   ) => void;
+  upsertA2uiSurface: (surface: A2UISurface) => A2UISurface | null;
+  revertA2uiSurface: (surfaceId: A2UISurfaceId) => A2UISurface | null;
+  toggleHideA2uiSurface: (surfaceId: A2UISurfaceId, hidden?: boolean) => void;
+  upsertDynamicFormSchema: (
+    schema: DynamicFormSchemaDef,
+  ) => DynamicFormSchemaDef | null;
+  saveDynamicRecord: (record: DynamicRecord) => DynamicRecord | null;
+  upsertDailyWorkoutPlan: (
+    plan: DailyWorkoutPlan,
+  ) => DailyWorkoutPlan | null;
+  upsertDailyMealTimeline: (
+    timeline: DailyMealTimeline,
+  ) => DailyMealTimeline | null;
+  setDietProfile: (profile: DietProfile | null) => DietProfile | null;
+  appendChatMessage: (message: ChatMessage) => ChatMessage | null;
   exportBackupJson: () => string;
   importBackupJson: (
     rawJson: string,
@@ -2864,6 +2926,232 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         commitPersisted((state) => updater(state));
       },
 
+      upsertA2uiSurface: (surface) => {
+        const parsed = A2UISurfaceSchema.safeParse(surface);
+        if (!parsed.success) return null;
+        if (findSecretIssuesInPayload(parsed.data, 'a2ui_surface').length > 0) {
+          return null;
+        }
+        const nextSurface = parsed.data;
+        commitPersisted((state) => {
+          const prevSurface = state.a2uiSurfaces[nextSurface.surfaceId];
+          const prevHistory =
+            state.a2uiSurfaceHistory[nextSurface.surfaceId] ?? [];
+          const nextHistory = prevSurface
+            ? [prevSurface, ...prevHistory].slice(0, 5)
+            : prevHistory;
+
+          return {
+            a2uiSurfaces: {
+              ...state.a2uiSurfaces,
+              [nextSurface.surfaceId]: nextSurface,
+            },
+            a2uiSurfaceHistory: {
+              ...state.a2uiSurfaceHistory,
+              [nextSurface.surfaceId]: nextHistory,
+            },
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+        return nextSurface;
+      },
+
+      revertA2uiSurface: (surfaceId) => {
+        const parsedId = A2UISurfaceIdSchema.safeParse(surfaceId);
+        if (!parsedId.success) return null;
+        let restored: A2UISurface | null = null;
+        commitPersisted((state) => {
+          const history = state.a2uiSurfaceHistory[parsedId.data] ?? [];
+          const [previous, ...remaining] = history;
+          if (!previous) return null;
+          restored = previous;
+          return {
+            a2uiSurfaces: {
+              ...state.a2uiSurfaces,
+              [parsedId.data]: previous,
+            },
+            a2uiSurfaceHistory: {
+              ...state.a2uiSurfaceHistory,
+              [parsedId.data]: remaining,
+            },
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+        return restored;
+      },
+
+      toggleHideA2uiSurface: (surfaceId, hidden) => {
+        const parsedId = A2UISurfaceIdSchema.safeParse(surfaceId);
+        if (!parsedId.success) return;
+        commitPersisted((state) => {
+          const currentlyHidden = state.hiddenA2uiSurfaceIds.includes(
+            parsedId.data,
+          );
+          const shouldHide = hidden ?? !currentlyHidden;
+          if (shouldHide === currentlyHidden) return null;
+          const nextHidden = shouldHide
+            ? [...state.hiddenA2uiSurfaceIds, parsedId.data]
+            : state.hiddenA2uiSurfaceIds.filter((id) => id !== parsedId.data);
+          return {
+            hiddenA2uiSurfaceIds: nextHidden,
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      upsertDynamicFormSchema: (schema) => {
+        const parsed = DynamicFormSchemaDefSchema.safeParse(schema);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'dynamic_form_schema').length >
+          0
+        ) {
+          return null;
+        }
+        const validSchema = parsed.data;
+        commitPersisted((state) => ({
+          dynamicFormSchemas: {
+            ...state.dynamicFormSchemas,
+            [validSchema.schemaId]: validSchema,
+          },
+          syncMeta: markProfileDirty(state.syncMeta),
+        }));
+        return validSchema;
+      },
+
+      saveDynamicRecord: (record) => {
+        const parsed = DynamicRecordSchema.safeParse(record);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'dynamic_record').length > 0
+        ) {
+          return null;
+        }
+
+        let savedRecord: DynamicRecord | null = null;
+        commitPersisted((state) => {
+          const schema = state.dynamicFormSchemas[parsed.data.schemaId];
+          let finalValues = parsed.data.values;
+          if (schema) {
+            const validation = validateDynamicFormValues(
+              schema,
+              parsed.data.values,
+            );
+            if (!validation.ok) {
+              return null;
+            }
+            finalValues = validation.values;
+          }
+
+          const nextRecord: DynamicRecord = {
+            ...parsed.data,
+            recordId: parsed.data.recordId ?? createSessionId('dyn'),
+            values: finalValues,
+          };
+          savedRecord = nextRecord;
+
+          const exists = state.dynamicRecords.some(
+            (item) => item.recordId && item.recordId === nextRecord.recordId,
+          );
+          const nextRecords = exists
+            ? state.dynamicRecords.map((item) =>
+                item.recordId === nextRecord.recordId ? nextRecord : item,
+              )
+            : [nextRecord, ...state.dynamicRecords];
+
+          return {
+            dynamicRecords: nextRecords,
+            syncMeta: markLogDatePending(state.syncMeta, nextRecord.dateISO),
+          };
+        });
+
+        return savedRecord;
+      },
+
+      upsertDailyWorkoutPlan: (plan) => {
+        const parsed = DailyWorkoutPlanSchema.safeParse(plan);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'daily_workout_plan').length >
+          0
+        ) {
+          return null;
+        }
+        const validPlan = parsed.data;
+        commitPersisted((state) => ({
+          dailyWorkoutPlans: {
+            ...state.dailyWorkoutPlans,
+            [validPlan.dateISO]: validPlan,
+          },
+          syncMeta: markLogDatePending(state.syncMeta, validPlan.dateISO),
+        }));
+        return validPlan;
+      },
+
+      upsertDailyMealTimeline: (timeline) => {
+        const parsed = DailyMealTimelineSchema.safeParse(timeline);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'daily_meal_timeline').length >
+          0
+        ) {
+          return null;
+        }
+        const validTimeline = parsed.data;
+        commitPersisted((state) => ({
+          dailyMealTimelines: {
+            ...state.dailyMealTimelines,
+            [validTimeline.dateISO]: validTimeline,
+          },
+          syncMeta: markLogDatePending(state.syncMeta, validTimeline.dateISO),
+        }));
+        return validTimeline;
+      },
+
+      setDietProfile: (profile) => {
+        if (profile === null) {
+          commitPersisted((state) => ({
+            dietProfile: null,
+            syncMeta: markProfileDirty(state.syncMeta),
+          }));
+          return null;
+        }
+        const parsed = DietProfileSchema.safeParse(profile);
+        if (!parsed.success) return null;
+        if (findSecretIssuesInPayload(parsed.data, 'diet_profile').length > 0) {
+          return null;
+        }
+        const validProfile = parsed.data;
+        commitPersisted((state) => ({
+          dietProfile: validProfile,
+          syncMeta: markProfileDirty(state.syncMeta),
+        }));
+        return validProfile;
+      },
+
+      appendChatMessage: (message) => {
+        const parsed = ChatMessageSchema.safeParse(message);
+        if (!parsed.success) return null;
+        if (findSecretIssuesInPayload(parsed.data, 'chat_message').length > 0) {
+          return null;
+        }
+        const validMessage = parsed.data;
+        commitPersisted((state) => {
+          const exists = state.chatMessages.some(
+            (item) => item.messageId === validMessage.messageId,
+          );
+          const nextMessages = exists
+            ? state.chatMessages.map((item) =>
+                item.messageId === validMessage.messageId ? validMessage : item,
+              )
+            : [...state.chatMessages, validMessage];
+          return {
+            chatMessages: nextMessages,
+          };
+        });
+        return validMessage;
+      },
+
       exportBackupJson: () => {
         return JSON.stringify(extractPersistedState(get()), null, 2);
       },
@@ -2884,6 +3172,13 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           return {
             ok: false,
             error: '백업 데이터 형식이 현재 앱 버전과 맞지 않아요',
+          };
+        }
+
+        if (findSecretIssuesInPayload(validated.data, 'backup').length > 0) {
+          return {
+            ok: false,
+            error: '민감한 키 또는 토큰이 포함된 백업은 가져올 수 없어요',
           };
         }
 

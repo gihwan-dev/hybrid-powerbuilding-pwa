@@ -43,9 +43,16 @@ describe('entity ownership policy', () => {
       'coach_request',
       'profile_snapshot',
       'active_cycle',
+      'chat_message',
+      'daily_workout_plan',
+      'daily_meal_timeline',
+      'diet_profile',
+      'a2ui_surface',
+      'dynamic_form_schema',
+      'dynamic_record',
     ]);
     expect(HUB_ONLY_ENTITY_TYPES).toEqual(['ai_plan', 'ai_coach']);
-    expect(SYNC_ENTITY_TYPES).toHaveLength(11);
+    expect(SYNC_ENTITY_TYPES).toHaveLength(18);
   });
 
   it('allows hub to write every entity type and blocks client from hub-only entities', () => {

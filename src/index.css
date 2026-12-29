@@ -2,12 +2,32 @@
 
 @theme {
   --font-sans: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --color-lift-surface: #F2F4F6;
+  --color-lift-card: #FFFFFF;
+  --color-lift-brand: #0064FF;
+  --color-lift-brand-soft: #3182F6;
+  --color-lift-brand-tint: #E8F3FF;
+  --color-lift-ink: #191F28;
+  --color-lift-ink-secondary: #6B7684;
+  --color-lift-border: #E5E8EB;
+  --radius-lift-card: 20px;
+}
+
+:root {
+  --lift-surface: #F2F4F6;
+  --lift-card: #FFFFFF;
+  --lift-brand: #0064FF;
+  --lift-brand-soft: #3182F6;
+  --lift-brand-tint: #E8F3FF;
+  --lift-ink: #191F28;
+  --lift-ink-secondary: #6B7684;
+  --lift-card-radius: 20px;
 }
 
 html,
 body {
-  background-color: #F2F4F6;
-  color: #191F28;
+  background-color: var(--lift-surface);
+  color: var(--lift-ink);
   font-family: var(--font-sans);
   word-break: keep-all;
   overflow-wrap: break-word;
@@ -22,6 +42,11 @@ body {
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.lift-card {
+  background-color: var(--lift-card);
+  border-radius: var(--lift-card-radius);
 }
 
 @utility pt-safe {
