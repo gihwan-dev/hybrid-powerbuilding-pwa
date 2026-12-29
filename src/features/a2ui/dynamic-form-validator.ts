@@ -33,13 +33,13 @@ const REGION_TO_JOINT_AREA: ReadonlyArray<{
   area: JointPainArea;
   patterns: readonly RegExp[];
 }> = [
-  { area: 'knee', patterns: [/\bknee\b/i, /무릎/] },
-  { area: 'lower_back', patterns: [/lower[_ -]?back/i, /\blumbar\b/i, /허리/, /요추/] },
-  { area: 'shoulder', patterns: [/\bshoulder\b/i, /어깨/, /견관절/] },
-  { area: 'elbow', patterns: [/\belbow\b/i, /팔꿈치/, /주관절/] },
-  { area: 'hip', patterns: [/\bhip\b/i, /고관절/, /엉덩이/] },
-  { area: 'wrist', patterns: [/\bwrist\b/i, /손목/] },
-  { area: 'ankle', patterns: [/\bankle\b/i, /발목/] },
+  { area: 'knee', patterns: [/\bknees?\b/i, /무릎/] },
+  { area: 'lower_back', patterns: [/lower[_ -]?backs?/i, /\blumbar\b/i, /허리/, /요추/] },
+  { area: 'shoulder', patterns: [/\bshoulders?\b/i, /어깨/, /견관절/] },
+  { area: 'elbow', patterns: [/\belbows?\b/i, /팔꿈치/, /주관절/] },
+  { area: 'hip', patterns: [/\bhips?\b/i, /고관절/, /엉덩이/] },
+  { area: 'wrist', patterns: [/\bwrists?\b/i, /손목/] },
+  { area: 'ankle', patterns: [/\bankles?\b/i, /발목/] },
 ];
 
 const GENERAL_BACK_PATTERN = /\bback\b/i;

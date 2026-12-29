@@ -1,0 +1,937 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  A2UISurface,
+  ChatMessage,
+  DailyMealTimeline,
+  DailyWorkoutPlan,
+  DietProfile,
+  DynamicFormSchemaDef,
+  DynamicRecord,
+  StoredSyncEvent,
+} from '@liftlog/sync-protocol';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MemoryCredentialsStore } from '../credentials';
+import { HubDatabase } from '../db';
+import { RelayBridge } from '../relay-bridge';
+import {
+  HUB_CHAT_AI_OUTPUT_JSON_SCHEMA,
+  HubChatAiOutputSchema,
+  type HubChatAiOutput,
+} from './chat-output-json-schema';
+import { AiChatPipeline } from './chat-pipeline';
+import { AiPipeline } from './pipeline';
+import { AiRunQueue } from './queue';
+import {
+  SAFETY_GATE_COACH_NOTICE_PREFIX,
+  SAFETY_GATE_PROTECTION_BADGE,
+  applyWorkoutProposalSafetyGate,
+  evaluateJointPainRisk14d,
+} from './safety-gate';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liftlog-chat-ai-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function recordUserChatMessage(
+  db: HubDatabase,
+  message: ChatMessage,
+  nowIso: string = message.createdAt,
+): void {
+  db.recordLocalEvent(
+    {
+      eventId: `evt_in_${message.messageId}`,
+      entityType: 'chat_message',
+      entityKey: message.messageId,
+      payload: message as unknown as Record<string, unknown>,
+      clientUpdatedAt: nowIso,
+    },
+    'mobile-1',
+    nowIso,
+  );
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  vi.restoreAllMocks();
+});
+
+describe('Hub AiChatPipeline, A2UI proposals, dynamic joint pain safety gate, and chat queue', () => {
+  it('invokes agy with 0o600 HUB_CHAT_AI_OUTPUT_JSON_SCHEMA, returns diet_profile + meal_timeline proposals for ambiguous diet requests, and cleans up temp schema file', async () => {
+    const dir = makeTempDir();
+    const fakeLocalBin = path.join(dir, '.local', 'bin');
+    fs.mkdirSync(fakeLocalBin, { recursive: true });
+
+    const dietProfile: DietProfile = {
+      goalSummary: '점심 닭가슴살과 저녁 일반식 균형 감량 목표',
+      dailyCalories: 2150,
+      carbsG: 220,
+      proteinG: 165,
+      fatG: 62,
+      preferredFoods: ['닭가슴살', '현미밥', '그릭요거트'],
+      avoidedFoods: ['야식 튀김류'],
+      mealTimes: ['08:00', '12:30', '16:30', '19:30'],
+      notes: '운동 전 탄수화물을 충분히 배분해요',
+      updatedAt: '2026-12-29T09:00:00.000Z',
+    };
+
+    const mealTimeline: DailyMealTimeline = {
+      dateISO: '2026-12-29',
+      revision: 1,
+      targetCalories: 2150,
+      targetCarbsG: 220,
+      targetProteinG: 165,
+      targetFatG: 62,
+      slots: [
+        {
+          slotId: 'slot_breakfast',
+          timeHHMM: '08:00',
+          label: '아침',
+          items: [
+            {
+              name: '그릭요거트와 오트밀',
+              amountText: '1볼',
+              calories: 450,
+              carbsG: 55,
+              proteinG: 32,
+              fatG: 11,
+            },
+          ],
+          status: 'upcoming',
+          adjustedBy: 'ai',
+        },
+        {
+          slotId: 'slot_lunch',
+          timeHHMM: '12:30',
+          label: '점심',
+          items: [
+            {
+              name: '닭가슴살 현미 도시락',
+              amountText: '1식',
+              calories: 650,
+              carbsG: 70,
+              proteinG: 55,
+              fatG: 14,
+            },
+          ],
+          status: 'upcoming',
+          adjustedBy: 'ai',
+        },
+      ],
+      updatedAt: '2026-12-29T09:00:00.000Z',
+      reason: '목표 체지방 감량에 맞춘 4끼 시간표 구성이에요',
+    };
+
+    const expectedOutput: HubChatAiOutput = {
+      replyText:
+        '살을 천천히 빼면서도 근손실을 줄일 수 있도록 하루 2150kcal 식단 프로필과 오늘 시간표를 함께 준비했어요.',
+      proposals: [
+        {
+          kind: 'diet_profile',
+          proposalId: 'prop_diet_prof_1',
+          summary: '하루 2150kcal, 단백질 165g 목표 프로필',
+          profile: dietProfile,
+        },
+        {
+          kind: 'meal_timeline',
+          proposalId: 'prop_meal_tl_1',
+          summary: '오늘 08:00, 12:30 중심 식단 시간표',
+          timeline: mealTimeline,
+        },
+      ],
+    };
+
+    const capturedSchemaPathFile = path.join(dir, 'captured-chat-schema.txt');
+    const capturedModeFile = path.join(dir, 'captured-chat-mode.txt');
+    const fakeAgyPath = path.join(fakeLocalBin, 'agy');
+    fs.writeFileSync(
+      fakeAgyPath,
+      `#!${process.execPath}
+import fs from 'node:fs';
+let stdinText = '';
+for await (const chunk of process.stdin) stdinText += chunk;
+const schemaIdx = process.argv.indexOf('--json-schema');
+const fmtIdx = process.argv.indexOf('--output-format');
+const printArg = process.argv.find((arg) => arg.startsWith('--print='));
+const schemaPath = schemaIdx >= 0 ? process.argv[schemaIdx + 1] : '';
+if (
+  !printArg ||
+  stdinText.length !== 0 ||
+  fmtIdx < 0 ||
+  process.argv[fmtIdx + 1] !== 'json' ||
+  !schemaPath ||
+  !fs.existsSync(schemaPath)
+) {
+  process.stderr.write('invalid agy chat invocation');
+  process.exit(2);
+}
+fs.writeFileSync(${JSON.stringify(capturedSchemaPathFile)}, schemaPath, 'utf8');
+fs.writeFileSync(${JSON.stringify(capturedModeFile)}, String(fs.statSync(schemaPath).mode & 0o777), 'utf8');
+const parsedSchema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
+if (!parsedSchema.properties?.replyText || !parsedSchema.properties?.proposals) {
+  process.stderr.write('missing chat schema properties');
+  process.exit(3);
+}
+const payload = ${JSON.stringify(expectedOutput)};
+process.stdout.write(JSON.stringify({
+  conversation_id: 'conv-chat-diet-1',
+  status: 'SUCCESS',
+  structured_output: payload,
+  response: JSON.stringify(payload),
+}));
+`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const pushedBatches: Array<Array<{ entityType: string; entityKey: string }>> = [];
+    const relayFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/sync/pull') {
+        return new Response(
+          JSON.stringify({ events: [], latestSeq: 0, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          events: Array<{ eventId: string; entityType: string; entityKey: string }>;
+        };
+        pushedBatches.push(body.events);
+        const acks = body.events.map((ev, idx) => ({
+          eventId: ev.eventId,
+          serverSeq: idx + 1,
+          duplicate: false,
+        }));
+        return new Response(
+          JSON.stringify({
+            acceptedCount: acks.length,
+            duplicateCount: 0,
+            latestSeq: acks.length,
+            events: acks,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore({
+      deviceToken: 'hub_chat_test_token_123456',
+    });
+    const relayBridge = new RelayBridge({
+      db,
+      credentials,
+      relayUrl: 'https://relay.example.test',
+      fetchImpl: relayFetch,
+    });
+
+    const userMessage: ChatMessage = {
+      messageId: 'msg_user_diet_1',
+      role: 'user',
+      text: '요즘 체지방을 조금 빼고 싶은데 닭가슴살 좋아하고 저녁엔 일반식 먹어요. 식단 잡아줘요',
+      createdAt: '2026-12-29T08:55:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMessage);
+
+    const chatPipeline = new AiChatPipeline({
+      db,
+      credentials,
+      relayBridge,
+      pathOptions: {
+        homeDir: dir,
+        currentPath: '',
+        nodeExecPath: process.execPath,
+        tempDir: dir,
+      },
+      now: () => new Date('2026-12-29T09:00:00.000Z'),
+    });
+
+    const result = await chatPipeline.replyToUserMessage(userMessage.messageId);
+    expect(result.ok).toBe(true);
+    expect(result.attempts).toBe(1);
+    expect(result.safetyTriggered).toBe(false);
+    expect(result.output?.proposals.map((p) => p.kind)).toEqual([
+      'diet_profile',
+      'meal_timeline',
+    ]);
+    expect(result.assistantMessage?.inReplyToMessageId).toBe(
+      userMessage.messageId,
+    );
+
+    // Temp schema file was written with 0o600 and deleted in finally
+    const capturedPath = fs.readFileSync(capturedSchemaPathFile, 'utf8').trim();
+    expect(Number(fs.readFileSync(capturedModeFile, 'utf8'))).toBe(0o600);
+    expect(fs.existsSync(capturedPath)).toBe(false);
+    expect(HUB_CHAT_AI_OUTPUT_JSON_SCHEMA.properties).toHaveProperty('proposals');
+
+    // User message status updated to completed and assistant message persisted
+    const updatedUserSnap = db.getSnapshot('chat_message', userMessage.messageId);
+    expect(updatedUserSnap?.payload?.status).toBe('completed');
+    expect(db.hasRepliedToChatMessage(userMessage.messageId)).toBe(true);
+
+    // Both assistant reply and completed status pushed to Relay
+    const allPushed = pushedBatches.flat();
+    expect(
+      allPushed.some(
+        (ev) =>
+          ev.entityType === 'chat_message' &&
+          ev.entityKey === result.assistantMessage?.messageId,
+      ),
+    ).toBe(true);
+    expect(
+      allPushed.some(
+        (ev) =>
+          ev.entityType === 'chat_message' &&
+          ev.entityKey === userMessage.messageId,
+      ),
+    ).toBe(true);
+
+    // Duplicate call is skipped cleanly without calling CLI again
+    const duplicate = await chatPipeline.replyToUserMessage(
+      userMessage.messageId,
+    );
+    expect(duplicate.ok).toBe(true);
+    expect(duplicate.skipped).toBe(true);
+    expect(duplicate.attempts).toBe(0);
+
+    relayBridge.stop();
+    db.close();
+  });
+
+  it('produces dynamic_form_schema + a2ui_surface proposals for shoulder pain tracking requests', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const shoulderSchema: DynamicFormSchemaDef = {
+      schemaId: 'shoulder_pain_tracker',
+      version: 1,
+      title: '어깨 컨디션 기록',
+      description: '프레스 전후 어깨 불편감을 추적해요',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: '2026-12-29T09:10:00.000Z',
+      updatedAt: '2026-12-29T09:10:00.000Z',
+      fields: [
+        {
+          key: 'shoulderPainNrs',
+          label: '어깨 통증 강도',
+          type: 'nrs_0_10',
+          required: true,
+          safetyTag: 'joint_pain',
+          bodyRegion: 'shoulders',
+        },
+        {
+          key: 'overheadDiscomfort',
+          label: '머리 위로 들 때 불편함',
+          type: 'boolean',
+          defaultValue: false,
+        },
+      ],
+    };
+
+    const shoulderSurface: A2UISurface = {
+      surfaceId: 'checkin_form',
+      revision: 1,
+      title: '어깨 통증 빠른 체크인',
+      createdBy: 'ai',
+      updatedAt: '2026-12-29T09:10:00.000Z',
+      schemaId: shoulderSchema.schemaId,
+      nodes: [
+        {
+          id: 'shoulder_card',
+          type: 'SectionCard',
+          props: { title: '어깨 통증 기록', badge: '맞춤 입력' },
+          children: [
+            {
+              id: 'input_shoulder_nrs',
+              type: 'NrsScale',
+              props: { fieldKey: 'shoulderPainNrs', label: '어깨 통증 강도' },
+            },
+            {
+              id: 'input_overhead',
+              type: 'ToggleSwitch',
+              props: {
+                fieldKey: 'overheadDiscomfort',
+                label: '머리 위로 들 때 불편함',
+              },
+            },
+            {
+              id: 'submit_shoulder',
+              type: 'SubmitFormButton',
+              props: { label: '기록 저장', action: 'save_dynamic_record' },
+            },
+          ],
+        },
+      ],
+    };
+
+    const mockOutput: HubChatAiOutput = {
+      replyText:
+        '어깨 통증 점수를 매일 기록할 수 있게 전용 체크인 폼과 화면 카드를 만들었어요. 적용 버튼을 누르면 바로 사용할 수 있어요.',
+      proposals: [
+        {
+          kind: 'dynamic_form_schema',
+          proposalId: 'prop_schema_shoulder_1',
+          summary: '어깨 통증 NRS 데이터 수집 스키마',
+          schema: shoulderSchema,
+        },
+        {
+          kind: 'a2ui_surface',
+          proposalId: 'prop_surface_shoulder_1',
+          summary: '체크인 화면 어깨 통증 입력 카드',
+          surface: shoulderSurface,
+        },
+      ],
+    };
+
+    const userMsg: ChatMessage = {
+      messageId: 'msg_shoulder_req_1',
+      role: 'user',
+      text: '요즘 어깨가 가끔 뻐근해서 매일 어깨 통증 점수를 기록하고 싶어요',
+      createdAt: '2026-12-29T09:05:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const chatPipeline = new AiChatPipeline({
+      db,
+      cliRunner: async () => ({
+        stdout: JSON.stringify(mockOutput),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 12,
+      }),
+      now: () => new Date('2026-12-29T09:10:00.000Z'),
+    });
+
+    const result = await chatPipeline.replyToUserMessage(userMsg.messageId);
+    expect(result.ok).toBe(true);
+    expect(result.output?.proposals).toHaveLength(2);
+    expect(result.output?.proposals[0]?.kind).toBe('dynamic_form_schema');
+    expect(result.output?.proposals[1]?.kind).toBe('a2ui_surface');
+    expect(HubChatAiOutputSchema.safeParse(result.output).success).toBe(true);
+
+    db.close();
+  });
+
+  it('triggers 14-day safety gate on dynamic shoulder pain NRS >= 6, strips suggestedWeightKg, adds protection badge, and prepends non-diagnostic safety guidance', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+
+    const shoulderSchema: DynamicFormSchemaDef = {
+      schemaId: 'shoulder_pain_tracker',
+      version: 1,
+      title: '어깨 통증 기록',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: '2026-12-20T09:00:00.000Z',
+      updatedAt: '2026-12-20T09:00:00.000Z',
+      fields: [
+        {
+          key: 'shoulderPainNrs',
+          label: '어깨 통증 NRS',
+          type: 'nrs_0_10',
+          required: true,
+          safetyTag: 'joint_pain',
+          bodyRegion: 'shoulders',
+        },
+      ],
+    };
+
+    const acuteShoulderRecord: DynamicRecord = {
+      recordId: 'dyn_shoulder_acute_1',
+      schemaId: 'shoulder_pain_tracker',
+      schemaVersion: 1,
+      dateISO: '2026-12-28',
+      recordedAt: '2026-12-28T20:00:00.000Z',
+      values: { shoulderPainNrs: 7 },
+      note: '벤치프레스 후 우측 어깨 통증',
+    };
+
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_schema_shoulder_1',
+        entityType: 'dynamic_form_schema',
+        entityKey: shoulderSchema.schemaId,
+        payload: shoulderSchema as unknown as Record<string, unknown>,
+        clientUpdatedAt: '2026-12-20T09:00:00.000Z',
+      },
+      'mobile-1',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_rec_shoulder_1',
+        entityType: 'dynamic_record',
+        entityKey: `${acuteShoulderRecord.schemaId}:${acuteShoulderRecord.dateISO}`,
+        payload: acuteShoulderRecord as unknown as Record<string, unknown>,
+        clientUpdatedAt: acuteShoulderRecord.recordedAt,
+      },
+      'mobile-1',
+    );
+
+    // Direct evaluateJointPainRisk14d verification
+    const risk = evaluateJointPainRisk14d([], '2026-12-29', {
+      schemas: [shoulderSchema as unknown as Record<string, unknown>],
+      records: [acuteShoulderRecord as unknown as Record<string, unknown>],
+    });
+    expect(risk.triggered).toBe(true);
+    expect(risk.acuteHighPainAreas).toHaveLength(1);
+    expect(risk.acuteHighPainAreas[0]?.area).toBe('shoulder');
+    expect(risk.acuteHighPainAreas[0]?.maxScore).toBe(7);
+
+    // Direct applyWorkoutProposalSafetyGate verification
+    const riskyPlan: DailyWorkoutPlan = {
+      dateISO: '2026-12-29',
+      revision: 1,
+      title: '상체 프레스 세션',
+      focusSummary: '벤치프레스와 오버헤드 프레스 중심',
+      estimatedMinutes: 55,
+      cyclePhase: 'strength',
+      safetyBadges: [],
+      generatedBy: 'ai',
+      generatedAt: '2026-12-29T09:00:00.000Z',
+      reason: '직전 기록을 바탕으로 고중량 증량을 시도해요',
+      exercises: [
+        {
+          exerciseId: 'bench_top',
+          name: '바벨 벤치프레스',
+          muscleGroup: 'chest',
+          sets: 4,
+          repsRange: '5',
+          targetRir: 1,
+          suggestedWeightKg: 105,
+          restSeconds: 180,
+          alternatives: ['덤벨 플로어 프레스'],
+        },
+      ],
+    };
+
+    const directGated = applyWorkoutProposalSafetyGate(
+      {
+        kind: 'workout_plan',
+        proposalId: 'prop_wk_1',
+        summary: '오늘 상체 프레스 운동',
+        plan: riskyPlan,
+      },
+      risk,
+    );
+    expect(directGated.triggered).toBe(true);
+    expect(directGated.removedSuggestedWeights).toBe(1);
+    expect(directGated.proposal.plan.exercises[0]?.suggestedWeightKg).toBeUndefined();
+    expect(directGated.proposal.plan.safetyBadges).toContain(
+      SAFETY_GATE_PROTECTION_BADGE,
+    );
+    expect(directGated.proposal.plan.reason.startsWith(SAFETY_GATE_COACH_NOTICE_PREFIX)).toBe(
+      true,
+    );
+
+    // End-to-end through AiChatPipeline
+    const userMsg: ChatMessage = {
+      messageId: 'msg_workout_with_pain_1',
+      role: 'user',
+      text: '오늘 상체 운동 만들어 주세요',
+      createdAt: '2026-12-29T09:00:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const chatPipeline = new AiChatPipeline({
+      db,
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          replyText: '오늘 상체 프레스 루틴을 구성했어요.',
+          proposals: [
+            {
+              kind: 'workout_plan',
+              proposalId: 'prop_wk_chat_1',
+              summary: '오늘 상체 운동',
+              plan: riskyPlan,
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 10,
+      }),
+      now: () => new Date('2026-12-29T09:01:00.000Z'),
+    });
+
+    const result = await chatPipeline.replyToUserMessage(userMsg.messageId);
+    expect(result.ok).toBe(true);
+    expect(result.safetyTriggered).toBe(true);
+    expect(result.removedSuggestedWeights).toBe(1);
+    expect(
+      result.output?.replyText.startsWith(SAFETY_GATE_COACH_NOTICE_PREFIX),
+    ).toBe(true);
+
+    const wkProposal = result.output?.proposals[0];
+    expect(wkProposal?.kind).toBe('workout_plan');
+    if (wkProposal?.kind === 'workout_plan') {
+      expect(wkProposal.plan.exercises[0]?.suggestedWeightKg).toBeUndefined();
+      expect(wkProposal.plan.safetyBadges).toContain(
+        SAFETY_GATE_PROTECTION_BADGE,
+      );
+      expect(
+        wkProposal.plan.reason.startsWith(SAFETY_GATE_COACH_NOTICE_PREFIX),
+      ).toBe(true);
+    }
+
+    // Persistent 2-week dynamic moderate pain (NRS >= 3 across >= 7 days) also triggers
+    const persistentRisk = evaluateJointPainRisk14d([], '2026-12-29', {
+      schemas: [shoulderSchema as unknown as Record<string, unknown>],
+      records: [
+        {
+          schemaId: 'shoulder_pain_tracker',
+          schemaVersion: 1,
+          dateISO: '2026-12-18',
+          recordedAt: '2026-12-18T10:00:00.000Z',
+          values: { shoulderPainNrs: 4 },
+        },
+        {
+          schemaId: 'shoulder_pain_tracker',
+          schemaVersion: 1,
+          dateISO: '2026-12-27',
+          recordedAt: '2026-12-27T10:00:00.000Z',
+          values: { shoulderPainNrs: 3 },
+        },
+      ],
+    });
+    expect(persistentRisk.triggered).toBe(true);
+    expect(persistentRisk.persistentModerateAreas).toHaveLength(1);
+    expect(persistentRisk.persistentModerateAreas[0]?.area).toBe('shoulder');
+
+    db.close();
+  });
+
+  it('masks secrets and sanitizes forbidden punctuation across retry attempts and supports generateTodayPlans', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore({
+      deviceToken: 'super_secret_device_tok_987654321',
+    });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const userMsg: ChatMessage = {
+      messageId: 'msg_retry_test_1',
+      role: 'user',
+      text: '오늘 컨디션 어때요?',
+      createdAt: '2026-12-29T10:00:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    const capturedPrompts: string[] = [];
+    let callCount = 0;
+
+    const chatPipeline = new AiChatPipeline({
+      db,
+      credentials,
+      cliRunner: async (inv) => {
+        callCount += 1;
+        capturedPrompts.push(inv.stdinInput ?? '');
+        if (callCount === 1) {
+          // 1st attempt leaks secret token and fails schema (empty replyText)
+          return {
+            stdout: JSON.stringify({
+              replyText: 'github_pat_1234567890abcdefghij',
+              proposals: [],
+            }),
+            stderr: '',
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            durationMs: 5,
+          };
+        }
+        // 2nd attempt succeeds with forbidden punctuation that must be sanitized
+        return {
+          stdout: JSON.stringify({
+            replyText: '수면과 회복이 안정적이에요 \u00b7 오늘도 가볍게 시작해요 \u2014 화이팅이에요',
+            proposals: [],
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 5,
+        };
+      },
+      now: () => new Date('2026-12-29T10:01:00.000Z'),
+    });
+
+    const retryResult = await chatPipeline.replyToUserMessage(userMsg.messageId);
+    expect(retryResult.ok).toBe(true);
+    expect(retryResult.attempts).toBe(2);
+    expect(capturedPrompts).toHaveLength(2);
+    expect(capturedPrompts[1]).not.toContain('github_pat_1234567890abcdefghij');
+    expect(retryResult.output?.replyText).not.toContain('\u00b7');
+    expect(retryResult.output?.replyText).not.toContain('\u2014');
+
+    // Now test generateTodayPlans('2026-12-29', 'both')
+    const todayPipeline = new AiChatPipeline({
+      db,
+      credentials,
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          replyText: '오늘의 운동과 식단 시간표를 모두 생성했어요.',
+          proposals: [
+            {
+              kind: 'workout_plan',
+              proposalId: 'prop_today_w_1',
+              summary: '하체 볼륨 운동',
+              plan: {
+                dateISO: '2026-12-29',
+                revision: 1,
+                title: '하체 근비대 세션',
+                focusSummary: '스쿼트와 RDL 중심',
+                estimatedMinutes: 50,
+                safetyBadges: [],
+                generatedBy: 'ai',
+                generatedAt: '2026-12-29T10:05:00.000Z',
+                reason: '회복 상태가 좋아 기본 볼륨으로 진행해요',
+                exercises: [
+                  {
+                    exerciseId: 'squat_1',
+                    name: '백 스쿼트',
+                    muscleGroup: 'quads',
+                    sets: 3,
+                    repsRange: '6~8',
+                    targetRir: 2,
+                    suggestedWeightKg: 110,
+                    restSeconds: 180,
+                    alternatives: ['핵 스쿼트'],
+                  },
+                ],
+              },
+            },
+            {
+              kind: 'meal_timeline',
+              proposalId: 'prop_today_m_1',
+              summary: '오늘 3끼 식단 시간표',
+              timeline: {
+                dateISO: '2026-12-29',
+                revision: 1,
+                targetCalories: 2400,
+                targetCarbsG: 280,
+                targetProteinG: 170,
+                targetFatG: 65,
+                slots: [
+                  {
+                    slotId: 'slot_1',
+                    timeHHMM: '08:30',
+                    label: '아침',
+                    items: [
+                      {
+                        name: '달걀 오트밀',
+                        amountText: '1식',
+                        calories: 550,
+                        carbsG: 55,
+                        proteinG: 35,
+                        fatG: 18,
+                      },
+                    ],
+                    status: 'upcoming',
+                    adjustedBy: 'ai',
+                  },
+                ],
+                updatedAt: '2026-12-29T10:05:00.000Z',
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 10,
+      }),
+      now: () => new Date('2026-12-29T10:05:00.000Z'),
+    });
+
+    const todayResult = await todayPipeline.generateTodayPlans(
+      '2026-12-29',
+      'both',
+    );
+    expect(todayResult.ok).toBe(true);
+    expect(todayResult.workoutPlan?.dateISO).toBe('2026-12-29');
+    expect(todayResult.mealTimeline?.dateISO).toBe('2026-12-29');
+
+    const v3State = db.getV3StateSnapshot();
+    expect(v3State.dailyWorkoutPlans['2026-12-29']).toBeDefined();
+    expect(v3State.dailyMealTimelines['2026-12-29']).toBeDefined();
+
+    db.close();
+  });
+
+  it('AiRunQueue triggers chat replies on short debounce even when autoAiEnabled is false, serializes with coaching runs, deduplicates, and aborts cleanly on stop', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+      autoAiEnabled: false,
+      debounceMs: 15_000,
+    });
+
+    const executionOrder: string[] = [];
+    let releaseCoaching: (() => void) | null = null;
+
+    const aiPipeline = new AiPipeline({
+      db,
+      cliRunner: async () => {
+        executionOrder.push('coaching:start');
+        await new Promise<void>((resolve) => {
+          releaseCoaching = resolve;
+        });
+        executionOrder.push('coaching:end');
+        return {
+          stdout: JSON.stringify({
+            aiPlan: {
+              schemaVersion: 1,
+              revision: 'plan-serial-1',
+              generatedAt: '2026-12-29T11:00:00.000Z',
+              basedOnLogDate: '2026-12-29',
+              summary: '순차 실행 테스트',
+              sessionOverrides: [],
+            },
+            aiCoach: {
+              schemaVersion: 1,
+              revision: 'coach-serial-1',
+              generatedAt: '2026-12-29T11:00:00.000Z',
+              basedOnLogDate: '2026-12-29',
+              headline: '순차 실행 테스트',
+              sections: {
+                training: '좋아요',
+                recovery: '좋아요',
+                nextFocus: '좋아요',
+              },
+              actionItems: [],
+              handledRequestIds: [],
+              replyToRequests: [],
+            },
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 15,
+        };
+      },
+      now: () => new Date('2026-12-29T11:00:00.000Z'),
+    });
+
+    let chatCliCalls = 0;
+    const chatPipeline = new AiChatPipeline({
+      db,
+      cliRunner: async () => {
+        chatCliCalls += 1;
+        executionOrder.push('chat:start');
+        executionOrder.push('chat:end');
+        return {
+          stdout: JSON.stringify({
+            replyText: '자동 코칭이 꺼져 있어도 채팅에는 바로 답변해 드려요.',
+            proposals: [],
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 5,
+        };
+      },
+      now: () => new Date('2026-12-29T11:00:05.000Z'),
+    });
+
+    const queue = new AiRunQueue({
+      db,
+      pipeline: aiPipeline,
+      chatPipeline,
+      chatDebounceMs: 25,
+    });
+
+    // Start manual coaching run first so it holds the single-concurrency lock
+    const coachingPromise = queue.startManualAsync('manual-test');
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Incoming pending user chat message arrives while coaching run is active
+    const incomingChatMsg: ChatMessage = {
+      messageId: 'msg_queue_serial_1',
+      role: 'user',
+      text: '오늘 저녁 식단 추천해 주세요',
+      createdAt: '2026-12-29T11:00:01.000Z',
+      status: 'pending',
+    };
+    const incomingEvent: StoredSyncEvent = {
+      serverSeq: 10,
+      eventId: 'evt_chat_in_10',
+      deviceId: 'mobile-1',
+      entityType: 'chat_message',
+      entityKey: incomingChatMsg.messageId,
+      payload: incomingChatMsg as unknown as Record<string, unknown>,
+      deleted: false,
+      clientUpdatedAt: incomingChatMsg.createdAt,
+      receivedAt: incomingChatMsg.createdAt,
+    };
+    db.applyPulledEvents([incomingEvent]);
+    queue.onIncomingEvents([incomingEvent]);
+
+    // Wait past short chat debounce while coaching is still running
+    await new Promise((r) => setTimeout(r, 50));
+    expect(executionOrder).toEqual(['coaching:start']);
+
+    // Release coaching run -> chat task automatically runs right after
+    releaseCoaching!();
+    await coachingPromise;
+    await new Promise((r) => setTimeout(r, 40));
+    await queue.waitForIdle();
+
+    expect(executionOrder).toEqual([
+      'coaching:start',
+      'coaching:end',
+      'chat:start',
+      'chat:end',
+    ]);
+    expect(chatCliCalls).toBe(1);
+    expect(db.hasRepliedToChatMessage(incomingChatMsg.messageId)).toBe(true);
+
+    // Re-delivering the same event does NOT trigger a duplicate reply
+    queue.onIncomingEvents([incomingEvent]);
+    await new Promise((r) => setTimeout(r, 50));
+    await queue.waitForIdle();
+    expect(chatCliCalls).toBe(1);
+
+    await queue.stopAndWait();
+    db.close();
+  });
+});

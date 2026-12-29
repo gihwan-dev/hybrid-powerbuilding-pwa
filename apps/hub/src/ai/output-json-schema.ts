@@ -129,7 +129,7 @@ const AI_CYCLE_ALTERNATIVE_JSON_SCHEMA: JsonSchemaObject = {
   },
 };
 
-const AI_CYCLE_PROPOSAL_JSON_SCHEMA: JsonSchemaObject = {
+export const AI_CYCLE_PROPOSAL_JSON_SCHEMA: JsonSchemaObject = {
   type: 'object',
   additionalProperties: false,
   required: [

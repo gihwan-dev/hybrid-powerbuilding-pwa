@@ -1483,4 +1483,396 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
 
     manager.disconnect();
   });
+
+  it('syncs all 7 v3 entities bidirectionally, handles chat round-trip via WebSocket events_available, preserves A2UI history, protects demo mode, and prunes superseded pending events', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    let nextSeq = 1;
+    const serverEvents: StoredSyncEvent[] = [];
+    const pushedEvents: SyncEventInput[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.pathname === '/pair/claim' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            deviceId: 'mobile_v3_01',
+            role: 'client',
+            deviceToken: 'tok_v3_mobile_secret_123456',
+            latestSeq: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.pathname === '/ws/ticket' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ticket: 'ws_ticket_v3_01_1234567890',
+            expiresAt: '2026-12-29T13:00:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.pathname === '/sync/pull' && method === 'GET') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const slice = serverEvents.filter((ev) => ev.serverSeq > after);
+        const latestSeq = serverEvents.reduce(
+          (max, ev) => Math.max(max, ev.serverSeq),
+          0,
+        );
+        return new Response(
+          JSON.stringify({
+            events: slice,
+            latestSeq,
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (url.pathname === '/sync/push' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          events: SyncEventInput[];
+        };
+        const acks = body.events.map((ev) => {
+          pushedEvents.push(ev);
+          const seq = nextSeq++;
+          serverEvents.push({
+            serverSeq: seq,
+            eventId: ev.eventId,
+            deviceId: 'mobile_v3_01',
+            entityType: ev.entityType,
+            entityKey: ev.entityKey,
+            payload: ev.payload,
+            deleted: Boolean(ev.deleted),
+            clientUpdatedAt: ev.clientUpdatedAt,
+            receivedAt: ev.clientUpdatedAt,
+          });
+          return { eventId: ev.eventId, serverSeq: seq, duplicate: false };
+        });
+        return new Response(
+          JSON.stringify({
+            acceptedCount: acks.length,
+            duplicateCount: 0,
+            latestSeq: nextSeq - 1,
+            events: acks,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response('{}', { status: 404 });
+    };
+
+    let currentMs = Date.parse('2026-12-29T09:00:00.000Z');
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: FakeRelayWebSocket,
+      nowMs: () => currentMs,
+      onUiPatch: () => {},
+    });
+
+    const pairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'V3SYNC',
+    });
+    expect(pairRes.ok).toBe(true);
+    await vi.waitFor(() => {
+      expect(FakeRelayWebSocket.instances.length).toBeGreaterThanOrEqual(1);
+    });
+    const ws = FakeRelayWebSocket.instances[0]!;
+    expect(ws).toBeDefined();
+    ws.emitOpen();
+
+    // 1. Mutate all 7 v3 entities locally and push to Relay
+    currentMs = Date.parse('2026-12-29T09:05:00.000Z');
+    store.getState().appendChatMessage({
+      messageId: 'msg_phone_1',
+      role: 'user',
+      text: '오늘 어깨 통증 체크인 카드 만들어 주세요',
+      createdAt: '2026-12-29T09:05:00.000Z',
+      status: 'pending',
+    });
+    store.getState().upsertDailyWorkoutPlan({
+      dateISO: '2026-12-29',
+      revision: 1,
+      title: '오늘 상체 루틴',
+      focusSummary: '가슴, 등 균형',
+      estimatedMinutes: 50,
+      safetyBadges: [],
+      generatedBy: 'user',
+      generatedAt: '2026-12-29T09:05:00.000Z',
+      reason: '기본 상체 구성',
+      exercises: [
+        {
+          exerciseId: 'bench_1',
+          name: '벤치프레스',
+          muscleGroup: 'chest',
+          sets: 3,
+          repsRange: '6~8',
+          targetRir: 2,
+          restSeconds: 150,
+          alternatives: [],
+        },
+      ],
+    });
+    store.getState().upsertDailyMealTimeline({
+      dateISO: '2026-12-29',
+      revision: 1,
+      targetCalories: 2200,
+      targetCarbsG: 230,
+      targetProteinG: 165,
+      targetFatG: 62,
+      slots: [
+        {
+          slotId: 'm1',
+          timeHHMM: '08:00',
+          label: '아침',
+          items: [
+            {
+              name: '오트밀',
+              amountText: '1볼',
+              calories: 450,
+              carbsG: 60,
+              proteinG: 25,
+              fatG: 10,
+            },
+          ],
+          status: 'completed',
+        },
+      ],
+      updatedAt: '2026-12-29T09:05:00.000Z',
+    });
+    store.getState().setDietProfile({
+      goalSummary: '체지방 완만 감량',
+      dailyCalories: 2200,
+      carbsG: 230,
+      proteinG: 165,
+      fatG: 62,
+      preferredFoods: ['닭가슴살'],
+      avoidedFoods: [],
+      mealTimes: ['08:00', '12:30', '19:00'],
+      updatedAt: '2026-12-29T09:05:00.000Z',
+    });
+    store.getState().upsertDynamicFormSchema({
+      schemaId: 'shoulder_pain',
+      version: 1,
+      title: '어깨 통증 기록',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: '2026-12-29T09:05:00.000Z',
+      updatedAt: '2026-12-29T09:05:00.000Z',
+      fields: [
+        {
+          key: 'shoulderPainNrs',
+          label: '어깨 통증',
+          type: 'nrs_0_10',
+          required: true,
+          safetyTag: 'joint_pain',
+          bodyRegion: 'shoulders',
+        },
+      ],
+    });
+    store.getState().upsertA2uiSurface({
+      surfaceId: 'checkin_form',
+      revision: 1,
+      title: '어깨 체크인 v1',
+      createdBy: 'ai',
+      updatedAt: '2026-12-29T09:05:00.000Z',
+      schemaId: 'shoulder_pain',
+      nodes: [
+        {
+          id: 'nrs_1',
+          type: 'NrsScale',
+          props: { fieldKey: 'shoulderPainNrs', label: '어깨 통증' },
+        },
+      ],
+    });
+    store.getState().saveDynamicRecord({
+      schemaId: 'shoulder_pain',
+      schemaVersion: 1,
+      dateISO: '2026-12-29',
+      recordedAt: '2026-12-29T09:05:00.000Z',
+      values: { shoulderPainNrs: 4 },
+    });
+
+    const pushPass = await manager.syncNow();
+    expect(pushPass.ok).toBe(true);
+
+    const pushedTypes = new Set(pushedEvents.map((ev) => ev.entityType));
+    expect(pushedTypes.has('chat_message')).toBe(true);
+    expect(pushedTypes.has('daily_workout_plan')).toBe(true);
+    expect(pushedTypes.has('daily_meal_timeline')).toBe(true);
+    expect(pushedTypes.has('diet_profile')).toBe(true);
+    expect(pushedTypes.has('a2ui_surface')).toBe(true);
+    expect(pushedTypes.has('dynamic_form_schema')).toBe(true);
+    expect(pushedTypes.has('dynamic_record')).toBe(true);
+
+    const pushedDynRec = pushedEvents.find(
+      (ev) => ev.entityType === 'dynamic_record',
+    );
+    expect(pushedDynRec?.entityKey).toBe('shoulder_pain:2026-12-29');
+
+    // 2. Hub replies to chat_message + pushes updated A2UI surface rev 2 -> WS events_available pulls automatically
+    serverEvents.push(
+      {
+        serverSeq: nextSeq++,
+        eventId: 'evt_hub_user_done',
+        deviceId: 'hub-primary',
+        entityType: 'chat_message',
+        entityKey: 'msg_phone_1',
+        payload: {
+          messageId: 'msg_phone_1',
+          role: 'user',
+          text: '오늘 어깨 통증 체크인 카드 만들어 주세요',
+          createdAt: '2026-12-29T09:05:00.000Z',
+          status: 'completed',
+        },
+        deleted: false,
+        clientUpdatedAt: '2026-12-29T09:05:02.000Z',
+        receivedAt: '2026-12-29T09:05:02.000Z',
+      },
+      {
+        serverSeq: nextSeq++,
+        eventId: 'evt_hub_ai_reply',
+        deviceId: 'hub-primary',
+        entityType: 'chat_message',
+        entityKey: 'msg_ai_reply_1',
+        payload: {
+          messageId: 'msg_ai_reply_1',
+          role: 'assistant',
+          text: '어깨 체크인 카드를 v2로 업데이트했어요.',
+          createdAt: '2026-12-29T09:05:02.000Z',
+          status: 'completed',
+          inReplyToMessageId: 'msg_phone_1',
+        },
+        deleted: false,
+        clientUpdatedAt: '2026-12-29T09:05:02.000Z',
+        receivedAt: '2026-12-29T09:05:02.000Z',
+      },
+      {
+        serverSeq: nextSeq++,
+        eventId: 'evt_hub_surface_v2',
+        deviceId: 'hub-primary',
+        entityType: 'a2ui_surface',
+        entityKey: 'checkin_form',
+        payload: {
+          surfaceId: 'checkin_form',
+          revision: 2,
+          title: '어깨 체크인 v2',
+          createdBy: 'ai',
+          updatedAt: '2026-12-29T09:06:00.000Z',
+          schemaId: 'shoulder_pain',
+          nodes: [
+            {
+              id: 'banner_v2',
+              type: 'StatusBanner',
+              props: { title: '어깨 보호 중', tone: 'warning' },
+            },
+            {
+              id: 'nrs_1',
+              type: 'NrsScale',
+              props: { fieldKey: 'shoulderPainNrs', label: '어깨 통증' },
+            },
+          ],
+        },
+        deleted: false,
+        clientUpdatedAt: '2026-12-29T09:06:00.000Z',
+        receivedAt: '2026-12-29T09:06:00.000Z',
+      },
+    );
+
+    ws.emitMessage({ type: 'events_available', latestSeq: nextSeq - 1 });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const stateAfterPull = store.getState();
+    expect(stateAfterPull.chatMessages).toHaveLength(2);
+    expect(stateAfterPull.chatMessages[0]?.status).toBe('completed');
+    expect(stateAfterPull.chatMessages[1]?.messageId).toBe('msg_ai_reply_1');
+    expect(stateAfterPull.chatMessages[1]?.inReplyToMessageId).toBe(
+      'msg_phone_1',
+    );
+    // A2UI surface updated to rev 2 AND previous rev 1 preserved in history
+    expect(stateAfterPull.a2uiSurfaces.checkin_form?.revision).toBe(2);
+    expect(stateAfterPull.a2uiSurfaceHistory.checkin_form).toHaveLength(1);
+    expect(stateAfterPull.a2uiSurfaceHistory.checkin_form?.[0]?.revision).toBe(
+      1,
+    );
+
+    // 3. Remote-win pruning: queue an older local diet_profile change offline, then remote newer diet_profile wins & prunes pending
+    currentMs = Date.parse('2026-12-29T09:10:00.000Z');
+    store.getState().setDietProfile({
+      goalSummary: '로컬 오프라인 임시 수정',
+      dailyCalories: 2100,
+      carbsG: 210,
+      proteinG: 165,
+      fatG: 60,
+      preferredFoods: ['고구마'],
+      avoidedFoods: [],
+      mealTimes: ['08:00', '13:00', '19:00'],
+      updatedAt: '2026-12-29T09:10:00.000Z',
+    });
+    const capturedOffline = manager.captureLocalChanges();
+    expect(
+      capturedOffline.some((ev) => ev.entityType === 'diet_profile'),
+    ).toBe(true);
+    expect(manager.getPendingEvents().length).toBeGreaterThan(0);
+
+    // Remote has a newer diet_profile at 09:15:00Z
+    serverEvents.push({
+      serverSeq: nextSeq++,
+      eventId: 'evt_remote_diet_newer',
+      deviceId: 'hub-primary',
+      entityType: 'diet_profile',
+      entityKey: 'current',
+      payload: {
+        goalSummary: '허브 최신 식단 프로필',
+        dailyCalories: 2350,
+        carbsG: 270,
+        proteinG: 170,
+        fatG: 65,
+        preferredFoods: ['현미밥', '연어'],
+        avoidedFoods: [],
+        mealTimes: ['08:00', '12:30', '19:00'],
+        updatedAt: '2026-12-29T09:15:00.000Z',
+      },
+      deleted: false,
+      clientUpdatedAt: '2026-12-29T09:15:00.000Z',
+      receivedAt: '2026-12-29T09:15:00.000Z',
+    });
+
+    const pushedBeforeConflict = pushedEvents.length;
+    const conflictSync = await manager.syncNow();
+    expect(conflictSync.ok).toBe(true);
+    expect(store.getState().dietProfile?.goalSummary).toBe(
+      '허브 최신 식단 프로필',
+    );
+    expect(manager.getPendingEvents()).toHaveLength(0);
+    // Superseded local diet_profile event was pruned and NOT pushed
+    const pushedAfterConflict = pushedEvents.slice(pushedBeforeConflict);
+    expect(
+      pushedAfterConflict.some((ev) => ev.entityType === 'diet_profile'),
+    ).toBe(false);
+
+    // 4. Demo mode protection: v3 entities in demo mode are never captured or uploaded
+    store.getState().loadDemoData();
+    store.getState().appendChatMessage({
+      messageId: 'msg_demo_blocked',
+      role: 'user',
+      text: '데모 채팅은 업로드되면 안 돼요',
+      createdAt: '2026-12-29T09:20:00.000Z',
+      status: 'pending',
+    });
+    expect(manager.captureLocalChanges()).toHaveLength(0);
+
+    manager.disconnect();
+  });
 });

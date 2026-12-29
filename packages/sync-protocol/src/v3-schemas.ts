@@ -677,6 +677,7 @@ export const ChatMessageSchema = z
     text: z.string().min(1).max(8000),
     createdAt: IsoTimestampSchema,
     status: ChatMessageStatusSchema.optional(),
+    inReplyToMessageId: z.string().trim().min(1).max(128).optional(),
     proposals: z.array(ChatProposalSchema).max(10).optional(),
   })
   .superRefine((message, ctx) => {

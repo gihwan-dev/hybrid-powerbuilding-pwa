@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  AiChatPipeline,
+  type AiChatPipelineOptions,
+} from './ai/chat-pipeline';
 import { AiPipeline, type AiPipelineOptions } from './ai/pipeline';
 import { AiRunQueue } from './ai/queue';
 import {
@@ -30,6 +34,7 @@ export interface CreateHubDaemonOptions {
   autoConnectRelay?: boolean;
   relayOptions?: Partial<RelayBridgeOptions>;
   pipelineOptions?: Partial<AiPipelineOptions>;
+  chatPipelineOptions?: Partial<AiChatPipelineOptions>;
   serverOptions?: Partial<HubHttpServerOptions>;
 }
 
@@ -38,6 +43,7 @@ export interface HubDaemon {
   readonly credentials: CredentialsStore;
   readonly relayBridge: RelayBridge;
   readonly aiPipeline: AiPipeline;
+  readonly chatPipeline: AiChatPipeline;
   readonly aiQueue: AiRunQueue;
   readonly server: HubHttpServer;
   start(): Promise<{ host: typeof HUB_HOST; port: number; url: string }>;
@@ -94,9 +100,17 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
     ...options?.pipelineOptions,
   });
 
+  const chatPipeline = new AiChatPipeline({
+    db,
+    credentials,
+    relayBridge,
+    ...options?.chatPipelineOptions,
+  });
+
   const aiQueue = new AiRunQueue({
     db,
     pipeline: aiPipeline,
+    chatPipeline,
   });
   aiQueueRef = aiQueue;
 
@@ -128,6 +142,7 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
     credentials,
     relayBridge,
     aiPipeline,
+    chatPipeline,
     aiQueue,
     server,
     async start() {
@@ -170,6 +185,7 @@ export {
   type EntitySnapshotRecord,
   type HubAiConfig,
   type HubOverviewSnapshot,
+  type HubV3StateSnapshot,
   type LocalSyncEventRecord,
 } from './db';
 export {
@@ -204,12 +220,36 @@ export {
   type AiPipelineRunResult,
 } from './ai/pipeline';
 export {
+  AI_CYCLE_PROPOSAL_JSON_SCHEMA,
   AI_PIPELINE_OUTPUT_JSON_SCHEMA,
   AI_PIPELINE_OUTPUT_JSON_SCHEMA_STRING,
   writeAiPipelineOutputJsonSchemaFile,
   type JsonSchemaObject,
   type TempJsonSchemaFile,
 } from './ai/output-json-schema';
+export {
+  HUB_CHAT_AI_OUTPUT_JSON_SCHEMA,
+  HUB_CHAT_AI_OUTPUT_JSON_SCHEMA_STRING,
+  HUB_CHAT_MAX_PROPOSALS,
+  HUB_CHAT_MAX_REPLY_LENGTH,
+  HubChatAiOutputSchema,
+  writeHubChatAiOutputJsonSchemaFile,
+  type HubChatAiOutput,
+} from './ai/chat-output-json-schema';
+export {
+  AiChatPipeline,
+  buildChatContextBundle,
+  buildChatPrompt,
+  buildChatRetryPrompt,
+  buildTodayPlansPrompt,
+  extractChatJsonFromCliOutput,
+  type AiChatPipelineOptions,
+  type AiChatRunResult,
+  type ChatContextBundle,
+  type ChatTurnOptions,
+  type GenerateTodayPlansResult,
+  type TodayPlanScope,
+} from './ai/chat-pipeline';
 export {
   DEFAULT_AI_TIMEOUT_MS,
   DEFAULT_KILL_GRACE_MS,
@@ -230,15 +270,24 @@ export {
   AUTO_AI_TRIGGER_ENTITY_TYPES,
   AiRunAlreadyActiveError,
   AiRunQueue,
+  DEFAULT_CHAT_DEBOUNCE_MS,
   type AiRunQueueOptions,
 } from './ai/queue';
 export {
   SAFETY_GATE_ACTION_ITEM,
   SAFETY_GATE_COACH_NOTICE_PREFIX,
+  SAFETY_GATE_PROTECTION_BADGE,
+  applyDailyWorkoutPlanSafetyGate,
   applySafetyGate,
+  applyWorkoutProposalSafetyGate,
   evaluateJointPainRisk14d,
+  injectChatReplySafetyNotice,
+  type DailyWorkoutPlanSafetyGateResult,
+  type DynamicJointPainContext,
   type JointPainRiskAssessment,
   type SafetyGateResult,
+  type WorkoutPlanChatProposal,
+  type WorkoutProposalSafetyGateResult,
 } from './ai/safety-gate';
 export {
   deepSanitizeStrings,

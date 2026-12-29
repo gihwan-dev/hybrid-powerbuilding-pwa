@@ -81,7 +81,18 @@ export function useRelayAutoSync(options?: UseRelayAutoSyncOptions): void {
       if (!relaySyncManager.getMeta().initialPullCompleted) return;
       const queued = relaySyncManager.captureLocalChanges();
       if (queued.length > 0) {
-        scheduleDebouncedSync();
+        const hasUrgentChat = queued.some(
+          (event) => event.entityType === 'chat_message',
+        );
+        if (hasUrgentChat) {
+          if (debounceTimer !== null) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+          }
+          void relaySyncManager.syncNow();
+        } else {
+          scheduleDebouncedSync();
+        }
       }
     });
 

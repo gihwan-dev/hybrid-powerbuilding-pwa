@@ -127,6 +127,16 @@ export interface HubOverviewSnapshot {
   lastPulledSeq: number;
 }
 
+export interface HubV3StateSnapshot {
+  dailyWorkoutPlans: Record<string, Record<string, unknown>>;
+  dailyMealTimelines: Record<string, Record<string, unknown>>;
+  dietProfile: Record<string, unknown> | null;
+  a2uiSurfaces: Record<string, Record<string, unknown>>;
+  dynamicFormSchemas: Record<string, Record<string, unknown>>;
+  recentDynamicRecords: Array<Record<string, unknown>>;
+  lastPulledSeq: number;
+}
+
 export interface ApplyPulledEventsResult {
   insertedCount: number;
   duplicateCount: number;
@@ -302,6 +312,12 @@ export class HubDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_ai_runs_started
         ON ai_runs (started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chat_replies (
+        user_message_id TEXT PRIMARY KEY,
+        assistant_message_id TEXT NOT NULL,
+        replied_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -887,6 +903,186 @@ export class HubDatabase {
       dietLogs: this.listRecentPayloads('diet_log', limit),
       bodyCheckIns: this.listRecentPayloads('body_checkin', limit),
       coachRequests: this.listRecentPayloads('coach_request', limit),
+      lastPulledSeq: this.getLastPulledSeq(),
+    };
+  }
+
+  private mapSnapshotsByKey(
+    entityType: SyncEntityType,
+    limit: number = 200,
+  ): Record<string, Record<string, unknown>> {
+    const rows = this.listSnapshots(entityType, {
+      includeDeleted: false,
+      limit,
+    });
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const row of rows) {
+      if (row.payload !== null) {
+        out[row.entityKey] = row.payload;
+      }
+    }
+    return out;
+  }
+
+  listChatMessages(limit: number = 50): Array<Record<string, unknown>> {
+    const safeLimit = Math.max(1, Math.min(Math.floor(limit), 200));
+    const rows = this.listSnapshots('chat_message', {
+      includeDeleted: false,
+      limit: 500,
+    });
+
+    const messages = rows
+      .filter((row) => row.payload !== null)
+      .map((row) => ({
+        entityKey: row.entityKey,
+        updatedAt: row.updatedAt,
+        payload: row.payload!,
+      }))
+      .sort((a, b) => {
+        const createdA =
+          typeof a.payload.createdAt === 'string'
+            ? a.payload.createdAt
+            : a.updatedAt;
+        const createdB =
+          typeof b.payload.createdAt === 'string'
+            ? b.payload.createdAt
+            : b.updatedAt;
+        const cmp = createdA.localeCompare(createdB);
+        if (cmp !== 0) return cmp;
+        const idA =
+          typeof a.payload.messageId === 'string'
+            ? a.payload.messageId
+            : a.entityKey;
+        const idB =
+          typeof b.payload.messageId === 'string'
+            ? b.payload.messageId
+            : b.entityKey;
+        return idA.localeCompare(idB);
+      });
+
+    return messages.slice(-safeLimit).map((item) => item.payload);
+  }
+
+  recordChatReply(
+    userMessageId: string,
+    assistantMessageId: string,
+    repliedAt: string = new Date().toISOString(),
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO chat_replies (user_message_id, assistant_message_id, replied_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_message_id) DO UPDATE SET
+           assistant_message_id = excluded.assistant_message_id,
+           replied_at = excluded.replied_at`,
+      )
+      .run(userMessageId, assistantMessageId, repliedAt);
+  }
+
+  findChatReply(
+    userMessageId: string,
+  ): { assistantMessageId: string; repliedAt: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT assistant_message_id, replied_at
+         FROM chat_replies
+         WHERE user_message_id = ?`,
+      )
+      .get(userMessageId) as
+      | { assistant_message_id?: string; replied_at?: string }
+      | undefined;
+
+    if (
+      typeof row?.assistant_message_id === 'string' &&
+      typeof row?.replied_at === 'string'
+    ) {
+      return {
+        assistantMessageId: row.assistant_message_id,
+        repliedAt: row.replied_at,
+      };
+    }
+
+    // Fallback: inspect materialized assistant chat_message snapshots for inReplyToMessageId
+    const snapshots = this.listSnapshots('chat_message', {
+      includeDeleted: false,
+      limit: 500,
+    });
+    for (const snap of snapshots) {
+      const payload = snap.payload;
+      if (
+        payload &&
+        payload.role === 'assistant' &&
+        payload.inReplyToMessageId === userMessageId
+      ) {
+        const assistantMessageId =
+          typeof payload.messageId === 'string'
+            ? payload.messageId
+            : snap.entityKey;
+        const repliedAt =
+          typeof payload.createdAt === 'string'
+            ? payload.createdAt
+            : snap.updatedAt;
+        return { assistantMessageId, repliedAt };
+      }
+    }
+
+    return null;
+  }
+
+  hasRepliedToChatMessage(userMessageId: string): boolean {
+    return this.findChatReply(userMessageId) !== null;
+  }
+
+  listDynamicFormSchemas(limit: number = 100): Array<Record<string, unknown>> {
+    return this.listSnapshots('dynamic_form_schema', {
+      includeDeleted: false,
+      limit,
+    })
+      .filter((row) => row.payload !== null)
+      .map((row) => row.payload!);
+  }
+
+  listRecentDynamicRecords(
+    limit: number = 100,
+  ): Array<Record<string, unknown>> {
+    const safeLimit = Math.max(1, Math.min(Math.floor(limit), 300));
+    const rows = this.listSnapshots('dynamic_record', {
+      includeDeleted: false,
+      limit: Math.max(safeLimit * 2, 120),
+    });
+
+    return rows
+      .filter((row) => row.payload !== null)
+      .sort((a, b) => {
+        const dateA =
+          typeof a.payload!.dateISO === 'string' ? a.payload!.dateISO : '';
+        const dateB =
+          typeof b.payload!.dateISO === 'string' ? b.payload!.dateISO : '';
+        const dateCmp = dateB.localeCompare(dateA);
+        if (dateCmp !== 0) return dateCmp;
+        const recA =
+          typeof a.payload!.recordedAt === 'string'
+            ? a.payload!.recordedAt
+            : a.updatedAt;
+        const recB =
+          typeof b.payload!.recordedAt === 'string'
+            ? b.payload!.recordedAt
+            : b.updatedAt;
+        return recB.localeCompare(recA);
+      })
+      .slice(0, safeLimit)
+      .map((row) => row.payload!);
+  }
+
+  getV3StateSnapshot(options?: { recentLimit?: number }): HubV3StateSnapshot {
+    const recentLimit = options?.recentLimit ?? 50;
+    return {
+      dailyWorkoutPlans: this.mapSnapshotsByKey('daily_workout_plan', 60),
+      dailyMealTimelines: this.mapSnapshotsByKey('daily_meal_timeline', 60),
+      dietProfile: this.getLatestNonDeletedPayload('diet_profile'),
+      a2uiSurfaces: this.mapSnapshotsByKey('a2ui_surface', 50),
+      dynamicFormSchemas: this.mapSnapshotsByKey('dynamic_form_schema', 100),
+      recentDynamicRecords: this.listRecentDynamicRecords(recentLimit),
       lastPulledSeq: this.getLastPulledSeq(),
     };
   }

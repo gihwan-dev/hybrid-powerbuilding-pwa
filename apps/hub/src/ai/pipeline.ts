@@ -712,11 +712,16 @@ export class AiPipeline {
         };
       }
 
-      // Apply code-enforced safety gate and re-verify strict schemas + secret guard
+      // Apply code-enforced safety gate (core bodyCheckIns + dynamic joint_pain records)
+      // and re-verify strict schemas + secret guard
       const gated = applySafetyGate(
         validatedOutput,
         overview.bodyCheckIns,
         referenceDateISO,
+        {
+          schemas: this.db.listDynamicFormSchemas(100),
+          records: this.db.listRecentDynamicRecords(100),
+        },
       );
       const finalSanitized = deepSanitizeStrings(gated.output);
       assertNoSecretKeysInPayload(finalSanitized, 'ai_output_final');

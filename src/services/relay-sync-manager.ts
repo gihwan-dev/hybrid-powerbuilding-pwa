@@ -1,11 +1,22 @@
 import {
+  A2UISurfaceSchema,
   AiCoachReportSchema,
   AiPlanSchema,
+  ChatMessageSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutPlanSchema,
+  DietProfileSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicRecordSchema,
   SYNC_PULL_DEFAULT_LIMIT,
   SYNC_PUSH_MAX_EVENTS,
   assertNoSecretKeysInPayload,
   canRoleWriteEntity,
+  findPrototypePollutionPaths,
+  type A2UISurfaceId,
+  type ChatMessage,
   type ClientWritableEntityType,
+  type DynamicRecord,
   type StoredSyncEvent,
   type SyncEntityType,
   type SyncEventInput,
@@ -365,6 +376,74 @@ export function extractClientEntitiesFromState(
     );
   }
 
+  for (const msg of state.chatMessages) {
+    register(
+      'chat_message',
+      msg.messageId,
+      msg as unknown as Record<string, unknown>,
+    );
+  }
+
+  for (const [dateISO, plan] of Object.entries(state.dailyWorkoutPlans)) {
+    register(
+      'daily_workout_plan',
+      dateISO,
+      plan as unknown as Record<string, unknown>,
+    );
+  }
+
+  for (const [dateISO, timeline] of Object.entries(state.dailyMealTimelines)) {
+    register(
+      'daily_meal_timeline',
+      dateISO,
+      timeline as unknown as Record<string, unknown>,
+    );
+  }
+
+  if (state.dietProfile) {
+    register(
+      'diet_profile',
+      'current',
+      state.dietProfile as unknown as Record<string, unknown>,
+    );
+  }
+
+  for (const [surfaceId, surface] of Object.entries(state.a2uiSurfaces)) {
+    if (!surface) continue;
+    register(
+      'a2ui_surface',
+      surfaceId,
+      surface as unknown as Record<string, unknown>,
+    );
+  }
+
+  for (const [schemaId, schema] of Object.entries(state.dynamicFormSchemas)) {
+    register(
+      'dynamic_form_schema',
+      schemaId,
+      schema as unknown as Record<string, unknown>,
+    );
+  }
+
+  const latestDynamicRecordsByKey = new Map<string, DynamicRecord>();
+  for (const rec of state.dynamicRecords) {
+    const key = `${rec.schemaId}:${rec.dateISO}`;
+    const existing = latestDynamicRecordsByKey.get(key);
+    if (
+      !existing ||
+      shouldIncomingEventWin(rec.recordedAt, existing.recordedAt)
+    ) {
+      latestDynamicRecordsByKey.set(key, rec);
+    }
+  }
+  for (const [entityKey, rec] of latestDynamicRecordsByKey.entries()) {
+    register(
+      'dynamic_record',
+      entityKey,
+      rec as unknown as Record<string, unknown>,
+    );
+  }
+
   return entities;
 }
 
@@ -401,6 +480,28 @@ function getLocalUpdatedAtForEntity(
     intrinsic = state.bodyCheckInLogs[entityKey]?.updatedAt;
   } else if (entityType === 'coach_request') {
     intrinsic = state.coachRequests.find((r) => r.id === entityKey)?.createdAt;
+  } else if (entityType === 'chat_message') {
+    intrinsic = state.chatMessages.find(
+      (m) => m.messageId === entityKey,
+    )?.createdAt;
+  } else if (entityType === 'daily_workout_plan') {
+    intrinsic = state.dailyWorkoutPlans[entityKey]?.generatedAt;
+  } else if (entityType === 'daily_meal_timeline') {
+    intrinsic = state.dailyMealTimelines[entityKey]?.updatedAt;
+  } else if (entityType === 'diet_profile') {
+    intrinsic = state.dietProfile?.updatedAt;
+  } else if (entityType === 'a2ui_surface') {
+    intrinsic =
+      state.a2uiSurfaces[entityKey as A2UISurfaceId]?.updatedAt;
+  } else if (entityType === 'dynamic_form_schema') {
+    intrinsic = state.dynamicFormSchemas[entityKey]?.updatedAt;
+  } else if (entityType === 'dynamic_record') {
+    for (const rec of state.dynamicRecords) {
+      if (`${rec.schemaId}:${rec.dateISO}` !== entityKey) continue;
+      if (!intrinsic || shouldIncomingEventWin(rec.recordedAt, intrinsic)) {
+        intrinsic = rec.recordedAt;
+      }
+    }
   }
 
   if (tracked && intrinsic) {
@@ -421,6 +522,30 @@ function removeById<T extends { id: string }>(
   id: string,
 ): T[] {
   return list.filter((entry) => entry.id !== id);
+}
+
+function upsertChatMessageSorted(
+  list: readonly ChatMessage[],
+  incoming: ChatMessage,
+): ChatMessage[] {
+  const exists = list.some((entry) => entry.messageId === incoming.messageId);
+  const next = exists
+    ? list.map((entry) =>
+        entry.messageId === incoming.messageId ? incoming : entry,
+      )
+    : [...list, incoming];
+  return next.sort((a, b) => {
+    const cmp = a.createdAt.localeCompare(b.createdAt);
+    if (cmp !== 0) return cmp;
+    return a.messageId.localeCompare(b.messageId);
+  });
+}
+
+function clonePlainObject<T>(value: T): T {
+  if (typeof structuredClone === 'function') {
+    return structuredClone(value);
+  }
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
@@ -912,6 +1037,14 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         let cycleHistory = prev.cycleHistory;
         let dismissedCycleProposalIds = prev.dismissedCycleProposalIds;
         let isDemoMode = prev.isDemoMode;
+        let chatMessages = prev.chatMessages;
+        let dailyWorkoutPlans = prev.dailyWorkoutPlans;
+        let dailyMealTimelines = prev.dailyMealTimelines;
+        let dietProfile = prev.dietProfile;
+        let a2uiSurfaces = prev.a2uiSurfaces;
+        let a2uiSurfaceHistory = prev.a2uiSurfaceHistory;
+        let dynamicFormSchemas = prev.dynamicFormSchemas;
+        let dynamicRecords = prev.dynamicRecords;
 
         let mutated = false;
 
@@ -979,6 +1112,13 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               ...prev,
               bodyCheckInLogs,
               coachRequests,
+              chatMessages,
+              dailyWorkoutPlans,
+              dailyMealTimelines,
+              dietProfile,
+              a2uiSurfaces,
+              dynamicFormSchemas,
+              dynamicRecords,
             },
             {
               ...meta,
@@ -1156,6 +1296,209 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
             winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
             appliedCompositeKeys.add(composite);
             mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'chat_message') {
+            if (event.deleted || event.payload === null) {
+              chatMessages = chatMessages.filter(
+                (item) => item.messageId !== event.entityKey,
+              );
+            } else {
+              if (
+                findPrototypePollutionPaths(event.payload, 'chat_message')
+                  .length > 0
+              ) {
+                continue;
+              }
+              const parsed = ChatMessageSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              chatMessages = upsertChatMessageSorted(
+                chatMessages,
+                clonePlainObject(parsed.data),
+              );
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'daily_workout_plan') {
+            if (event.deleted || event.payload === null) {
+              const copy = { ...dailyWorkoutPlans };
+              delete copy[event.entityKey];
+              dailyWorkoutPlans = copy;
+            } else {
+              if (
+                findPrototypePollutionPaths(
+                  event.payload,
+                  'daily_workout_plan',
+                ).length > 0
+              ) {
+                continue;
+              }
+              const parsed = DailyWorkoutPlanSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              dailyWorkoutPlans = {
+                ...dailyWorkoutPlans,
+                [parsed.data.dateISO]: clonePlainObject(parsed.data),
+              };
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'daily_meal_timeline') {
+            if (event.deleted || event.payload === null) {
+              const copy = { ...dailyMealTimelines };
+              delete copy[event.entityKey];
+              dailyMealTimelines = copy;
+            } else {
+              if (
+                findPrototypePollutionPaths(
+                  event.payload,
+                  'daily_meal_timeline',
+                ).length > 0
+              ) {
+                continue;
+              }
+              const parsed = DailyMealTimelineSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              dailyMealTimelines = {
+                ...dailyMealTimelines,
+                [parsed.data.dateISO]: clonePlainObject(parsed.data),
+              };
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'diet_profile') {
+            if (event.deleted || event.payload === null) {
+              dietProfile = null;
+            } else {
+              if (
+                findPrototypePollutionPaths(event.payload, 'diet_profile')
+                  .length > 0
+              ) {
+                continue;
+              }
+              const parsed = DietProfileSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              dietProfile = clonePlainObject(parsed.data);
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'a2ui_surface') {
+            if (event.deleted || event.payload === null) {
+              const copy = { ...a2uiSurfaces };
+              delete copy[event.entityKey as A2UISurfaceId];
+              a2uiSurfaces = copy;
+            } else {
+              if (
+                findPrototypePollutionPaths(event.payload, 'a2ui_surface')
+                  .length > 0
+              ) {
+                continue;
+              }
+              const parsed = A2UISurfaceSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              const incomingSurface = clonePlainObject(parsed.data);
+              const surfaceId = incomingSurface.surfaceId;
+              const prevSurface = a2uiSurfaces[surfaceId];
+              if (
+                prevSurface &&
+                stableSerialize(prevSurface) !== stableSerialize(incomingSurface)
+              ) {
+                const prevHistory = a2uiSurfaceHistory[surfaceId] ?? [];
+                a2uiSurfaceHistory = {
+                  ...a2uiSurfaceHistory,
+                  [surfaceId]: [clonePlainObject(prevSurface), ...prevHistory].slice(
+                    0,
+                    5,
+                  ),
+                };
+              }
+              a2uiSurfaces = {
+                ...a2uiSurfaces,
+                [surfaceId]: incomingSurface,
+              };
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'dynamic_form_schema') {
+            if (event.deleted || event.payload === null) {
+              const copy = { ...dynamicFormSchemas };
+              delete copy[event.entityKey];
+              dynamicFormSchemas = copy;
+            } else {
+              if (
+                findPrototypePollutionPaths(
+                  event.payload,
+                  'dynamic_form_schema',
+                ).length > 0
+              ) {
+                continue;
+              }
+              const parsed = DynamicFormSchemaDefSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              dynamicFormSchemas = {
+                ...dynamicFormSchemas,
+                [parsed.data.schemaId]: clonePlainObject(parsed.data),
+              };
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'dynamic_record') {
+            if (event.deleted || event.payload === null) {
+              dynamicRecords = dynamicRecords.filter(
+                (rec) => `${rec.schemaId}:${rec.dateISO}` !== event.entityKey,
+              );
+            } else {
+              if (
+                findPrototypePollutionPaths(event.payload, 'dynamic_record')
+                  .length > 0
+              ) {
+                continue;
+              }
+              const parsed = DynamicRecordSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              const incomingRecord = clonePlainObject(parsed.data);
+              const recordCompositeKey = `${incomingRecord.schemaId}:${incomingRecord.dateISO}`;
+              const filtered = dynamicRecords.filter(
+                (rec) =>
+                  `${rec.schemaId}:${rec.dateISO}` !== recordCompositeKey,
+              );
+              dynamicRecords = [incomingRecord, ...filtered];
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
           }
         }
 
@@ -1185,6 +1528,14 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
           cycleHistory,
           dismissedCycleProposalIds,
           isDemoMode,
+          chatMessages,
+          dailyWorkoutPlans,
+          dailyMealTimelines,
+          dietProfile,
+          a2uiSurfaces,
+          a2uiSurfaceHistory,
+          dynamicFormSchemas,
+          dynamicRecords,
         };
       });
     } finally {
@@ -1263,6 +1614,15 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         lastCompletedSummary: null,
         hiitPlans: {},
         liftChoices: {},
+        chatMessages: [],
+        dailyWorkoutPlans: {},
+        dailyMealTimelines: {},
+        dietProfile: null,
+        a2uiSurfaces: {},
+        a2uiSurfaceHistory: {},
+        hiddenA2uiSurfaceIds: [],
+        dynamicFormSchemas: {},
+        dynamicRecords: [],
       }));
     } finally {
       isApplyingRemoteEvents = false;

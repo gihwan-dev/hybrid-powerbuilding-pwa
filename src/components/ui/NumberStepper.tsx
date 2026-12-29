@@ -3,6 +3,19 @@ import { clamp } from '../../domain/math';
 import { triggerHapticLight } from './haptics';
 import { NumericPadSheet } from './NumericPadSheet';
 
+function getDecimalPlaces(num: number): number {
+  if (!Number.isFinite(num) || Number.isInteger(num)) return 0;
+  const str = num.toString().toLowerCase();
+  if (str.includes('e-')) {
+    const [base = '', expPart = '0'] = str.split('e-');
+    const exp = Number(expPart);
+    const frac = base.split('.')[1]?.length ?? 0;
+    return frac + (Number.isFinite(exp) ? exp : 0);
+  }
+  const dotIdx = str.indexOf('.');
+  return dotIdx >= 0 ? str.length - dotIdx - 1 : 0;
+}
+
 export interface NumberStepperProps {
   label: string;
   value: number | null;
@@ -67,8 +80,12 @@ export function NumberStepper({
   const resolvedUnit = unitLabel ?? unit ?? '';
   const effectivePadUnit = padUnitLabel ?? resolvedUnit;
 
+  const stepDecimals = getDecimalPlaces(safeStep);
+  const precision = allowDecimal ? Math.max(2, stepDecimals) : stepDecimals;
   const roundValue = (raw: number): number =>
-    allowDecimal ? Number(raw.toFixed(2)) : Math.round(raw);
+    precision > 0
+      ? Number(raw.toFixed(Math.min(precision, 10)))
+      : Math.round(raw);
 
   const commitStep = (direction: -1 | 1) => {
     const rawNext = hasFiniteValue
@@ -171,7 +188,7 @@ export function NumberStepper({
             <input
               id={inputId}
               type="text"
-              inputMode={allowDecimal ? 'decimal' : 'numeric'}
+              inputMode={allowDecimal || stepDecimals > 0 ? 'decimal' : 'numeric'}
               value={draftText}
               placeholder={placeholder}
               aria-invalid={error ? 'true' : undefined}

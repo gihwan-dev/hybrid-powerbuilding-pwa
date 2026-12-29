@@ -779,6 +779,7 @@ export function A2UISurfaceRenderer({
             label={label}
             description={description}
             checked={typeof currentVal === 'boolean' ? currentVal : false}
+            error={readOwn(fieldErrors, fieldKey)}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
           />
         );
