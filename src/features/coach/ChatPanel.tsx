@@ -16,8 +16,8 @@ import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import { ProposalCard } from './ProposalCard';
 import {
+  cancelAiGenerationTask,
   sendCoachChatMessage,
-  stopHubChatPolling,
   syncLocalHubChatAndV3State,
   useAiGenerationStore,
   useElapsedSeconds,
@@ -97,9 +97,6 @@ export function ChatPanel({
     if (hubDetected && hubBaseUrl) {
       void syncLocalHubChatAndV3State(hubBaseUrl).catch(() => {});
     }
-    return () => {
-      stopHubChatPolling();
-    };
   }, [hubDetected, hubBaseUrl]);
 
   useEffect(() => {
@@ -352,6 +349,15 @@ export function ChatPanel({
                 {chatTask?.message ?? 'AI 코치가 계획을 구성하고 있어요'} (
                 {chatElapsedSeconds}초)
               </span>
+              <button
+                type="button"
+                onClick={() =>
+                  cancelAiGenerationTask('chat', pendingUnrepliedUserMsg?.messageId)
+                }
+                className="ml-1 shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+              >
+                취소
+              </button>
             </div>
           </div>
         ) : null}

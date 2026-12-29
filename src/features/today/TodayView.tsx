@@ -24,6 +24,7 @@ import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import {
   CycleConsultView,
+  cancelAiGenerationTask,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
   useAiGenerationStore,
@@ -96,6 +97,7 @@ export function TodayView({
   );
 
   const [quickPrompt, setQuickPrompt] = useState('');
+  const [isSendingQuickPrompt, setIsSendingQuickPrompt] = useState(false);
   const [isCycleConsultOpen, setIsCycleConsultOpen] = useState(false);
 
   const [mealAdjustState, setMealAdjustState] = useState<{
@@ -181,16 +183,21 @@ export function TodayView({
   const handleQuickPromptSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = quickPrompt.trim();
-    if (!trimmed) return;
+    if (!trimmed || isSendingQuickPrompt) return;
     triggerHapticLight();
-    const sent = await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
-    if (!sent) {
-      return;
-    }
-    setQuickPrompt('');
-    toast.success('AI 코치에게 요청을 보냈어요');
-    if (!isDesktop) {
-      onNavigateCoach?.();
+    setIsSendingQuickPrompt(true);
+    try {
+      const sent = await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
+      if (!sent) {
+        return;
+      }
+      setQuickPrompt('');
+      toast.success('AI 코치에게 요청을 보냈어요');
+      if (!isDesktop) {
+        onNavigateCoach?.();
+      }
+    } finally {
+      setIsSendingQuickPrompt(false);
     }
   };
 
@@ -360,15 +367,24 @@ export function TodayView({
                       aria-live="polite"
                       className="shrink-0 space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-3.5"
                     >
-                      <div className="flex items-center gap-2 text-[13px] font-bold text-[#0064FF]">
-                        <Loader2
-                          className="h-4 w-4 shrink-0 animate-spin"
-                          aria-hidden="true"
-                        />
-                        <span className="tabular-nums">
-                          {workoutTask?.message ?? 'AI가 오늘 운동을 만들고 있어요'} (
-                          {workoutElapsed}초)
-                        </span>
+                      <div className="flex items-center justify-between gap-2 text-[13px] font-bold text-[#0064FF]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate tabular-nums">
+                            {workoutTask?.message ?? 'AI가 오늘 운동을 만들고 있어요'} (
+                            {workoutElapsed}초)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelAiGenerationTask('workout')}
+                          className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                        >
+                          취소
+                        </button>
                       </div>
                       <div aria-hidden="true" className="space-y-2">
                         <div className="h-3 w-3/4 animate-pulse rounded-full bg-[#0064FF]/15" />
@@ -406,7 +422,7 @@ export function TodayView({
                   {todayWorkoutPlan.exercises.length > 0 ? (
                     <OverlayScrollArea
                       orientation="vertical"
-                      className="lg:min-h-0 lg:flex-1"
+                      className="lg:min-h-[140px] lg:flex-1"
                     >
                       <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
                         {todayWorkoutPlan.exercises.map((ex) => (
@@ -483,15 +499,24 @@ export function TodayView({
                       aria-live="polite"
                       className="space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-4"
                     >
-                      <div className="flex items-center gap-2 text-[14px] font-bold text-[#0064FF]">
-                        <Loader2
-                          className="h-4 w-4 shrink-0 animate-spin"
-                          aria-hidden="true"
-                        />
-                        <span className="tabular-nums">
-                          {workoutTask?.message ?? 'AI가 오늘 운동을 만들고 있어요'} (
-                          {workoutElapsed}초)
-                        </span>
+                      <div className="flex items-center justify-between gap-2 text-[14px] font-bold text-[#0064FF]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate tabular-nums">
+                            {workoutTask?.message ?? 'AI가 오늘 운동을 만들고 있어요'} (
+                            {workoutElapsed}초)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelAiGenerationTask('workout')}
+                          className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                        >
+                          취소
+                        </button>
                       </div>
                       <p className="text-[12px] font-medium text-[#4E5968]">
                         컨디션과 최근 기록을 반영해 맞춤 루틴을 구성하고 있어요
@@ -612,15 +637,24 @@ export function TodayView({
                     aria-live="polite"
                     className="shrink-0 space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-3.5"
                   >
-                    <div className="flex items-center gap-2 text-[13px] font-bold text-[#0064FF]">
-                      <Loader2
-                        className="h-4 w-4 shrink-0 animate-spin"
-                        aria-hidden="true"
-                      />
-                      <span className="tabular-nums">
-                        {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
-                        {mealElapsed}초)
-                      </span>
+                    <div className="flex items-center justify-between gap-2 text-[13px] font-bold text-[#0064FF]">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Loader2
+                          className="h-4 w-4 shrink-0 animate-spin"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate tabular-nums">
+                          {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                          {mealElapsed}초)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => cancelAiGenerationTask('meal')}
+                        className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                      >
+                        취소
+                      </button>
                     </div>
                     <div aria-hidden="true" className="space-y-2">
                       <div className="h-3 w-3/4 animate-pulse rounded-full bg-[#0064FF]/15" />
@@ -700,7 +734,7 @@ export function TodayView({
 
                 <OverlayScrollArea
                   orientation="vertical"
-                  className="lg:min-h-0 lg:flex-1"
+                  className="lg:min-h-[140px] lg:flex-1"
                   contentClassName="space-y-2.5"
                 >
                   {sortedSlots.map((slot) => {
@@ -808,15 +842,24 @@ export function TodayView({
                       aria-live="polite"
                       className="space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-4"
                     >
-                      <div className="flex items-center gap-2 text-[14px] font-bold text-[#0064FF]">
-                        <Loader2
-                          className="h-4 w-4 shrink-0 animate-spin"
-                          aria-hidden="true"
-                        />
-                        <span className="tabular-nums">
-                          {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
-                          {mealElapsed}초)
-                        </span>
+                      <div className="flex items-center justify-between gap-2 text-[14px] font-bold text-[#0064FF]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate tabular-nums">
+                            {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                            {mealElapsed}초)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelAiGenerationTask('meal')}
+                          className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                        >
+                          취소
+                        </button>
                       </div>
                       <p className="text-[12px] font-medium text-[#4E5968]">
                         목표와 식사 패턴에 맞춰 시간대별 식단을 만들고 있어요
@@ -910,7 +953,7 @@ export function TodayView({
         {isDesktop ? (
           <section
             aria-label="체중과 탄단지 준수 추세"
-            className="shrink-0 space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:min-h-[180px]"
+            className="shrink-0 space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:min-h-[148px]"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -954,11 +997,18 @@ export function TodayView({
               />
               <button
                 type="submit"
-                disabled={!quickPrompt.trim()}
+                disabled={!quickPrompt.trim() || isSendingQuickPrompt}
                 aria-label="AI에게 보내기"
                 className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0064FF] text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-40"
               >
-                <ArrowUp className="h-4 w-4" aria-hidden="true" />
+                {isSendingQuickPrompt ? (
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
+                )}
               </button>
             </form>
           </div>

@@ -8,6 +8,7 @@ import { toast } from 'sonner';
 import {
   hubLocalClient,
   useHubDetectionStore,
+  type HubAiRunRecord,
   type HubTodayPlanScope,
 } from '../../services/hub-local-client';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
@@ -26,6 +27,10 @@ export {
   type AiGenerationTask,
 } from './ai-generation-store';
 
+export const AI_POLL_INTERVAL_MS = 2_000;
+export const AI_POLL_MAX_ATTEMPTS = 95; // 190s (aligns with 180s Hub AI timeout + buffer)
+export const AI_FALLBACK_TIMEOUT_MS = AI_POLL_INTERVAL_MS * AI_POLL_MAX_ATTEMPTS;
+
 function createClientMessageId(): string {
   const rand =
     typeof globalThis.crypto !== 'undefined' &&
@@ -40,6 +45,9 @@ type GeneratePollScope = 'workout' | 'meal';
 let activeChatPollTimer: ReturnType<typeof setInterval> | null = null;
 let activeChatPollGeneration = 0;
 
+let activeHubRunPollTimer: ReturnType<typeof setInterval> | null = null;
+let activeHubRunPollGeneration = 0;
+
 const activeGeneratePollTimers: Partial<
   Record<GeneratePollScope, ReturnType<typeof setInterval>>
 > = {};
@@ -48,11 +56,66 @@ const activeGeneratePollGenerations: Record<GeneratePollScope, number> = {
   meal: 0,
 };
 
+const fallbackTimeoutTimers: Partial<
+  Record<AiGenerationScope, ReturnType<typeof setTimeout>>
+> = {};
+
+function clearFallbackTimeout(scope?: AiGenerationScope): void {
+  const scopes: AiGenerationScope[] = scope
+    ? [scope]
+    : ['workout', 'meal', 'chat'];
+  for (const key of scopes) {
+    const timer = fallbackTimeoutTimers[key];
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      delete fallbackTimeoutTimers[key];
+    }
+  }
+}
+
+function markChatMessageFailed(messageId: string): void {
+  const store = useWorkoutStore.getState();
+  const target = store.chatMessages.find((m) => m.messageId === messageId);
+  if (target && target.status === 'pending') {
+    store.appendChatMessage({
+      ...target,
+      status: 'failed',
+    });
+  }
+}
+
+function scheduleFallbackTimeout(
+  scope: AiGenerationScope,
+  pendingMessageId?: string,
+): void {
+  clearFallbackTimeout(scope);
+  fallbackTimeoutTimers[scope] = setTimeout(() => {
+    delete fallbackTimeoutTimers[scope];
+    const current = useAiGenerationStore.getState()[scope];
+    if (!current?.active) return;
+
+    const msgId = pendingMessageId ?? current.pendingMessageId;
+    useAiGenerationStore.getState().finishTask(scope);
+    if (msgId) {
+      markChatMessageFailed(msgId);
+    }
+    toast.error('AI 응답 시간이 초과됐어요. 허브 연결을 확인하고 다시 시도해 주세요');
+  }, AI_FALLBACK_TIMEOUT_MS);
+}
+
 export function stopHubChatPolling(): void {
   activeChatPollGeneration += 1;
   if (activeChatPollTimer !== null) {
     clearInterval(activeChatPollTimer);
     activeChatPollTimer = null;
+  }
+}
+
+export function stopHubRunPolling(): void {
+  activeHubRunPollGeneration += 1;
+  if (activeHubRunPollTimer !== null) {
+    clearInterval(activeHubRunPollTimer);
+    activeHubRunPollTimer = null;
   }
 }
 
@@ -70,8 +133,31 @@ export function stopHubGeneratePolling(scope?: GeneratePollScope): void {
 
 export function stopAllHubPolling(): void {
   stopHubChatPolling();
+  stopHubRunPolling();
   stopHubGeneratePolling();
+  clearFallbackTimeout();
   useAiGenerationStore.getState().reset();
+}
+
+export function cancelAiGenerationTask(
+  scope: AiGenerationScope,
+  fallbackMessageId?: string,
+): void {
+  const current = useAiGenerationStore.getState()[scope];
+  clearFallbackTimeout(scope);
+  if (scope === 'workout' || scope === 'meal') {
+    stopHubGeneratePolling(scope);
+  } else {
+    stopHubChatPolling();
+    stopHubRunPolling();
+  }
+  const msgId = current?.pendingMessageId ?? fallbackMessageId;
+  if (msgId) {
+    markChatMessageFailed(msgId);
+    useAiGenerationStore.getState().finishTasksByMessageId(msgId);
+  }
+  useAiGenerationStore.getState().finishTask(scope);
+  toast('AI 생성 대기를 취소했어요');
 }
 
 function isNewerRevision(
@@ -122,6 +208,38 @@ function hasChatMessageCompleted(
   return userStatus === 'completed' || userStatus === 'failed';
 }
 
+function matchesTodayPlanTrigger(
+  trigger: string,
+  scope: GeneratePollScope,
+  dateISO: string,
+): boolean {
+  return (
+    trigger === `today_plans:${scope}:${dateISO}` ||
+    trigger === `today_plans:both:${dateISO}`
+  );
+}
+
+function isRunFromOrAfter(run: HubAiRunRecord, sinceMs: number): boolean {
+  const finishedMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
+  if (Number.isFinite(finishedMs)) {
+    return finishedMs >= sinceMs - 5_000;
+  }
+  const startedMs = Date.parse(run.startedAt);
+  if (Number.isFinite(startedMs)) {
+    return startedMs >= sinceMs - 5_000;
+  }
+  return true;
+}
+
+// Clear fallback timeout automatically whenever any task clears
+useAiGenerationStore.subscribe((state, prevState) => {
+  for (const scope of ['workout', 'meal', 'chat'] as const) {
+    if (prevState[scope]?.active && !state[scope]?.active) {
+      clearFallbackTimeout(scope);
+    }
+  }
+});
+
 // Automatically clear active AI generation states when remote Relay sync or
 // local store updates deliver the requested workout plan, meal timeline, or chat reply.
 useWorkoutStore.subscribe((state, prevState) => {
@@ -133,6 +251,7 @@ useWorkoutStore.subscribe((state, prevState) => {
     Object.keys(state.dailyWorkoutPlans).length === 0 &&
     Object.keys(state.dailyMealTimelines).length === 0;
   if (storeReset) {
+    clearFallbackTimeout();
     aiGen.reset();
     return;
   }
@@ -157,6 +276,7 @@ useWorkoutStore.subscribe((state, prevState) => {
         )
       : false;
     if (planUpdated || msgDone) {
+      clearFallbackTimeout('workout');
       aiGen.finishTask('workout');
     }
   }
@@ -178,6 +298,7 @@ useWorkoutStore.subscribe((state, prevState) => {
       ? hasChatMessageCompleted(state.chatMessages, aiGen.meal.pendingMessageId)
       : false;
     if (timelineUpdated || msgDone) {
+      clearFallbackTimeout('meal');
       aiGen.finishTask('meal');
     }
   }
@@ -186,10 +307,58 @@ useWorkoutStore.subscribe((state, prevState) => {
     if (
       hasChatMessageCompleted(state.chatMessages, aiGen.chat.pendingMessageId)
     ) {
+      clearFallbackTimeout('chat');
       aiGen.finishTask('chat');
     }
   }
 });
+
+function startHubActiveRunPolling(baseUrl: string, runId: string): void {
+  stopHubRunPolling();
+  const generation = activeHubRunPollGeneration;
+  let attempts = 0;
+
+  activeHubRunPollTimer = setInterval(() => {
+    if (generation !== activeHubRunPollGeneration) return;
+    attempts += 1;
+    if (attempts > AI_POLL_MAX_ATTEMPTS) {
+      stopHubRunPolling();
+      useAiGenerationStore.getState().syncFromHubActiveRun(null);
+      return;
+    }
+
+    void hubLocalClient
+      .getStatus(baseUrl)
+      .then((status) => {
+        if (generation !== activeHubRunPollGeneration) return;
+        useHubDetectionStore.getState().setCachedStatus(status);
+        useAiGenerationStore
+          .getState()
+          .syncFromHubActiveRun(status.activeAiRun);
+
+        const stillSameRun =
+          status.activeAiRun !== null &&
+          status.activeAiRun.status === 'running' &&
+          status.activeAiRun.id === runId;
+
+        if (!stillSameRun) {
+          stopHubRunPolling();
+          if (
+            status.lastAiRun?.id === runId &&
+            status.lastAiRun.status === 'failed'
+          ) {
+            toast.error(
+              status.lastAiRun.errorMessage || 'AI 코칭 실행에 실패했어요',
+            );
+          }
+          void syncLocalHubChatAndV3State(baseUrl).catch(() => {});
+        }
+      })
+      .catch(() => {
+        // Ignore transient poll errors
+      });
+  }, AI_POLL_INTERVAL_MS);
+}
 
 export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
   const status = await hubLocalClient.getStatus(baseUrl);
@@ -203,6 +372,11 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
   }
 
   const store = useWorkoutStore.getState();
+  const runStartedAtMs = Date.parse(run.startedAt);
+  const effectiveStartedAtMs = Number.isFinite(runStartedAtMs)
+    ? runStartedAtMs
+    : Date.now();
+
   if (run.trigger.startsWith('today_plans:')) {
     const [, rawScope, rawDate] = run.trigger.split(':');
     const dateISO = rawDate || getLocalTodayIso();
@@ -217,6 +391,7 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
         scope: 'workout',
         prevRev: prevWorkout?.revision ?? 0,
         prevTimestamp: prevWorkout?.generatedAt,
+        startedAtMs: effectiveStartedAtMs,
       });
     }
     if (
@@ -230,6 +405,7 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
         scope: 'meal',
         prevRev: prevMeal?.revision ?? 0,
         prevTimestamp: prevMeal?.updatedAt,
+        startedAtMs: effectiveStartedAtMs,
       });
     }
   } else if (run.trigger.startsWith('chat:') && activeChatPollTimer === null) {
@@ -237,6 +413,8 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
     if (msgId) {
       startHubReplyPolling(baseUrl, msgId);
     }
+  } else if (activeHubRunPollTimer === null) {
+    startHubActiveRunPolling(baseUrl, run.id);
   }
 }
 
@@ -332,7 +510,7 @@ export async function syncLocalHubChatAndV3State(
     }
   }
 
-  // Resume hub reply polling if a pending user message still awaits an assistant reply (e.g. after ChatPanel remount)
+  // Resume hub reply polling if a pending user message still awaits an assistant reply
   if (activeChatPollTimer === null) {
     const repliedUserIds = new Set<string>();
     for (const msg of chatRes.messages) {
@@ -368,13 +546,13 @@ function startHubReplyPolling(baseUrl: string, userMessageId: string): void {
   stopHubChatPolling();
   const generation = activeChatPollGeneration;
   let attempts = 0;
-  const maxAttempts = 45;
 
   activeChatPollTimer = setInterval(() => {
     if (generation !== activeChatPollGeneration) return;
     attempts += 1;
-    if (attempts > maxAttempts) {
+    if (attempts > AI_POLL_MAX_ATTEMPTS) {
       stopHubChatPolling();
+      markChatMessageFailed(userMessageId);
       const aiGen = useAiGenerationStore.getState();
       aiGen.finishTasksByMessageId(userMessageId);
       aiGen.finishTask('chat');
@@ -423,7 +601,7 @@ function startHubReplyPolling(baseUrl: string, userMessageId: string): void {
       .catch(() => {
         // Ignore transient poll errors
       });
-  }, 2_000);
+  }, AI_POLL_INTERVAL_MS);
 }
 
 function startHubGeneratePollingForScope(params: {
@@ -432,16 +610,16 @@ function startHubGeneratePollingForScope(params: {
   scope: GeneratePollScope;
   prevRev: number;
   prevTimestamp: string | undefined;
+  startedAtMs: number;
 }): void {
   stopHubGeneratePolling(params.scope);
   const generation = activeGeneratePollGenerations[params.scope];
   let attempts = 0;
-  const maxAttempts = 45; // up to 90s at 2s interval
 
   activeGeneratePollTimers[params.scope] = setInterval(() => {
     if (generation !== activeGeneratePollGenerations[params.scope]) return;
     attempts += 1;
-    if (attempts > maxAttempts) {
+    if (attempts > AI_POLL_MAX_ATTEMPTS) {
       stopHubGeneratePolling(params.scope);
       useAiGenerationStore.getState().finishTask(params.scope);
       toast.error(
@@ -452,45 +630,84 @@ function startHubGeneratePollingForScope(params: {
       return;
     }
 
-    void hubLocalClient
-      .getV3State(params.baseUrl, 50)
-      .then((v3State) => {
+    void Promise.all([
+      hubLocalClient.getV3State(params.baseUrl, 50),
+      hubLocalClient.getStatus(params.baseUrl).catch(() => null),
+    ])
+      .then(([v3State, status]) => {
         if (generation !== activeGeneratePollGenerations[params.scope]) return;
         const store = useWorkoutStore.getState();
 
         if (params.scope === 'workout') {
           const nextWorkout = v3State.dailyWorkoutPlans[params.dateISO];
           const ready =
-            Boolean(nextWorkout) &&
-            (nextWorkout!.revision > params.prevRev ||
+            nextWorkout !== undefined &&
+            (nextWorkout.revision > params.prevRev ||
               (params.prevTimestamp !== undefined &&
-                nextWorkout!.generatedAt > params.prevTimestamp));
+                nextWorkout.generatedAt > params.prevTimestamp));
           if (nextWorkout && ready) {
             store.upsertDailyWorkoutPlan(nextWorkout);
             stopHubGeneratePolling('workout');
             useAiGenerationStore.getState().finishTask('workout');
             toast.success('오늘의 맞춤 운동이 준비됐어요');
+            return;
           }
-          return;
+        } else {
+          const nextMeal = v3State.dailyMealTimelines[params.dateISO];
+          const ready =
+            nextMeal !== undefined &&
+            (nextMeal.revision > params.prevRev ||
+              (params.prevTimestamp !== undefined &&
+                nextMeal.updatedAt > params.prevTimestamp));
+          if (nextMeal && ready) {
+            store.upsertDailyMealTimeline(nextMeal);
+            stopHubGeneratePolling('meal');
+            useAiGenerationStore.getState().finishTask('meal');
+            toast.success('오늘의 식단 시간표가 준비됐어요');
+            return;
+          }
         }
 
-        const nextMeal = v3State.dailyMealTimelines[params.dateISO];
-        const ready =
-          Boolean(nextMeal) &&
-          (nextMeal!.revision > params.prevRev ||
-            (params.prevTimestamp !== undefined &&
-              nextMeal!.updatedAt > params.prevTimestamp));
-        if (nextMeal && ready) {
-          store.upsertDailyMealTimeline(nextMeal);
-          stopHubGeneratePolling('meal');
-          useAiGenerationStore.getState().finishTask('meal');
-          toast.success('오늘의 식단 시간표가 준비됐어요');
+        // Detect early Hub failure instead of waiting for full 190s timeout
+        if (status) {
+          useHubDetectionStore.getState().setCachedStatus(status);
+          const activeMatches =
+            status.activeAiRun !== null &&
+            status.activeAiRun.status === 'running' &&
+            matchesTodayPlanTrigger(
+              status.activeAiRun.trigger,
+              params.scope,
+              params.dateISO,
+            );
+          const failedRun =
+            !activeMatches &&
+            status.lastAiRun !== null &&
+            status.lastAiRun.status === 'failed' &&
+            matchesTodayPlanTrigger(
+              status.lastAiRun.trigger,
+              params.scope,
+              params.dateISO,
+            ) &&
+            isRunFromOrAfter(status.lastAiRun, params.startedAtMs)
+              ? status.lastAiRun
+              : null;
+
+          if (failedRun) {
+            stopHubGeneratePolling(params.scope);
+            useAiGenerationStore.getState().finishTask(params.scope);
+            toast.error(
+              failedRun.errorMessage ||
+                (params.scope === 'workout'
+                  ? '오늘 운동 생성에 실패했어요. 다시 시도해 주세요'
+                  : '식단 시간표 생성에 실패했어요. 다시 시도해 주세요'),
+            );
+          }
         }
       })
       .catch(() => {
         // Ignore transient poll errors
       });
-  }, 2_000);
+  }, AI_POLL_INTERVAL_MS);
 }
 
 export interface SendCoachChatParams {
@@ -592,6 +809,22 @@ export async function sendCoachChatMessage(
   useAiGenerationStore
     .getState()
     .attachPendingMessageId(linkedScopes, saved.messageId);
+
+  if (
+    hasChatMessageCompleted(
+      useWorkoutStore.getState().chatMessages,
+      saved.messageId,
+    )
+  ) {
+    for (const s of linkedScopes) {
+      useAiGenerationStore.getState().finishTask(s);
+    }
+  } else {
+    for (const s of linkedScopes) {
+      scheduleFallbackTimeout(s, saved.messageId);
+    }
+  }
+
   return saved;
 }
 
@@ -641,10 +874,7 @@ export async function requestGenerateTodayPlans(
       }
 
       const isAsyncAccepted = res.accepted === true || res.status === 'queued';
-      if (
-        (scope === 'workout' || scope === 'both') &&
-        !res.workoutPlan
-      ) {
+      if ((scope === 'workout' || scope === 'both') && !res.workoutPlan) {
         if (isAsyncAccepted) {
           startHubGeneratePollingForScope({
             baseUrl,
@@ -652,6 +882,7 @@ export async function requestGenerateTodayPlans(
             scope: 'workout',
             prevRev: prevWorkoutRev,
             prevTimestamp: prevWorkout?.generatedAt,
+            startedAtMs,
           });
         } else {
           useAiGenerationStore.getState().finishTask('workout');
@@ -666,6 +897,7 @@ export async function requestGenerateTodayPlans(
             scope: 'meal',
             prevRev: prevMealRev,
             prevTimestamp: prevMeal?.updatedAt,
+            startedAtMs,
           });
         } else {
           useAiGenerationStore.getState().finishTask('meal');
@@ -701,6 +933,21 @@ export async function requestGenerateTodayPlans(
     useAiGenerationStore
       .getState()
       .attachPendingMessageId(targetScopes, sent.messageId);
+
+    const alreadyCompleted = hasChatMessageCompleted(
+      useWorkoutStore.getState().chatMessages,
+      sent.messageId,
+    );
+    if (alreadyCompleted) {
+      for (const target of targetScopes) {
+        useAiGenerationStore.getState().finishTask(target);
+      }
+    } else if (!(detected && baseUrl)) {
+      for (const target of targetScopes) {
+        scheduleFallbackTimeout(target, sent.messageId);
+      }
+    }
+
     toast.success('AI 코치에게 생성을 요청했어요');
     return { ok: true, mode: 'chat_fallback' };
   }

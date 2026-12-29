@@ -12,6 +12,7 @@ import {
   within,
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toast } from 'sonner';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
 import { clearGitHubSyncConfig } from '../../../services/github-sync-storage';
@@ -22,7 +23,12 @@ import {
 import { relaySyncManager } from '../../../services/relay-sync-manager';
 import { useWorkoutStore } from '../../../store/workout-store';
 import {
+  AI_FALLBACK_TIMEOUT_MS,
+  AI_POLL_INTERVAL_MS,
+  AI_POLL_MAX_ATTEMPTS,
   ChatPanel,
+  requestGenerateTodayPlans,
+  sendCoachChatMessage,
   stopAllHubPolling,
   syncActiveAiRunFromHub,
   useAiGenerationStore,
@@ -370,5 +376,426 @@ describe('Immediate AI generation loading UI and progress state', () => {
       expect(main).toBeInTheDocument();
       expect(main?.className).toContain('lg:h-full');
     }
+  });
+
+  it('H1: tracks manual activeAiRun with hubRunId, polls status until finished, and clears immediately on syncFromHubActiveRun(null)', async () => {
+    const manualRun = {
+      id: 'run_manual_1',
+      trigger: 'manual',
+      provider: 'agy' as const,
+      status: 'running' as const,
+      startedAt: new Date(2026, 11, 29, 9, 59, 58).toISOString(),
+      finishedAt: null,
+      basedOnSeq: 1,
+      producedPlanRevision: null,
+      producedCoachRevision: null,
+      errorMessage: null,
+      summary: null,
+    };
+
+    // Direct store transition: running -> null clears hubRunId task immediately
+    useAiGenerationStore.getState().syncFromHubActiveRun(manualRun);
+    expect(useAiGenerationStore.getState().chat?.active).toBe(true);
+    expect(useAiGenerationStore.getState().chat?.hubRunId).toBe('run_manual_1');
+
+    useAiGenerationStore.getState().syncFromHubActiveRun(null);
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+
+    // Status polling via syncActiveAiRunFromHub clears when activeAiRun finishes
+    let stillRunning = true;
+    vi.spyOn(hubLocalClient, 'getStatus').mockImplementation(async () => ({
+      relayUrl: null,
+      relayConnected: false,
+      relayState: 'unconfigured',
+      relayAuthError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      lastPulledSeq: 0,
+      hubDeviceId: 'hub-1',
+      aiConfig: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+      activeAiRun: stillRunning ? manualRun : null,
+      lastAiRun: stillRunning
+        ? null
+        : { ...manualRun, status: 'succeeded', finishedAt: new Date().toISOString() },
+      pendingOutboundCount: 0,
+    }));
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 0,
+    });
+
+    await syncActiveAiRunFromHub('http://127.0.0.1:4318');
+    expect(useAiGenerationStore.getState().chat?.active).toBe(true);
+
+    stillRunning = false;
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS);
+      await Promise.resolve();
+    });
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+  });
+
+  it('H2: keeps meal/chat polling running after ChatPanel unmounts (mobile tab switch) and clears loading on reply arrival', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    let replyReady = false;
+    vi.spyOn(hubLocalClient, 'sendChatMessage').mockResolvedValue({
+      accepted: true,
+      status: 'pending',
+      message: {
+        messageId: 'hub_meal_msg_1',
+        role: 'user',
+        text: '남은 식단 재분배해줘',
+        createdAt: '2026-12-29T10:00:00.000Z',
+        status: 'pending',
+      },
+    });
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockImplementation(async () => ({
+      messages: replyReady
+        ? [
+            {
+              messageId: 'hub_meal_msg_1',
+              role: 'user',
+              text: '남은 식단 재분배해줘',
+              createdAt: '2026-12-29T10:00:00.000Z',
+              status: 'completed',
+            },
+            {
+              messageId: 'hub_meal_reply_1',
+              role: 'assistant',
+              text: '저녁 식단을 조정했어요.',
+              createdAt: '2026-12-29T10:00:04.000Z',
+              inReplyToMessageId: 'hub_meal_msg_1',
+            },
+          ]
+        : [
+            {
+              messageId: 'hub_meal_msg_1',
+              role: 'user',
+              text: '남은 식단 재분배해줘',
+              createdAt: '2026-12-29T10:00:00.000Z',
+              status: 'pending',
+            },
+          ],
+    }));
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+
+    const { unmount } = render(<ChatPanel variant="page" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await sendCoachChatMessage({
+      text: '남은 식단 재분배해줘',
+      dateISO: SAMPLE_DATE,
+      contextHint: 'meal_adjust:slot_1',
+    });
+    expect(useAiGenerationStore.getState().chat?.active).toBe(true);
+    expect(useAiGenerationStore.getState().meal?.active).toBe(true);
+
+    // Unmount ChatPanel (simulates switching mobile tab)
+    unmount();
+
+    // Reply arrives on next poll tick -> polling MUST still be active and clear both chat & meal tasks
+    replyReady = true;
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS);
+      await Promise.resolve();
+    });
+
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+  });
+
+  it('H3: marks pending user message as failed on chat poll timeout (190s) so ChatPanel clears loading and shows retry', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    vi.spyOn(hubLocalClient, 'sendChatMessage').mockResolvedValue({
+      accepted: true,
+      status: 'pending',
+      message: {
+        messageId: 'hub_timeout_msg',
+        role: 'user',
+        text: '응답 타임아웃 테스트',
+        createdAt: '2026-12-29T10:00:00.000Z',
+        status: 'pending',
+      },
+    });
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [
+        {
+          messageId: 'hub_timeout_msg',
+          role: 'user',
+          text: '응답 타임아웃 테스트',
+          createdAt: '2026-12-29T10:00:00.000Z',
+          status: 'pending',
+        },
+      ],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+
+    render(<ChatPanel variant="page" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.change(screen.getByLabelText('AI 코치 메시지 입력'), {
+      target: { value: '응답 타임아웃 테스트' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '메시지 전송' }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole('status')).toBeInTheDocument();
+
+    // Advance past full 190s (96 * 2s)
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS * (AI_POLL_MAX_ATTEMPTS + 1));
+      await Promise.resolve();
+    });
+
+    const storedMsg = useWorkoutStore
+      .getState()
+      .chatMessages.find((m) => m.messageId === 'hub_timeout_msg');
+    expect(storedMsg?.status).toBe('failed');
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '다시 보내기' }),
+    ).toBeInTheDocument();
+  });
+
+  it('M1: detects failed generate-today run on first poll tick immediately without waiting 190s', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    const toastErrorSpy = vi.spyOn(toast, 'error');
+    vi.spyOn(hubLocalClient, 'generateTodayPlans').mockResolvedValue({
+      accepted: true,
+      status: 'queued',
+      dateISO: SAMPLE_DATE,
+      scope: 'meal',
+    });
+    const v3Spy = vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+    vi.spyOn(hubLocalClient, 'getStatus').mockResolvedValue({
+      relayUrl: null,
+      relayConnected: false,
+      relayState: 'unconfigured',
+      relayAuthError: null,
+      lastSyncAt: null,
+      lastSyncError: null,
+      lastPulledSeq: 1,
+      hubDeviceId: 'hub-1',
+      aiConfig: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+      activeAiRun: null,
+      lastAiRun: {
+        id: 'run_meal_failed',
+        trigger: `today_plans:meal:${SAMPLE_DATE}`,
+        provider: 'agy',
+        status: 'failed',
+        startedAt: '2026-12-29T10:00:00.000Z',
+        finishedAt: '2026-12-29T10:00:01.000Z',
+        basedOnSeq: 1,
+        producedPlanRevision: null,
+        producedCoachRevision: null,
+        errorMessage: 'AI CLI 실행에 실패했어요',
+        summary: null,
+      },
+      pendingOutboundCount: 0,
+    });
+
+    await requestGenerateTodayPlans('meal', SAMPLE_DATE);
+    expect(useAiGenerationStore.getState().meal?.active).toBe(true);
+
+    // First poll tick at 2s detects failed run immediately
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS);
+      await Promise.resolve();
+    });
+
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+    expect(toastErrorSpy).toHaveBeenCalledWith('AI CLI 실행에 실패했어요');
+
+    const pollsAfterFailure = v3Spy.mock.calls.length;
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+      await Promise.resolve();
+    });
+    expect(v3Spy.mock.calls.length).toBe(pollsAfterFailure);
+  });
+
+  it('M2 & L1: supports Relay/offline timeout, cancel button, sync fallback completion, and blocks duplicate quick-prompt submit', async () => {
+    render(<App />);
+
+    // 1. Offline/Relay meal generation can be cancelled immediately via loading banner 취소 button
+    const mealSection = screen.getByRole('region', {
+      name: '오늘의 식단 시간표',
+    });
+    fireEvent.click(
+      within(mealSection).getByRole('button', {
+        name: 'AI와 식단 시간표 만들기',
+      }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Mobile navigates to Coach tab on chat fallback; ChatPanel shows status with 취소 button
+    const chatSection = screen.getByRole('region', { name: 'AI 코치 채팅' });
+    const chatStatus = within(chatSection).getByRole('status');
+    fireEvent.click(within(chatStatus).getByRole('button', { name: '취소' }));
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+
+    // 2. Offline/Relay safety timeout clears stuck loading automatically after 190s
+    await requestGenerateTodayPlans('workout', SAMPLE_DATE);
+    expect(useAiGenerationStore.getState().workout?.active).toBe(true);
+    await act(async () => {
+      vi.advanceTimersByTime(AI_FALLBACK_TIMEOUT_MS + 100);
+      await Promise.resolve();
+    });
+    expect(useAiGenerationStore.getState().workout).toBeNull();
+
+    // 3. Sync completion check in chat fallback: if hubLocalClient.generateTodayPlans fails
+    // and hubLocalClient.sendChatMessage returns an immediate assistantMessage, task clears immediately
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    vi.spyOn(hubLocalClient, 'generateTodayPlans').mockRejectedValue(
+      new Error('temporary'),
+    );
+    vi.spyOn(hubLocalClient, 'sendChatMessage').mockResolvedValue({
+      ok: true,
+      message: {
+        messageId: 'sync_msg_1',
+        role: 'user',
+        text: 'prompt',
+        createdAt: '2026-12-29T10:05:00.000Z',
+        status: 'completed',
+      },
+      assistantMessage: {
+        messageId: 'sync_reply_1',
+        role: 'assistant',
+        text: '바로 완료했어요.',
+        createdAt: '2026-12-29T10:05:01.000Z',
+        inReplyToMessageId: 'sync_msg_1',
+      },
+    });
+    await requestGenerateTodayPlans('meal', SAMPLE_DATE);
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+
+    // 4. L1: TodayView quick prompt prevents duplicate concurrent submissions
+    const nav = screen.getByRole('navigation', { name: '주요 메뉴' });
+    fireEvent.click(within(nav).getByRole('button', { name: '오늘' }));
+
+    let resolveSend!: (val: {
+      ok: boolean;
+      message: {
+        messageId: string;
+        role: 'user';
+        text: string;
+        createdAt: string;
+        status: 'completed';
+      };
+      assistantMessage: {
+        messageId: string;
+        role: 'assistant';
+        text: string;
+        createdAt: string;
+        inReplyToMessageId: string;
+      };
+    }) => void;
+    const sendSpy = vi
+      .spyOn(hubLocalClient, 'sendChatMessage')
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSend = resolve;
+          }),
+      );
+
+    const quickInput = screen.getByLabelText('빠른 AI 코치 입력');
+    fireEvent.change(quickInput, { target: { value: '오늘 점심 바꿔줘' } });
+    const form = quickInput.closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    resolveSend({
+      ok: true,
+      message: {
+        messageId: 'quick_1',
+        role: 'user',
+        text: '오늘 점심 바꿔줘',
+        createdAt: '2026-12-29T10:06:00.000Z',
+        status: 'completed',
+      },
+      assistantMessage: {
+        messageId: 'quick_reply_1',
+        role: 'assistant',
+        text: '점심 메뉴를 변경했어요.',
+        createdAt: '2026-12-29T10:06:01.000Z',
+        inReplyToMessageId: 'quick_1',
+      },
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
   });
 });

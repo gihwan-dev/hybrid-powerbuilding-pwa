@@ -11,6 +11,7 @@ export interface AiGenerationTask {
   dateISO?: string;
   pendingMessageId?: string;
   contextHint?: string;
+  hubRunId?: string;
 }
 
 export interface StartAiTaskOptions {
@@ -18,6 +19,7 @@ export interface StartAiTaskOptions {
   dateISO?: string;
   pendingMessageId?: string;
   contextHint?: string;
+  hubRunId?: string;
 }
 
 export interface AiGenerationStoreState {
@@ -45,6 +47,8 @@ export const DEFAULT_AI_TASK_MESSAGES: Record<AiGenerationScope, string> = {
   chat: 'AI 코치가 계획을 구성하고 있어요',
 };
 
+const ALL_SCOPES: readonly AiGenerationScope[] = ['workout', 'meal', 'chat'];
+
 export const useAiGenerationStore = create<AiGenerationStoreState>()((set) => ({
   workout: null,
   meal: null,
@@ -61,6 +65,7 @@ export const useAiGenerationStore = create<AiGenerationStoreState>()((set) => ({
           ? { pendingMessageId: options.pendingMessageId }
           : {}),
         ...(options?.contextHint ? { contextHint: options.contextHint } : {}),
+        ...(options?.hubRunId ? { hubRunId: options.hubRunId } : {}),
       },
     }),
 
@@ -88,7 +93,7 @@ export const useAiGenerationStore = create<AiGenerationStoreState>()((set) => ({
       const patch: Partial<Record<AiGenerationScope, AiGenerationTask | null>> =
         {};
       let changed = false;
-      for (const scope of ['workout', 'meal', 'chat'] as const) {
+      for (const scope of ALL_SCOPES) {
         if (state[scope]?.pendingMessageId === messageId) {
           patch[scope] = null;
           changed = true;
@@ -99,59 +104,91 @@ export const useAiGenerationStore = create<AiGenerationStoreState>()((set) => ({
 
   syncFromHubActiveRun: (run) =>
     set((state) => {
+      const patch: Partial<Record<AiGenerationScope, AiGenerationTask | null>> =
+        {};
+      let changed = false;
+
       if (!run || run.status !== 'running') {
-        return state;
+        for (const scope of ALL_SCOPES) {
+          if (state[scope]?.hubRunId) {
+            patch[scope] = null;
+            changed = true;
+          }
+        }
+        return changed ? patch : state;
+      }
+
+      // Clear any hub-run-tracked tasks whose run ID no longer matches the active run
+      const effective: Record<AiGenerationScope, AiGenerationTask | null> = {
+        workout: state.workout,
+        meal: state.meal,
+        chat: state.chat,
+      };
+      for (const scope of ALL_SCOPES) {
+        const current = effective[scope];
+        if (current?.hubRunId && current.hubRunId !== run.id) {
+          effective[scope] = null;
+          patch[scope] = null;
+          changed = true;
+        }
       }
 
       const parsedStart = Date.parse(run.startedAt);
       const startedAtMs = Number.isFinite(parsedStart)
         ? parsedStart
         : Date.now();
-      const patch: Partial<Record<AiGenerationScope, AiGenerationTask>> = {};
 
       if (run.trigger.startsWith('today_plans:')) {
         const [, rawScope, rawDate] = run.trigger.split(':');
         if (
           (rawScope === 'workout' || rawScope === 'both') &&
-          !state.workout?.active
+          !effective.workout?.active
         ) {
           patch.workout = {
             active: true,
             startedAtMs,
             message: DEFAULT_AI_TASK_MESSAGES.workout,
+            hubRunId: run.id,
             ...(rawDate ? { dateISO: rawDate } : {}),
           };
+          changed = true;
         }
         if (
           (rawScope === 'meal' || rawScope === 'both') &&
-          !state.meal?.active
+          !effective.meal?.active
         ) {
           patch.meal = {
             active: true,
             startedAtMs,
             message: DEFAULT_AI_TASK_MESSAGES.meal,
+            hubRunId: run.id,
             ...(rawDate ? { dateISO: rawDate } : {}),
           };
+          changed = true;
         }
       } else if (run.trigger.startsWith('chat:')) {
         const msgId = run.trigger.slice('chat:'.length).trim() || undefined;
-        if (!state.chat?.active) {
+        if (!effective.chat?.active) {
           patch.chat = {
             active: true,
             startedAtMs,
             message: DEFAULT_AI_TASK_MESSAGES.chat,
+            hubRunId: run.id,
             ...(msgId ? { pendingMessageId: msgId } : {}),
           };
+          changed = true;
         }
-      } else if (!state.chat?.active) {
+      } else if (!effective.chat?.active) {
         patch.chat = {
           active: true,
           startedAtMs,
           message: 'AI 코치가 최신 기록을 분석하고 있어요',
+          hubRunId: run.id,
         };
+        changed = true;
       }
 
-      return Object.keys(patch).length > 0 ? patch : state;
+      return changed ? patch : state;
     }),
 
   reset: () => set({ workout: null, meal: null, chat: null }),

@@ -344,7 +344,7 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     });
     expect(pollCount).toBe(pollsAfterFail);
 
-    // Verify unmount stops active polling
+    // Verify app-level stopAllHubPolling stops active chat polling cleanly
     shouldFail = false;
     fireEvent.change(screen.getByLabelText('AI 코치 메시지 입력'), {
       target: { value: '오늘 루틴 추천' },
@@ -353,13 +353,14 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     await act(async () => {
       await Promise.resolve();
     });
-    const pollsBeforeUnmount = pollCount;
+    const pollsBeforeStop = pollCount;
     unmount();
+    stopAllHubPolling();
     await act(async () => {
       vi.advanceTimersByTime(6_000);
       await Promise.resolve();
     });
-    expect(pollCount).toBe(pollsBeforeUnmount);
+    expect(pollCount).toBe(pollsBeforeStop);
 
     // Verify 202 Accepted on generate-today polls /api/v3/state and applies plan
     vi.spyOn(hubLocalClient, 'generateTodayPlans').mockImplementation(

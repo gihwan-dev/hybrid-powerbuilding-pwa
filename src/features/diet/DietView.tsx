@@ -21,6 +21,7 @@ import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import {
+  cancelAiGenerationTask,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
   useAiGenerationStore,
@@ -361,15 +362,24 @@ export function DietView({
               aria-live="polite"
               className="shrink-0 space-y-2.5 rounded-[20px] bg-[#E8F3FF] p-4"
             >
-              <div className="flex items-center gap-2 text-[14px] font-bold text-[#0064FF]">
-                <Loader2
-                  className="h-4 w-4 shrink-0 animate-spin"
-                  aria-hidden="true"
-                />
-                <span className="tabular-nums">
-                  {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
-                  {mealElapsed}초)
-                </span>
+              <div className="flex items-center justify-between gap-2 text-[14px] font-bold text-[#0064FF]">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Loader2
+                    className="h-4 w-4 shrink-0 animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate tabular-nums">
+                    {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                    {mealElapsed}초)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => cancelAiGenerationTask('meal')}
+                  className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                >
+                  취소
+                </button>
               </div>
               <div aria-hidden="true" className="space-y-2">
                 <div className="h-3.5 w-3/4 animate-pulse rounded-full bg-[#0064FF]/15" />

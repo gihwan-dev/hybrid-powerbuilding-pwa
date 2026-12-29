@@ -1025,7 +1025,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         </OverlayScrollArea>
 
         {/* Right column: Personal AI Config + Recent AI Run History */}
-        <div className="space-y-4 lg:col-span-6 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-4 lg:space-y-0">
+        <OverlayScrollArea
+          orientation="vertical"
+          className="lg:col-span-6 lg:h-full lg:min-h-0"
+          contentClassName="flex flex-col gap-4 lg:min-h-full"
+        >
           {/* 4. 개인 AI 코치 실행기 카드 */}
           <section
             aria-label="개인 AI 코치 실행기"
@@ -1212,7 +1216,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
             ) : (
               <OverlayScrollArea
                 orientation="vertical"
-                className="lg:min-h-0 lg:flex-1"
+                className="lg:min-h-[180px] lg:flex-1"
               >
                 <ul className="space-y-2.5">
                   {aiRuns.map((run) => {
@@ -1261,7 +1265,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
               </OverlayScrollArea>
             )}
           </section>
-        </div>
+        </OverlayScrollArea>
       </div>
     </main>
   );
