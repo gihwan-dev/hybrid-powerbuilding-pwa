@@ -42,7 +42,7 @@ export function Toast() {
       role="status"
       aria-live="polite"
       aria-atomic="true"
-      className="pointer-events-none fixed inset-x-0 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-50 flex justify-center px-4 pb-safe"
+      className="pointer-events-none fixed inset-x-0 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-[70] flex justify-center px-4 pb-safe"
     >
       {message ? (
         <div className="pointer-events-auto inline-flex max-w-md items-center gap-2 rounded-full bg-[#191F28] px-4 py-3 text-[14px] font-semibold text-white shadow-[0_6px_20px_rgba(15,23,42,0.18)]">

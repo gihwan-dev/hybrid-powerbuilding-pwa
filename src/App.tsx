@@ -9,9 +9,10 @@ import {
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import {
   AppToaster,
+  DesktopSidebarResizeHandle,
   OverlayScrollArea,
   Toast,
   triggerHapticLight,
@@ -36,6 +37,10 @@ import {
   type CompletedDynamicWorkoutResult,
   type DynamicWorkoutDraft,
 } from './features/workout';
+import {
+  DESKTOP_CHAT_SIDEBAR_CSS_VAR,
+  useDesktopChatSidebarWidth,
+} from './hooks/useDesktopChatSidebarWidth';
 import { useIsDesktop } from './hooks/useIsDesktop';
 import { useOtaAutoUpdate } from './hooks/useOtaAutoUpdate';
 import { useRelayAutoSync } from './hooks/useRelayAutoSync';
@@ -116,6 +121,7 @@ export default function App() {
     useState<BeforeInstallPromptEvent | null>(null);
 
   const isDesktop = useIsDesktop();
+  const chatSidebar = useDesktopChatSidebarWidth({ enabled: isDesktop });
   const shouldReduceMotion = useReducedMotion();
   const hubDetected = useHubDetectionStore((s) => s.detected);
   const hubRelayState = useHubDetectionStore((s) => s.relayState);
@@ -302,7 +308,29 @@ export default function App() {
     Boolean(activeWorkoutDraft) && isWorkoutOverlayOpen;
   const isOverlayActive =
     isWorkoutSessionVisible || Boolean(completedWorkoutResult);
-  const isBackgroundInert = isSettingsOpen || isOverlayActive;
+  const isBackgroundInert =
+    isSettingsOpen || isDesktopConsultOpen || isOverlayActive;
+  const isRightSidebarInert =
+    isSettingsOpen ||
+    isDesktopConsultOpen ||
+    Boolean(completedWorkoutResult);
+  const handleSidebarResizeStart = useCallback(() => {
+    chatSidebar.setIsResizing(true);
+  }, [chatSidebar.setIsResizing]);
+  const handleSidebarResizeEnd = useCallback(
+    (finalWidth: number, didMove: boolean) => {
+      chatSidebar.setIsResizing(false);
+      if (didMove) {
+        chatSidebar.commitWidth(finalWidth);
+      }
+    },
+    [chatSidebar.commitWidth, chatSidebar.setIsResizing],
+  );
+  const desktopSidebarRootStyle: CSSProperties | undefined = isDesktop
+    ? ({
+        [DESKTOP_CHAT_SIDEBAR_CSS_VAR]: `${chatSidebar.width}px`,
+      } as CSSProperties)
+    : undefined;
   const effectiveDesktopTab: DesktopTab =
     activeTab === 'coach' ? 'today' : (activeTab as DesktopTab);
   const effectiveMobileTab: MobileTab =
@@ -400,7 +428,10 @@ export default function App() {
   };
 
   return (
-    <div className="h-dvh overflow-hidden bg-[#F2F4F6] text-[#191F28]">
+    <div
+      style={desktopSidebarRootStyle}
+      className="h-dvh overflow-hidden bg-[#F2F4F6] text-[#191F28]"
+    >
       {isDesktop ? (
         <div className="flex h-dvh w-full overflow-hidden">
           <div
@@ -515,7 +546,7 @@ export default function App() {
             </aside>
 
             {/* 2. Center Main Column */}
-            <div className="flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
+            <div className="@container flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
               <OtaUpdateBanner />
               {renderResumeWorkoutBanner()}
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -524,14 +555,38 @@ export default function App() {
             </div>
           </div>
 
-          {/* 3. Right Persistent AI Coach Chat Panel (380px) */}
+          {/* 3. Desktop Chat Sidebar Resize Handle */}
+          <div
+            inert={isRightSidebarInert || undefined}
+            aria-hidden={isRightSidebarInert || undefined}
+            className={`relative h-dvh w-0 shrink-0 ${
+              isWorkoutSessionVisible && !isRightSidebarInert
+                ? 'z-[51]'
+                : 'z-30'
+            }`}
+          >
+            <DesktopSidebarResizeHandle
+              width={chatSidebar.width}
+              minWidth={chatSidebar.minWidth}
+              maxWidth={chatSidebar.maxWidth}
+              defaultWidth={chatSidebar.defaultWidth}
+              isResizing={chatSidebar.isResizing}
+              onResizeStart={handleSidebarResizeStart}
+              onResizePreview={chatSidebar.setPreviewWidth}
+              onResizeEnd={handleSidebarResizeEnd}
+              onAdjustBy={chatSidebar.adjustWidthBy}
+              onReset={chatSidebar.resetWidth}
+              disabled={isRightSidebarInert}
+            />
+          </div>
+
+          {/* 4. Right Persistent AI Coach Chat Panel (Resizable, default 380px) */}
           <aside
             aria-label="우측 AI 코치 채팅 패널"
-            inert={isSettingsOpen || Boolean(completedWorkoutResult) || undefined}
-            aria-hidden={
-              isSettingsOpen || Boolean(completedWorkoutResult) || undefined
-            }
-            className="h-dvh w-[380px] shrink-0 overflow-hidden bg-white shadow-[-1px_0_0_#E5E8EB]"
+            inert={isRightSidebarInert || undefined}
+            aria-hidden={isRightSidebarInert || undefined}
+            style={{ width: `${chatSidebar.width}px` }}
+            className="h-dvh shrink-0 overflow-hidden bg-white shadow-[-1px_0_0_#E5E8EB]"
           >
             <ChatPanel
               variant="sidebar"

@@ -807,7 +807,7 @@ export function ProposalCard({
                     <span className="shrink-0 whitespace-nowrap font-semibold text-[#6B7684] tabular-nums">
                       {slot.timeHHMM} {slot.label}
                     </span>
-                    <span className="text-right font-semibold text-[#191F28] tabular-nums">
+                    <span className="min-w-0 break-words text-right font-semibold text-[#191F28] tabular-nums">
                       {itemsText}
                       {slot.status !== 'skipped' && slotKcal > 0
                         ? ` (${slotKcal} kcal)`
@@ -825,7 +825,7 @@ export function ProposalCard({
         const { profile } = proposal;
         return (
           <>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3FF] px-2.5 py-1 text-[11px] font-bold text-[#0064FF]">
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>맞춤 식단 목표</span>
@@ -866,7 +866,7 @@ export function ProposalCard({
         const meta = CYCLE_PHASE_META[cycle.recommendedPhase];
         return (
           <>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3FF] px-2.5 py-1 text-[11px] font-bold text-[#0064FF]">
                 <Compass className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>사이클 방향 제안</span>
@@ -891,7 +891,7 @@ export function ProposalCard({
         const { schema } = proposal;
         return (
           <>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3FF] px-2.5 py-1 text-[11px] font-bold text-[#0064FF]">
                 <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>커스텀 입력 폼 제안</span>
@@ -926,7 +926,7 @@ export function ProposalCard({
         const { surface } = proposal;
         return (
           <>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3FF] px-2.5 py-1 text-[11px] font-bold text-[#0064FF]">
                 <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>화면 커스터마이징 제안</span>

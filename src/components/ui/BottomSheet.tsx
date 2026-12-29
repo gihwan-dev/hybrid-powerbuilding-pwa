@@ -101,12 +101,12 @@ export function BottomSheet({
       }}
     >
       <Drawer.Portal>
-        <Drawer.Overlay className="fixed inset-0 z-50 bg-[#191F28]/45 backdrop-blur-[1px]" />
+        <Drawer.Overlay className="fixed inset-0 z-[60] bg-[#191F28]/45 backdrop-blur-[1px]" />
         <Drawer.Content
           onEscapeKeyDown={(event) => {
             event.preventDefault();
           }}
-          className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[88dvh] w-full max-w-lg flex-col rounded-t-[28px] bg-white px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] text-[#191F28] shadow-[0_-12px_36px_rgba(25,31,40,0.14)] focus:outline-none"
+          className="fixed inset-x-0 bottom-0 z-[60] mx-auto flex max-h-[88dvh] w-full max-w-lg flex-col rounded-t-[28px] bg-white px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] text-[#191F28] shadow-[0_-12px_36px_rgba(25,31,40,0.14)] focus:outline-none"
         >
           <div className="mx-auto mb-3 flex shrink-0 justify-center">
             <Drawer.Handle

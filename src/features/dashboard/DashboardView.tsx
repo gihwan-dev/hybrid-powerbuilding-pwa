@@ -223,14 +223,14 @@ export function DashboardView({
       <OverlayScrollArea
         orientation="vertical"
         className="lg:min-h-0 lg:flex-1"
-        contentClassName="flex flex-col gap-4 lg:min-h-full xl:h-full"
+        contentClassName="flex flex-col gap-4 lg:min-h-full @[640px]:h-full"
       >
-        <div className="space-y-4 xl:grid xl:min-h-0 xl:flex-1 xl:grid-cols-12 xl:gap-5 xl:space-y-0">
+        <div className="space-y-4 @[640px]:grid @[640px]:min-h-0 @[640px]:flex-1 @[640px]:grid-cols-12 @[640px]:gap-5 @[640px]:space-y-0">
           {/* Left column: Cycle + Body KPIs */}
           <OverlayScrollArea
             orientation="vertical"
-            className="xl:col-span-5 xl:h-full xl:min-h-0"
-            contentClassName="flex flex-col gap-4 xl:min-h-full"
+            className="@[640px]:col-span-5 @[640px]:h-full @[640px]:min-h-0"
+            contentClassName="flex flex-col gap-4 @[640px]:min-h-full"
           >
           {/* Card 1: 현재 사이클 방향 */}
           <section
@@ -285,13 +285,13 @@ export function DashboardView({
           {/* Card 2: 신체 핵심 지표 2x2 그리드 */}
           <section
             aria-label="신체 핵심 지표"
-            className="flex flex-col space-y-3.5 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:min-h-0 xl:flex-1"
+            className="flex flex-col space-y-3.5 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] @[640px]:min-h-0 @[640px]:flex-1"
           >
             <h2 className="shrink-0 text-[17px] font-bold text-[#191F28]">
               신체 핵심 지표
             </h2>
 
-            <div className="grid grid-cols-2 gap-2.5 xl:flex-1">
+            <div className="grid grid-cols-2 gap-2.5 @[640px]:flex-1">
               {/* 1. 7일 평균 체중 */}
               <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
                 <span className="text-[12px] font-semibold text-[#6B7684]">
@@ -381,13 +381,13 @@ export function DashboardView({
           {/* Right column: Trend Chart + A2UI Widgets + Deep Analytics */}
           <OverlayScrollArea
             orientation="vertical"
-            className="xl:col-span-7 xl:h-full xl:min-h-0"
-            contentClassName="flex flex-col gap-4 xl:min-h-full"
+            className="@[640px]:col-span-7 @[640px]:h-full @[640px]:min-h-0"
+            contentClassName="flex flex-col gap-4 @[640px]:min-h-full"
           >
             {/* Card 3: 최근 체중 및 칼로리 준수 추세 */}
             <section
               aria-label="최근 체중 및 칼로리 준수 추세"
-              className="flex flex-col justify-between space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:flex-1"
+              className="flex flex-col justify-between space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] @[640px]:flex-1"
             >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[17px] font-bold text-[#191F28]">

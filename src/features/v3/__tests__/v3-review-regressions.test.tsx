@@ -1079,7 +1079,7 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     ).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('R3-H1 & R3-M1: offsets desktop workout bottom bar from right ChatPanel (lg:right-[380px]) and defaults omitted suggestedWeightKg to 0', () => {
+  it('R3-H1 & R3-M1: offsets desktop workout bottom bar from right ChatPanel via CSS var and defaults omitted suggestedWeightKg to 0', () => {
     const safetyStrippedPlan: DailyWorkoutPlan = {
       ...SAMPLE_PLAN,
       exercises: [
@@ -1103,7 +1103,17 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
 
     const session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
     const bottomBar = within(session).getByLabelText('운동 하단 액션 바');
-    expect(bottomBar.className).toContain('lg:right-[380px]');
+    expect(session.className).toContain(
+      'lg:right-[var(--liftlog-chat-sidebar-width,380px)]',
+    );
+    expect(bottomBar.className).toContain(
+      'lg:right-[var(--liftlog-chat-sidebar-width,380px)]',
+    );
+    expect(
+      document.documentElement.style.getPropertyValue(
+        '--liftlog-chat-sidebar-width',
+      ),
+    ).toBe('380px');
 
     const weightInput = within(session).getByLabelText('푸시업 1세트 무게');
     expect(weightInput).toHaveValue(0);
