@@ -16,6 +16,7 @@ import {
   DYNAMIC_FORM_MAX_FIELDS,
   DYNAMIC_FORM_SCHEMA_ID_REGEX,
   ISO_DATE_PATTERN,
+  ISO_TIMESTAMP_PATTERN,
   TIME_HHMM_REGEX,
   findPrototypePollutionPaths,
   findSecretIssuesInPayload,
@@ -67,6 +68,11 @@ export type HubChatAiOutput = z.infer<typeof HubChatAiOutputSchema>;
 const ISO_DATE_JSON_SCHEMA: JsonSchemaObject = {
   type: 'string',
   pattern: ISO_DATE_PATTERN.source,
+};
+
+const ISO_TIMESTAMP_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'string',
+  pattern: ISO_TIMESTAMP_PATTERN.source,
 };
 
 const TIME_HHMM_JSON_SCHEMA: JsonSchemaObject = {
@@ -133,7 +139,7 @@ const DAILY_WORKOUT_PLAN_JSON_SCHEMA: JsonSchemaObject = {
       items: { type: 'string', minLength: 1, maxLength: 64 },
     },
     generatedBy: { type: 'string', enum: ['ai', 'user'] },
-    generatedAt: { type: 'string', minLength: 1 },
+    generatedAt: ISO_TIMESTAMP_JSON_SCHEMA,
     reason: { type: 'string', minLength: 1, maxLength: 400 },
     exercises: {
       type: 'array',
@@ -204,7 +210,7 @@ const DAILY_MEAL_TIMELINE_JSON_SCHEMA: JsonSchemaObject = {
       maxItems: 12,
       items: MEAL_SLOT_JSON_SCHEMA,
     },
-    updatedAt: { type: 'string', minLength: 1 },
+    updatedAt: ISO_TIMESTAMP_JSON_SCHEMA,
     reason: { type: 'string', maxLength: 400 },
   },
 };
@@ -245,7 +251,7 @@ const DIET_PROFILE_JSON_SCHEMA: JsonSchemaObject = {
       items: TIME_HHMM_JSON_SCHEMA,
     },
     notes: { type: 'string', maxLength: 600 },
-    updatedAt: { type: 'string', minLength: 1 },
+    updatedAt: ISO_TIMESTAMP_JSON_SCHEMA,
   },
 };
 
@@ -317,8 +323,8 @@ const DYNAMIC_FORM_SCHEMA_DEF_JSON_SCHEMA: JsonSchemaObject = {
     description: { type: 'string', maxLength: 400 },
     targetSurfaceId: { type: 'string', enum: [...A2UI_SURFACE_IDS] },
     createdBy: { type: 'string', enum: [...A2UI_CREATED_BY] },
-    createdAt: { type: 'string', minLength: 1 },
-    updatedAt: { type: 'string', minLength: 1 },
+    createdAt: ISO_TIMESTAMP_JSON_SCHEMA,
+    updatedAt: ISO_TIMESTAMP_JSON_SCHEMA,
     archived: { type: 'boolean' },
     fields: {
       type: 'array',
@@ -366,7 +372,7 @@ const A2UI_SURFACE_JSON_SCHEMA: JsonSchemaObject = {
     revision: { type: 'integer', minimum: 1 },
     title: { type: 'string', minLength: 1, maxLength: 120 },
     createdBy: { type: 'string', enum: [...A2UI_CREATED_BY] },
-    updatedAt: { type: 'string', minLength: 1 },
+    updatedAt: ISO_TIMESTAMP_JSON_SCHEMA,
     schemaId: { type: 'string', pattern: DYNAMIC_FORM_SCHEMA_ID_REGEX.source },
     nodes: {
       type: 'array',

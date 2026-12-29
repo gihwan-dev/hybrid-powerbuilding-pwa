@@ -15,12 +15,12 @@ export const PAIR_TTL_MAX_SECONDS = 600;
 export const PAIR_TTL_DEFAULT_SECONDS = 300;
 export const WS_TICKET_TTL_SECONDS = 30;
 
-const ISO_TIMESTAMP_REGEX =
+export const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export const IsoTimestampSchema = z
   .string()
-  .regex(ISO_TIMESTAMP_REGEX, 'Expected ISO-8601 timestamp')
+  .regex(ISO_TIMESTAMP_PATTERN, 'Expected ISO-8601 timestamp')
   .refine(
     (value) => Number.isFinite(Date.parse(value)),
     'Expected valid ISO-8601 timestamp',

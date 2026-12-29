@@ -35,6 +35,7 @@ export {
   PAIR_TTL_MAX_SECONDS,
   PAIR_TTL_DEFAULT_SECONDS,
   WS_TICKET_TTL_SECONDS,
+  ISO_TIMESTAMP_PATTERN,
   IsoTimestampSchema,
   PairingCodeSchema,
   normalizePairingCode,

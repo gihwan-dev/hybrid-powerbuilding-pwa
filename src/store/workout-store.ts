@@ -3056,11 +3056,11 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             finalValues = validation.values;
           }
 
-          const nextRecord: DynamicRecord = {
+          const nextRecord: DynamicRecord = cloneDeep({
             ...parsed.data,
             recordId: parsed.data.recordId ?? createSessionId('dyn'),
             values: finalValues,
-          };
+          });
           savedRecord = nextRecord;
 
           const exists = state.dynamicRecords.some(
@@ -3078,7 +3078,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           };
         });
 
-        return savedRecord;
+        return savedRecord ? cloneDeep(savedRecord) : null;
       },
 
       upsertDailyWorkoutPlan: (plan) => {

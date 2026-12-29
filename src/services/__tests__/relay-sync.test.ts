@@ -8,6 +8,10 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorkoutStore, STORAGE_KEY } from '../../store/workout-store';
 import {
+  createHubLocalClient,
+  SYNC_HUB_AI_TIMEOUT_MS,
+} from '../hub-local-client';
+import {
   createRelaySyncClient,
   RelaySyncError,
   WS_CLOSE_CODE_REVOKED,
@@ -1696,13 +1700,22 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
         },
       ],
     });
-    store.getState().saveDynamicRecord({
+    const savedMorningRecord = store.getState().saveDynamicRecord({
       schemaId: 'shoulder_pain',
       schemaVersion: 1,
       dateISO: '2026-12-29',
       recordedAt: '2026-12-29T09:05:00.000Z',
-      values: { shoulderPainNrs: 4 },
+      values: { shoulderPainNrs: 7 },
     });
+    const savedAfternoonRecord = store.getState().saveDynamicRecord({
+      schemaId: 'shoulder_pain',
+      schemaVersion: 1,
+      dateISO: '2026-12-29',
+      recordedAt: '2026-12-29T18:05:00.000Z',
+      values: { shoulderPainNrs: 2 },
+    });
+    expect(savedMorningRecord?.recordId).toBeDefined();
+    expect(savedAfternoonRecord?.recordId).toBeDefined();
 
     const pushPass = await manager.syncNow();
     expect(pushPass.ok).toBe(true);
@@ -1716,10 +1729,38 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
     expect(pushedTypes.has('dynamic_form_schema')).toBe(true);
     expect(pushedTypes.has('dynamic_record')).toBe(true);
 
-    const pushedDynRec = pushedEvents.find(
+    const pushedDynRecs = pushedEvents.filter(
       (ev) => ev.entityType === 'dynamic_record',
     );
-    expect(pushedDynRec?.entityKey).toBe('shoulder_pain:2026-12-29');
+    expect(pushedDynRecs).toHaveLength(2);
+    const pushedDynKeys = pushedDynRecs.map((ev) => ev.entityKey);
+    expect(pushedDynKeys).toContain(savedMorningRecord!.recordId);
+    expect(pushedDynKeys).toContain(savedAfternoonRecord!.recordId);
+
+    // Pull both same-day dynamic_records into a second fresh device and verify neither overwrites the other
+    const secondStorage = createMemoryStorage();
+    const secondStore = createWorkoutStore(secondStorage);
+    secondStore.getState().resetToLiveCleanState();
+    const secondManager = createRelaySyncManager({
+      store: secondStore,
+      storage: secondStorage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      nowMs: () => currentMs,
+      onUiPatch: () => {},
+    });
+    const secondPair = await secondManager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'V3SYNC',
+    });
+    expect(secondPair.ok).toBe(true);
+    expect(secondStore.getState().dynamicRecords).toHaveLength(2);
+    const pulledScores = secondStore
+      .getState()
+      .dynamicRecords.map((rec) => rec.values.shoulderPainNrs)
+      .sort((a, b) => Number(a) - Number(b));
+    expect(pulledScores).toEqual([2, 7]);
+    secondManager.disconnect();
 
     // 2. Hub replies to chat_message + pushes updated A2UI surface rev 2 -> WS events_available pulls automatically
     serverEvents.push(
@@ -1874,5 +1915,67 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
     expect(manager.captureLocalChanges()).toHaveLength(0);
 
     manager.disconnect();
+  });
+
+  it('uses extended 185s timeout in hubLocalClient for synchronous sendChatMessage and generateTodayPlans calls', async () => {
+    const observedDelays: number[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: TimerHandler,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof delay === 'number') {
+        observedDelays.push(delay);
+      }
+      return originalSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout);
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/chat/send')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            message: {
+              messageId: 'msg_1',
+              role: 'user',
+              text: '안녕',
+              createdAt: '2026-12-29T12:00:00.000Z',
+              status: 'completed',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          dateISO: '2026-12-29',
+          scope: 'both',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const client = createHubLocalClient(mockFetch);
+    await client.sendChatMessage('http://127.0.0.1:4318', {
+      text: '비동기 요청',
+    });
+    await client.sendChatMessage('http://127.0.0.1:4318', {
+      text: '동기 요청',
+      async: false,
+    });
+    await client.generateTodayPlans('http://127.0.0.1:4318', {
+      scope: 'both',
+      async: false,
+    });
+
+    expect(observedDelays).toEqual([
+      10_000,
+      SYNC_HUB_AI_TIMEOUT_MS,
+      SYNC_HUB_AI_TIMEOUT_MS,
+    ]);
+    expect(SYNC_HUB_AI_TIMEOUT_MS).toBe(185_000);
   });
 });

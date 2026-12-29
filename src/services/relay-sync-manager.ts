@@ -248,6 +248,13 @@ function makeEntityCompositeKey(
   return `${entityType}:${entityKey}`;
 }
 
+export function getDynamicRecordEntityKey(
+  record: Pick<DynamicRecord, 'recordId' | 'schemaId' | 'dateISO'>,
+): string {
+  const trimmedId = record.recordId?.trim();
+  return trimmedId ? trimmedId : `${record.schemaId}:${record.dateISO}`;
+}
+
 function createEventId(entityType: ClientWritableEntityType): string {
   const randomPart =
     typeof globalThis.crypto !== 'undefined' &&
@@ -427,7 +434,7 @@ export function extractClientEntitiesFromState(
 
   const latestDynamicRecordsByKey = new Map<string, DynamicRecord>();
   for (const rec of state.dynamicRecords) {
-    const key = `${rec.schemaId}:${rec.dateISO}`;
+    const key = getDynamicRecordEntityKey(rec);
     const existing = latestDynamicRecordsByKey.get(key);
     if (
       !existing ||
@@ -497,7 +504,7 @@ function getLocalUpdatedAtForEntity(
     intrinsic = state.dynamicFormSchemas[entityKey]?.updatedAt;
   } else if (entityType === 'dynamic_record') {
     for (const rec of state.dynamicRecords) {
-      if (`${rec.schemaId}:${rec.dateISO}` !== entityKey) continue;
+      if (getDynamicRecordEntityKey(rec) !== entityKey) continue;
       if (!intrinsic || shouldIncomingEventWin(rec.recordedAt, intrinsic)) {
         intrinsic = rec.recordedAt;
       }
@@ -1475,7 +1482,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
           if (event.entityType === 'dynamic_record') {
             if (event.deleted || event.payload === null) {
               dynamicRecords = dynamicRecords.filter(
-                (rec) => `${rec.schemaId}:${rec.dateISO}` !== event.entityKey,
+                (rec) => getDynamicRecordEntityKey(rec) !== event.entityKey,
               );
             } else {
               if (
@@ -1487,11 +1494,11 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               const parsed = DynamicRecordSchema.safeParse(event.payload);
               if (!parsed.success) continue;
               const incomingRecord = clonePlainObject(parsed.data);
-              const recordCompositeKey = `${incomingRecord.schemaId}:${incomingRecord.dateISO}`;
-              const filtered = dynamicRecords.filter(
-                (rec) =>
-                  `${rec.schemaId}:${rec.dateISO}` !== recordCompositeKey,
-              );
+              const incomingKey = getDynamicRecordEntityKey(incomingRecord);
+              const filtered = dynamicRecords.filter((rec) => {
+                const recKey = getDynamicRecordEntityKey(rec);
+                return recKey !== incomingKey && recKey !== event.entityKey;
+              });
               dynamicRecords = [incomingRecord, ...filtered];
             }
             nextEntityUpdatedAt[composite] = event.clientUpdatedAt;

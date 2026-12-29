@@ -153,9 +153,11 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
       return addr;
     },
     async stop() {
-      await server.close();
+      const serverClosePromise = server.close();
       relayBridge.stop();
       await aiQueue.stopAndWait();
+      server.closeIdleConnections();
+      await serverClosePromise;
       db.close();
     },
   };

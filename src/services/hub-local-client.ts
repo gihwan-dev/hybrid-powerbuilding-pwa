@@ -228,6 +228,7 @@ export class HubLocalApiError extends Error {
 
 const ALLOWED_PROVIDER_SET = new Set<string>(ALLOWED_HUB_AI_PROVIDERS);
 const DEFAULT_HUB_TIMEOUT_MS = 10_000;
+export const SYNC_HUB_AI_TIMEOUT_MS = 185_000;
 const HEALTH_TIMEOUT_MS = 2_000;
 
 export function filterAllowedProviders(
@@ -490,6 +491,7 @@ export function createHubLocalClient(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params),
         },
+        params.async === false ? SYNC_HUB_AI_TIMEOUT_MS : DEFAULT_HUB_TIMEOUT_MS,
       );
     },
 
@@ -505,6 +507,9 @@ export function createHubLocalClient(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params ?? {}),
         },
+        params?.async === false
+          ? SYNC_HUB_AI_TIMEOUT_MS
+          : DEFAULT_HUB_TIMEOUT_MS,
       );
     },
 

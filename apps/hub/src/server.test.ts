@@ -10,6 +10,7 @@ import { AiPipeline } from './ai/pipeline';
 import { AiRunQueue } from './ai/queue';
 import { MemoryCredentialsStore } from './credentials';
 import { HubDatabase } from './db';
+import { createHubDaemon } from './index';
 import { RelayBridge } from './relay-bridge';
 import { HUB_HOST, HubHttpServer } from './server';
 
@@ -728,11 +729,193 @@ process.stdout.write(JSON.stringify({
       ).toBe(2300);
       expect(stateBody.dietProfile?.goalSummary).toBe('유지 식단');
       expect(Array.isArray(stateBody.recentDynamicRecords)).toBe(true);
+
+      // [M-1] Sync POST /api/chat/send returns updated message.status === 'completed'
+      const syncSendRes = await fetch(`${addr.url}/api/chat/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '동기 응답 상태 확인해요',
+          dateISO: '2026-12-29',
+          async: false,
+        }),
+      });
+      expect(syncSendRes.status).toBe(200);
+      const syncSendBody = (await syncSendRes.json()) as {
+        ok: boolean;
+        message: { messageId: string; status: string };
+        assistantMessage: { messageId: string } | null;
+      };
+      expect(syncSendBody.ok).toBe(true);
+      expect(syncSendBody.message.status).toBe('completed');
+      expect(syncSendBody.assistantMessage).not.toBeNull();
+      expect(
+        db.getSnapshot('chat_message', syncSendBody.message.messageId)?.payload
+          ?.status,
+      ).toBe('completed');
+
+      // [M-2] Multiple same-day dynamic_records with distinct recordId entityKeys all appear in /api/v3/state
+      db.recordLocalEvent({
+        eventId: 'evt_dyn_multi_am',
+        entityType: 'dynamic_record',
+        entityKey: 'dyn_shoulder_am',
+        payload: {
+          recordId: 'dyn_shoulder_am',
+          schemaId: 'shoulder_pain',
+          schemaVersion: 1,
+          dateISO: '2026-12-29',
+          recordedAt: '2026-12-29T08:00:00.000Z',
+          values: { shoulderPainNrs: 7 },
+        },
+        clientUpdatedAt: '2026-12-29T08:00:00.000Z',
+      });
+      db.recordLocalEvent({
+        eventId: 'evt_dyn_multi_pm',
+        entityType: 'dynamic_record',
+        entityKey: 'dyn_shoulder_pm',
+        payload: {
+          recordId: 'dyn_shoulder_pm',
+          schemaId: 'shoulder_pain',
+          schemaVersion: 1,
+          dateISO: '2026-12-29',
+          recordedAt: '2026-12-29T18:00:00.000Z',
+          values: { shoulderPainNrs: 2 },
+        },
+        clientUpdatedAt: '2026-12-29T18:00:00.000Z',
+      });
+
+      const multiStateRes = await fetch(`${addr.url}/api/v3/state`);
+      expect(multiStateRes.status).toBe(200);
+      const multiStateBody = (await multiStateRes.json()) as {
+        recentDynamicRecords: Array<{ recordId?: string; values: { shoulderPainNrs: number } }>;
+      };
+      const recordIds = multiStateBody.recentDynamicRecords.map(
+        (rec) => rec.recordId,
+      );
+      expect(recordIds).toContain('dyn_shoulder_am');
+      expect(recordIds).toContain('dyn_shoulder_pm');
     } finally {
       await server.close();
       await aiQueue.stopAndWait();
       relayBridge.stop();
       db.close();
     }
+  });
+
+  it('rejects POST /api/chat/send with 503 without pre-saving to DB when chatPipeline is unavailable', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore();
+    const relayBridge = new RelayBridge({ db, credentials });
+    const pipeline = new AiPipeline({ db, relayBridge });
+    const aiQueue = new AiRunQueue({ db, pipeline });
+    const server = new HubHttpServer({
+      db,
+      relayBridge,
+      aiQueue,
+      port: 0,
+    });
+
+    const addr = await server.listen();
+    try {
+      const res = await fetch(`${addr.url}/api/chat/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '파이프라인 없을 때 저장되면 안 돼요' }),
+      });
+      expect(res.status).toBe(503);
+      expect(db.listChatMessages(50)).toHaveLength(0);
+      expect(db.countAllSyncEvents()).toBe(0);
+    } finally {
+      await server.close();
+      await aiQueue.stopAndWait();
+      relayBridge.stop();
+      db.close();
+    }
+  });
+
+  it('aborts an in-flight sync POST /api/chat/send cleanly during daemon.stop() without deadlock', async () => {
+    let signalAborted = false;
+    let markCliStarted!: () => void;
+    const cliStartedPromise = new Promise<void>((resolve) => {
+      markCliStarted = resolve;
+    });
+
+    const daemon = createHubDaemon({
+      dbPath: ':memory:',
+      credentials: new MemoryCredentialsStore(),
+      port: 0,
+      staticDir: null,
+      autoConnectRelay: false,
+      chatPipelineOptions: {
+        cliRunner: async (_inv, options) => {
+          markCliStarted();
+          await new Promise<void>((resolve) => {
+            if (options?.signal?.aborted) {
+              signalAborted = true;
+              resolve();
+              return;
+            }
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                signalAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return {
+            stdout: '',
+            stderr: '',
+            exitCode: null,
+            signal: 'SIGTERM',
+            timedOut: false,
+            aborted: true,
+            durationMs: 15,
+          };
+        },
+      },
+    });
+
+    daemon.db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const addr = await daemon.start();
+
+    const inFlightRequest = fetch(`${addr.url}/api/chat/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '종료 테스트용 동기 요청',
+        async: false,
+      }),
+    });
+
+    await cliStartedPromise;
+
+    const stopStartMs = Date.now();
+    await daemon.stop();
+    const stopElapsedMs = Date.now() - stopStartMs;
+
+    expect(signalAborted).toBe(true);
+    expect(stopElapsedMs).toBeLessThan(3_000);
+
+    const syncRes = await inFlightRequest;
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as {
+      ok: boolean;
+      message: { status: string };
+    };
+    expect(syncBody.ok).toBe(false);
+    expect(syncBody.message.status).toBe('failed');
+
+    await expect(daemon.aiQueue.runManual('after-stop')).rejects.toThrow(
+      /stopped/i,
+    );
+    await expect(daemon.aiQueue.startManualAsync('after-stop')).rejects.toThrow(
+      /stopped/i,
+    );
   });
 });

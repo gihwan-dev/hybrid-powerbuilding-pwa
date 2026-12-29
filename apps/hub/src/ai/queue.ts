@@ -78,6 +78,7 @@ export class AiRunQueue {
   private chatDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private activePromise: Promise<unknown> | null = null;
   private activeChatMessageId: string | null = null;
+  private activeChatTask: QueuedChatTask | null = null;
   private pendingAutoTrigger: string | null = null;
   private autoTriggerReady = false;
   private readonly interactiveTasks: SerializedInteractiveTask[] = [];
@@ -261,6 +262,13 @@ export class AiRunQueue {
       });
     }
 
+    if (this.activeChatTask && this.activeChatTask.messageId === messageId) {
+      const runningTask = this.activeChatTask;
+      return new Promise<AiChatRunResult>((resolve, reject) => {
+        runningTask.waiters.push({ resolve, reject });
+      });
+    }
+
     const existingTask = this.interactiveTasks.find(
       (task): task is QueuedChatTask =>
         task.kind === 'chat' && task.messageId === messageId,
@@ -384,6 +392,7 @@ export class AiRunQueue {
 
     if (task.kind === 'chat') {
       this.activeChatMessageId = task.messageId;
+      this.activeChatTask = task;
       const runPromise = this.chatPipeline
         .replyToUserMessage(task.messageId, task.options)
         .then((result) => {
@@ -407,6 +416,7 @@ export class AiRunQueue {
         })
         .finally(() => {
           this.activeChatMessageId = null;
+          this.activeChatTask = null;
           this.activePromise = null;
         });
 
@@ -452,6 +462,9 @@ export class AiRunQueue {
   }
 
   async runManual(trigger: string = 'manual'): Promise<AiPipelineRunResult> {
+    if (this.stopped) {
+      throw new Error('AI queue is stopped');
+    }
     if (this.activePromise !== null) {
       throw new AiRunAlreadyActiveError(this.db.getActiveAiRun());
     }
@@ -475,6 +488,9 @@ export class AiRunQueue {
   }
 
   startManualAsync(trigger: string = 'manual'): Promise<AiPipelineRunResult> {
+    if (this.stopped) {
+      return Promise.reject(new Error('AI queue is stopped'));
+    }
     if (this.activePromise !== null) {
       throw new AiRunAlreadyActiveError(this.db.getActiveAiRun());
     }

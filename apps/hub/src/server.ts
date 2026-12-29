@@ -242,6 +242,7 @@ export class HubHttpServer {
   private readonly server: http.Server;
 
   private boundPort: number | null = null;
+  private closing = false;
 
   constructor(options: HubHttpServerOptions) {
     if (options.host !== undefined && options.host !== HUB_HOST) {
@@ -299,14 +300,21 @@ export class HubHttpServer {
     return this.address!;
   }
 
+  closeIdleConnections(): void {
+    this.server.closeIdleConnections?.();
+  }
+
   async close(): Promise<void> {
     if (this.boundPort === null) return;
+    this.closing = true;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => {
         this.boundPort = null;
+        this.closing = false;
         if (error) reject(error);
         else resolve();
       });
+      this.server.closeIdleConnections?.();
     });
   }
 
@@ -802,6 +810,17 @@ export class HubHttpServer {
           return;
         }
 
+        if (!this.aiQueue.hasChatPipeline()) {
+          sendError(
+            res,
+            503,
+            'chat_pipeline_unavailable',
+            'Chat AI pipeline is not configured on this hub',
+            cors.headers,
+          );
+          return;
+        }
+
         const nowIso = this.now().toISOString();
         const messageId = `msg_${crypto.randomUUID()}`;
         const userMessage: ChatMessage = ChatMessageSchema.parse({
@@ -825,17 +844,6 @@ export class HubHttpServer {
         );
 
         const isAsync = parsed.data.async !== false;
-        if (!this.aiQueue.hasChatPipeline()) {
-          sendError(
-            res,
-            503,
-            'chat_pipeline_unavailable',
-            'Chat AI pipeline is not configured on this hub',
-            cors.headers,
-          );
-          return;
-        }
-
         if (isAsync) {
           void this.aiQueue
             .enqueueChatMessage(messageId, {
@@ -854,7 +862,9 @@ export class HubHttpServer {
               status: 'pending',
               message: userMessage,
             },
-            cors.headers,
+            this.closing
+              ? { ...cors.headers, Connection: 'close' }
+              : cors.headers,
           );
           return;
         }
@@ -863,12 +873,27 @@ export class HubHttpServer {
           dateISO: parsed.data.dateISO,
           contextHint: parsed.data.contextHint,
         });
+        const latestSnap = this.db.getSnapshot('chat_message', messageId);
+        const latestPayload =
+          latestSnap && !latestSnap.deleted ? latestSnap.payload : null;
+        const resolvedStatus =
+          latestPayload &&
+          (latestPayload.status === 'completed' ||
+            latestPayload.status === 'failed')
+            ? latestPayload.status
+            : result.ok
+              ? 'completed'
+              : 'failed';
+        const responseMessage: ChatMessage = {
+          ...userMessage,
+          status: resolvedStatus,
+        };
         sendJson(
           res,
           200,
           {
             ok: result.ok,
-            message: userMessage,
+            message: responseMessage,
             assistantMessage: result.assistantMessage ?? null,
             proposals: result.output?.proposals ?? [],
             attempts: result.attempts,
@@ -877,7 +902,9 @@ export class HubHttpServer {
             run: result.run,
             ...(result.error ? { error: result.error } : {}),
           },
-          cors.headers,
+          this.closing
+            ? { ...cors.headers, Connection: 'close' }
+            : cors.headers,
         );
         return;
       }
@@ -981,7 +1008,9 @@ export class HubHttpServer {
             run: result.run,
             ...(result.error ? { error: result.error } : {}),
           },
-          cors.headers,
+          this.closing
+            ? { ...cors.headers, Connection: 'close' }
+            : cors.headers,
         );
         return;
       }

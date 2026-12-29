@@ -407,27 +407,37 @@ export function applyDailyWorkoutPlanSafetyGate(
       delete nextExercise.suggestedWeightKg;
       removedSuggestedWeights += 1;
 
-      const existingNote = nextExercise.note?.trim() ?? '';
+      const existingNote = sanitizeForbiddenPunctuation(
+        nextExercise.note?.trim() ?? '',
+      );
       if (!existingNote.includes(SAFETY_GATE_PROTECTION_BADGE)) {
         const mergedNote = existingNote
           ? `${WORKOUT_EXERCISE_SAFETY_NOTE} ${existingNote}`
           : WORKOUT_EXERCISE_SAFETY_NOTE;
-        nextExercise.note = mergedNote.slice(0, 300).trim();
+        nextExercise.note = sanitizeForbiddenPunctuation(mergedNote)
+          .slice(0, 300)
+          .trim();
+      } else {
+        nextExercise.note = existingNote.slice(0, 300).trim();
       }
     }
     return nextExercise;
   });
 
-  const existingBadges = [...(plan.safetyBadges ?? [])];
+  const existingBadges = (plan.safetyBadges ?? []).map((badge) =>
+    sanitizeForbiddenPunctuation(badge).slice(0, 64).trim(),
+  ).filter((badge) => badge.length > 0);
   const nextSafetyBadges = existingBadges.includes(SAFETY_GATE_PROTECTION_BADGE)
     ? existingBadges.slice(0, 12)
     : [SAFETY_GATE_PROTECTION_BADGE, ...existingBadges].slice(0, 12);
 
-  const prefix = SAFETY_GATE_COACH_NOTICE_PREFIX;
-  const existingReason = plan.reason.trim();
+  const prefix = sanitizeForbiddenPunctuation(SAFETY_GATE_COACH_NOTICE_PREFIX);
+  const existingReason = sanitizeForbiddenPunctuation(plan.reason.trim());
   const nextReason = existingReason.includes(prefix)
     ? existingReason.slice(0, 400).trim()
-    : `${prefix} ${existingReason}`.slice(0, 400).trim();
+    : sanitizeForbiddenPunctuation(`${prefix} ${existingReason}`)
+        .slice(0, 400)
+        .trim();
 
   const gatedPlan = DailyWorkoutPlanSchema.parse(
     deepSanitizeStrings({

@@ -1,15 +1,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  A2UISurface,
-  ChatMessage,
-  DailyMealTimeline,
-  DailyWorkoutPlan,
-  DietProfile,
-  DynamicFormSchemaDef,
-  DynamicRecord,
-  StoredSyncEvent,
+import {
+  ISO_TIMESTAMP_PATTERN,
+  type A2UISurface,
+  type ChatMessage,
+  type DailyMealTimeline,
+  type DailyWorkoutPlan,
+  type DietProfile,
+  type DynamicFormSchemaDef,
+  type DynamicRecord,
+  type StoredSyncEvent,
 } from '@liftlog/sync-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryCredentialsStore } from '../credentials';
@@ -930,6 +931,197 @@ process.stdout.write(JSON.stringify({
     await new Promise((r) => setTimeout(r, 50));
     await queue.waitForIdle();
     expect(chatCliCalls).toBe(1);
+
+    await queue.stopAndWait();
+    await expect(queue.runManual('after-stop')).rejects.toThrow(/stopped/i);
+    await expect(queue.startManualAsync('after-stop')).rejects.toThrow(
+      /stopped/i,
+    );
+    db.close();
+  });
+
+  it('enforces ISO timestamp patterns in HUB_CHAT_AI_OUTPUT_JSON_SCHEMA, sanitizes before slicing in safety gate, and joins waiters for activeChatMessageId', async () => {
+    // [L-1] Verify ISO timestamp pattern across all 5 v3 schemas in HUB_CHAT_AI_OUTPUT_JSON_SCHEMA
+    const proposalsProp = HUB_CHAT_AI_OUTPUT_JSON_SCHEMA.properties as Record<
+      string,
+      { items?: { anyOf?: Array<{ properties?: Record<string, { properties?: Record<string, { pattern?: string }> }> }> } }
+    >;
+    const variants = proposalsProp.proposals?.items?.anyOf ?? [];
+    const byPayloadKey = (key: string) =>
+      variants.find((variant) => variant.properties && key in variant.properties)
+        ?.properties?.[key]?.properties;
+
+    expect(byPayloadKey('plan')?.generatedAt?.pattern).toBe(
+      ISO_TIMESTAMP_PATTERN.source,
+    );
+    expect(byPayloadKey('timeline')?.updatedAt?.pattern).toBe(
+      ISO_TIMESTAMP_PATTERN.source,
+    );
+    expect(byPayloadKey('profile')?.updatedAt?.pattern).toBe(
+      ISO_TIMESTAMP_PATTERN.source,
+    );
+    expect(byPayloadKey('schema')?.createdAt?.pattern).toBe(
+      ISO_TIMESTAMP_PATTERN.source,
+    );
+    expect(byPayloadKey('schema')?.updatedAt?.pattern).toBe(
+      ISO_TIMESTAMP_PATTERN.source,
+    );
+    expect(byPayloadKey('surface')?.updatedAt?.pattern).toBe(
+      ISO_TIMESTAMP_PATTERN.source,
+    );
+
+    // [L-3] Long note and reason filled with middle dots sanitize cleanly BEFORE slicing without exceeding max length
+    const risk = evaluateJointPainRisk14d([], '2026-12-29', {
+      schemas: [
+        {
+          schemaId: 'shoulder_pain',
+          version: 1,
+          title: '어깨 통증',
+          targetSurfaceId: 'checkin_form',
+          createdBy: 'ai',
+          createdAt: '2026-12-20T09:00:00.000Z',
+          updatedAt: '2026-12-20T09:00:00.000Z',
+          fields: [
+            {
+              key: 'shoulderPainNrs',
+              label: '어깨 통증',
+              type: 'nrs_0_10',
+              safetyTag: 'joint_pain',
+              bodyRegion: 'shoulders',
+            },
+          ],
+        },
+      ],
+      records: [
+        {
+          recordId: 'dyn_am',
+          schemaId: 'shoulder_pain',
+          schemaVersion: 1,
+          dateISO: '2026-12-29',
+          recordedAt: '2026-12-29T08:00:00.000Z',
+          values: { shoulderPainNrs: 7 },
+        },
+        {
+          recordId: 'dyn_pm',
+          schemaId: 'shoulder_pain',
+          schemaVersion: 1,
+          dateISO: '2026-12-29',
+          recordedAt: '2026-12-29T18:00:00.000Z',
+          values: { shoulderPainNrs: 2 },
+        },
+      ],
+    });
+    expect(risk.triggered).toBe(true);
+
+    const dottedNote = '가\u00b7나'.repeat(95);
+    const dottedReason = '운\u00b7동'.repeat(120);
+    const gated = applyWorkoutProposalSafetyGate(
+      {
+        kind: 'workout_plan',
+        proposalId: 'prop_sanitize_order',
+        summary: '정제 순서 테스트',
+        plan: {
+          dateISO: '2026-12-29',
+          revision: 1,
+          title: '상체 테스트',
+          focusSummary: '안전 게이트 테스트',
+          estimatedMinutes: 40,
+          safetyBadges: [],
+          generatedBy: 'ai',
+          generatedAt: '2026-12-29T09:00:00.000Z',
+          reason: dottedReason,
+          exercises: [
+            {
+              exerciseId: 'bench_1',
+              name: '벤치프레스',
+              muscleGroup: 'chest',
+              sets: 3,
+              repsRange: '8',
+              targetRir: 2,
+              suggestedWeightKg: 100,
+              restSeconds: 120,
+              note: dottedNote,
+              alternatives: [],
+            },
+          ],
+        },
+      },
+      risk,
+    );
+    expect(gated.triggered).toBe(true);
+    expect(gated.proposal.plan.reason.length).toBeLessThanOrEqual(400);
+    expect(gated.proposal.plan.reason).not.toContain('\u00b7');
+    expect((gated.proposal.plan.exercises[0]?.note ?? '').length).toBeLessThanOrEqual(300);
+    expect(gated.proposal.plan.exercises[0]?.note ?? '').not.toContain('\u00b7');
+
+    // [L-4] Duplicate enqueueChatMessage while activeChatMessageId is running joins waiters without re-running CLI
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    const userMsg: ChatMessage = {
+      messageId: 'msg_join_active_1',
+      role: 'user',
+      text: '중복 호출 합류 테스트',
+      createdAt: '2026-12-29T11:30:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    let cliInvocations = 0;
+    let releaseChat!: () => void;
+    let markStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+
+    const aiPipeline = new AiPipeline({ db });
+    const chatPipeline = new AiChatPipeline({
+      db,
+      cliRunner: async () => {
+        cliInvocations += 1;
+        markStarted();
+        await new Promise<void>((resolve) => {
+          releaseChat = resolve;
+        });
+        return {
+          stdout: JSON.stringify({
+            replyText: '단일 실행 결과를 함께 받아요.',
+            proposals: [],
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 10,
+        };
+      },
+      now: () => new Date('2026-12-29T11:30:05.000Z'),
+    });
+
+    const queue = new AiRunQueue({ db, pipeline: aiPipeline, chatPipeline });
+    const firstPromise = queue.enqueueChatMessage(userMsg.messageId, {
+      immediate: true,
+    });
+    await startedPromise;
+
+    const secondPromise = queue.enqueueChatMessage(userMsg.messageId, {
+      immediate: true,
+    });
+    releaseChat();
+
+    const [firstResult, secondResult] = await Promise.all([
+      firstPromise,
+      secondPromise,
+    ]);
+    expect(cliInvocations).toBe(1);
+    expect(firstResult.ok).toBe(true);
+    expect(secondResult.ok).toBe(true);
+    expect(secondResult.assistantMessage?.messageId).toBe(
+      firstResult.assistantMessage?.messageId,
+    );
 
     await queue.stopAndWait();
     db.close();
