@@ -7,6 +7,7 @@ import type {
 } from '@liftlog/sync-protocol';
 import { toast } from 'sonner';
 import {
+  HubLocalApiError,
   hubLocalClient,
   useHubDetectionStore,
   type HubAiRunRecord,
@@ -235,8 +236,18 @@ function scheduleSerializedLocalHubV3Flush(
           break;
         }
         // A newer coalesced op arrived while in flight; continue flushing sequentially
-      } catch {
-        // Retain pending op in memory + localStorage for retry on next syncLocalHubChatAndV3State
+      } catch (error) {
+        if (error instanceof HubLocalApiError && error.status === 400) {
+          // Non-retryable HTTP 400 validation error: drop this op so the queue
+          // never loops indefinitely, while still flushing any newer coalesced op.
+          clearPendingLocalHubV3OpIfMatching(compositeKey, op.opId);
+          const latest = pendingLocalHubV3Ops.get(compositeKey);
+          if (latest && latest.opId !== op.opId) {
+            continue;
+          }
+          break;
+        }
+        // Retain transient/network errors in memory + localStorage for retry on next syncLocalHubChatAndV3State
         break;
       }
     }
@@ -1044,6 +1055,46 @@ export async function syncLocalHubChatAndV3State(
       isIsoTimestampStrictlyNewer(record.recordedAt, matched.recordedAt)
     ) {
       store.saveDynamicRecord(record);
+    }
+  }
+  // Reconcile workout_session deletions (tombstones) from Hub
+  for (const deletedSession of v3State.deletedWorkoutSessions ?? []) {
+    if (
+      isBlockedByLocalV3EntityState(
+        'workout_session',
+        deletedSession.sessionId,
+        deletedSession.deletedAt,
+      )
+    ) {
+      continue;
+    }
+    const localSession = useWorkoutStore
+      .getState()
+      .weightLogs.find((item) => item.id === deletedSession.sessionId);
+    if (
+      localSession &&
+      (!localSession.updatedAt ||
+        isIsoTimestampAtLeast(deletedSession.deletedAt, localSession.updatedAt))
+    ) {
+      store.removeWeightSessionLog(deletedSession.sessionId);
+    }
+  }
+  // Reconcile active workout_session logs from Hub without rolling back newer local edits or Undos
+  for (const session of v3State.workoutSessions ?? []) {
+    const remoteTs = session.updatedAt ?? `${session.dateISO}T00:00:00.000Z`;
+    if (isBlockedByLocalV3EntityState('workout_session', session.id, remoteTs)) {
+      continue;
+    }
+    const localSession = useWorkoutStore
+      .getState()
+      .weightLogs.find((item) => item.id === session.id);
+    if (
+      !localSession ||
+      (session.updatedAt &&
+        (!localSession.updatedAt ||
+          isIsoTimestampStrictlyNewer(session.updatedAt, localSession.updatedAt)))
+    ) {
+      store.upsertWeightSessionLog(session);
     }
   }
   // Remove memories deleted via Relay tombstones (deleted=1) on Hub

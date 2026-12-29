@@ -9,7 +9,13 @@ import {
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type CSSProperties } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   AppToaster,
   DesktopSidebarResizeHandle,
@@ -114,6 +120,9 @@ export default function App() {
   const [isDesktopConsultOpen, setIsDesktopConsultOpen] = useState(false);
   const [activeWorkoutDraft, setActiveWorkoutDraft] =
     useState<DynamicWorkoutDraft | null>(null);
+  const draftClearBaselineRef = useRef<{ dateISO: string; seq: number } | null>(
+    null,
+  );
   const [isWorkoutOverlayOpen, setIsWorkoutOverlayOpen] = useState(false);
   const [completedWorkoutResult, setCompletedWorkoutResult] =
     useState<CompletedDynamicWorkoutResult | null>(null);
@@ -132,6 +141,9 @@ export default function App() {
   const relayConnectionState = useRelaySyncUiStore((s) => s.connectionState);
   const relayPendingCount = useRelaySyncUiStore((s) => s.pendingCount);
   const dailyWorkoutPlans = useWorkoutStore((s) => s.dailyWorkoutPlans);
+  const workoutDraftClearedAtByDate = useWorkoutStore(
+    (s) => s.workoutDraftClearedAtByDate,
+  );
 
   const handleOpenSettings = useCallback(() => {
     setIsSettingsOpen(true);
@@ -259,6 +271,13 @@ export default function App() {
 
   const handleStartOrResumeWorkout = useCallback(
     (plan: DailyWorkoutPlan) => {
+      const currentSeq =
+        useWorkoutStore.getState().workoutDraftClearedAtByDate[plan.dateISO] ??
+        0;
+      draftClearBaselineRef.current = {
+        dateISO: plan.dateISO,
+        seq: currentSeq,
+      };
       setActiveWorkoutDraft((prev) => {
         if (!prev || prev.plan.dateISO !== plan.dateISO) {
           return createDynamicWorkoutDraft(plan);
@@ -287,6 +306,25 @@ export default function App() {
   const activeDraftCompletedSets = activeWorkoutDraft
     ? countCompletedDraftSets(activeWorkoutDraft)
     : 0;
+
+  useEffect(() => {
+    if (!activeWorkoutDraft) {
+      draftClearBaselineRef.current = null;
+      return;
+    }
+    const dateISO = activeWorkoutDraft.plan.dateISO;
+    const currentSeq = workoutDraftClearedAtByDate[dateISO] ?? 0;
+    const baseline = draftClearBaselineRef.current;
+    if (!baseline || baseline.dateISO !== dateISO) {
+      draftClearBaselineRef.current = { dateISO, seq: currentSeq };
+      return;
+    }
+    if (currentSeq > baseline.seq) {
+      draftClearBaselineRef.current = null;
+      setActiveWorkoutDraft(null);
+      setIsWorkoutOverlayOpen(false);
+    }
+  }, [activeWorkoutDraft, workoutDraftClearedAtByDate]);
 
   useEffect(() => {
     if (

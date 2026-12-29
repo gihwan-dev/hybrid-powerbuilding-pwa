@@ -159,6 +159,8 @@ export interface HubV3StateSnapshot {
   a2uiSurfaces: Record<string, Record<string, unknown>>;
   dynamicFormSchemas: Record<string, Record<string, unknown>>;
   recentDynamicRecords: Array<Record<string, unknown>>;
+  workoutSessions: Array<Record<string, unknown>>;
+  deletedWorkoutSessions: Array<{ sessionId: string; deletedAt: string }>;
   coachMemories: CoachMemoryItem[];
   archivedCoachMemories: CoachMemoryItem[];
   deletedCoachMemories: Array<{ memoryId: string; deletedAt: string }>;
@@ -1233,6 +1235,44 @@ export class HubDatabase {
       .sort(sortMemories)
       .slice(0, 100);
 
+    const allWorkoutRows = this.listSnapshots('workout_session', {
+      includeDeleted: true,
+      limit: 200,
+    });
+    const activeWorkouts: Array<{
+      payload: Record<string, unknown>;
+      updatedAt: string;
+    }> = [];
+    const deletedWorkoutSessions: Array<{
+      sessionId: string;
+      deletedAt: string;
+    }> = [];
+    for (const row of allWorkoutRows) {
+      if (row.deleted) {
+        deletedWorkoutSessions.push({
+          sessionId: row.entityKey,
+          deletedAt: row.updatedAt,
+        });
+        continue;
+      }
+      if (!row.payload) continue;
+      activeWorkouts.push({
+        payload:
+          typeof row.payload.updatedAt === 'string'
+            ? row.payload
+            : { ...row.payload, updatedAt: row.updatedAt },
+        updatedAt: row.updatedAt,
+      });
+    }
+    const workoutSessions = activeWorkouts
+      .sort((a, b) =>
+        extractSortableKey(b.payload, b.updatedAt).localeCompare(
+          extractSortableKey(a.payload, a.updatedAt),
+        ),
+      )
+      .slice(0, Math.max(recentLimit, 60))
+      .map((entry) => entry.payload);
+
     return {
       dailyWorkoutPlans: this.mapSnapshotsByKey('daily_workout_plan', 60),
       dailyMealTimelines: this.mapSnapshotsByKey('daily_meal_timeline', 60),
@@ -1240,6 +1280,8 @@ export class HubDatabase {
       a2uiSurfaces: this.mapSnapshotsByKey('a2ui_surface', 50),
       dynamicFormSchemas: this.mapSnapshotsByKey('dynamic_form_schema', 100),
       recentDynamicRecords: this.listRecentDynamicRecords(recentLimit),
+      workoutSessions,
+      deletedWorkoutSessions: deletedWorkoutSessions.slice(0, 200),
       coachMemories,
       archivedCoachMemories,
       deletedCoachMemories: deletedCoachMemories.slice(0, 200),

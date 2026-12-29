@@ -300,6 +300,59 @@ export function shouldIncomingEventWin(
   return incomingUpdatedAt >= localUpdatedAt;
 }
 
+function extractIntrinsicPayloadTimestamp(
+  payload: Record<string, unknown>,
+): string | undefined {
+  let latest: string | undefined;
+  let latestMs = -Infinity;
+  for (const field of ['updatedAt', 'generatedAt', 'recordedAt'] as const) {
+    const raw = payload[field];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latest = raw;
+    }
+  }
+  return latest;
+}
+
+function maxIsoTimestamp(
+  fallbackIso: string,
+  ...candidates: Array<string | undefined>
+): string {
+  let bestIso = fallbackIso;
+  let bestMs = Date.parse(fallbackIso);
+  if (!Number.isFinite(bestMs)) {
+    bestMs = -Infinity;
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const ms = Date.parse(candidate);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      bestIso = candidate;
+    }
+  }
+  return bestIso;
+}
+
+function nextMonotonicRelayIsoTimestamp(
+  baseNowIso: string,
+  ...previousTimestamps: Array<string | undefined>
+): string {
+  const parsedBase = Date.parse(baseNowIso);
+  let targetMs = Number.isFinite(parsedBase) ? parsedBase : Date.now();
+  for (const ts of previousTimestamps) {
+    if (!ts) continue;
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed) && parsed >= targetMs) {
+      targetMs = parsed + 1;
+    }
+  }
+  return new Date(targetMs).toISOString();
+}
+
 function buildProfilePayload(state: PersistedAppState): Record<string, unknown> {
   return {
     schemaVersion: 1,
@@ -502,7 +555,9 @@ function getLocalUpdatedAtForEntity(
   const tracked = meta.entityUpdatedAt[composite];
   let intrinsic: string | undefined;
 
-  if (entityType === 'body_checkin') {
+  if (entityType === 'workout_session') {
+    intrinsic = state.weightLogs.find((w) => w.id === entityKey)?.updatedAt;
+  } else if (entityType === 'body_checkin') {
     intrinsic = state.bodyCheckInLogs[entityKey]?.updatedAt;
   } else if (entityType === 'coach_request') {
     intrinsic = state.coachRequests.find((r) => r.id === entityKey)?.createdAt;
@@ -956,15 +1011,21 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
 
       assertNoSecretKeysInPayload(snapshot.payload, `local_diff.${composite}`);
 
+      const eventUpdatedAt = maxIsoTimestamp(
+        nowIso,
+        extractIntrinsicPayloadTimestamp(snapshot.payload),
+        meta.entityUpdatedAt[composite],
+      );
+
       nextEvents.push({
         eventId: createEventId(snapshot.entityType),
         entityType: snapshot.entityType,
         entityKey: snapshot.entityKey,
         payload: snapshot.payload,
-        clientUpdatedAt: nowIso,
+        clientUpdatedAt: eventUpdatedAt,
       });
       nextHashes[composite] = snapshot.hash;
-      nextUpdatedAt[composite] = nowIso;
+      nextUpdatedAt[composite] = eventUpdatedAt;
     }
 
     // Detect deletions for previously synced entities that are no longer present locally
@@ -980,16 +1041,21 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
       const entityKey = prevComposite.slice(sepIndex + 1);
       if (!canRoleWriteEntity('client', entityType) || !entityKey) continue;
 
+      const deleteUpdatedAt = nextMonotonicRelayIsoTimestamp(
+        nowIso,
+        meta.entityUpdatedAt[prevComposite],
+      );
+
       nextEvents.push({
         eventId: createEventId(entityType),
         entityType,
         entityKey,
         payload: null,
         deleted: true,
-        clientUpdatedAt: nowIso,
+        clientUpdatedAt: deleteUpdatedAt,
       });
       delete nextHashes[prevComposite];
-      nextUpdatedAt[prevComposite] = nowIso;
+      nextUpdatedAt[prevComposite] = deleteUpdatedAt;
     }
 
     if (nextEvents.length > 0) {
@@ -1144,6 +1210,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
           const localTs = getLocalUpdatedAtForEntity(
             {
               ...prev,
+              weightLogs,
               bodyCheckInLogs,
               coachRequests,
               chatMessages,

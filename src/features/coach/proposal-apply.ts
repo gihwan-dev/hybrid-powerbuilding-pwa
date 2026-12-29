@@ -7,8 +7,18 @@ import type {
   DietProfile,
   DynamicFormSchemaDef,
   MealSlot,
+  WorkoutLogCompletion,
 } from '@liftlog/sync-protocol';
+import { calculateE1rm, inferPrimaryLiftKey } from '../../domain/e1rm-engine';
+import { getDayKeyFromIsoDate } from '../../domain/fatigue-engine';
+import { clamp } from '../../domain/math';
 import type { ActiveMesocycle, MesocycleHistoryEntry } from '../../domain/mesocycle';
+import type {
+  CompletedSetLog,
+  CycleWeek,
+  WeightExerciseLog,
+  WeightSessionLog,
+} from '../../domain/types';
 import type { AppliedProposalRecord } from '../../store/schemas';
 import { sortMealSlots } from '../diet/meal-timeline-utils';
 
@@ -22,10 +32,13 @@ export interface ProposalStatusContext {
   cycleHistory: readonly MesocycleHistoryEntry[];
   a2uiSurfaces: Partial<Record<A2UISurfaceId, A2UISurface>>;
   dynamicFormSchemas: Record<string, DynamicFormSchemaDef>;
+  weightLogs?: readonly WeightSessionLog[];
   appliedProposals: Record<string, AppliedProposalRecord>;
 }
 
 const MAX_MEAL_SLOTS = 12;
+const MAX_WORKOUT_SESSION_EXERCISES = 30;
+const MAX_WORKOUT_SESSION_DURATION_MINUTES = 600;
 
 /**
  * Produces an ISO timestamp strictly greater than every valid previous timestamp
@@ -392,6 +405,313 @@ export function prepareWorkoutPlanForApply(
   };
 }
 
+export interface PreparedWorkoutLogCompletion {
+  nextLog: WeightSessionLog;
+  removeSessionIds: string[];
+  previousLogsForDate: WeightSessionLog[];
+}
+
+export interface WorkoutLogCompletionSummary {
+  exerciseCount: number;
+  setCount: number;
+  totalVolumeKg: number;
+}
+
+function formatWeightNumber(weightKg: number): string {
+  const rounded = Number(weightKg.toFixed(2));
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+/**
+ * Formats completed sets into a compact, readable summary by grouping consecutive
+ * identical sets (e.g. `20kg x 20, 25kg x 10, 30kg x 10, 35kg x 10 (2세트)`).
+ */
+export function formatCompletedExerciseSetsSummary(
+  sets: ReadonlyArray<{
+    weightKg: number;
+    reps?: number;
+    actualReps?: number;
+    isWarmup?: boolean;
+  }>,
+): string {
+  if (sets.length === 0) return '';
+
+  const groups: Array<{
+    weightKg: number;
+    reps: number;
+    isWarmup: boolean;
+    count: number;
+  }> = [];
+
+  for (const s of sets) {
+    const weightKg = Math.max(0, Number(s.weightKg.toFixed(2)));
+    const reps = Math.max(0, Math.round(s.reps ?? s.actualReps ?? 0));
+    const isWarmup = Boolean(s.isWarmup);
+    const prev = groups[groups.length - 1];
+    if (
+      prev &&
+      prev.weightKg === weightKg &&
+      prev.reps === reps &&
+      prev.isWarmup === isWarmup
+    ) {
+      prev.count += 1;
+    } else {
+      groups.push({ weightKg, reps, isWarmup, count: 1 });
+    }
+  }
+
+  return groups
+    .map((group) => {
+      const base =
+        group.weightKg === 0
+          ? `맨몸 x ${group.reps}`
+          : `${formatWeightNumber(group.weightKg)}kg x ${group.reps}`;
+      const warmupSuffix = group.isWarmup ? ' 워밍업' : '';
+      const countSuffix = group.count > 1 ? ` (${group.count}세트)` : '';
+      return `${base}${warmupSuffix}${countSuffix}`;
+    })
+    .join(', ');
+}
+
+export function summarizeWorkoutLogCompletion(
+  completion: WorkoutLogCompletion,
+): WorkoutLogCompletionSummary {
+  let setCount = 0;
+  let totalVolumeKg = 0;
+  for (const ex of completion.exercises) {
+    for (const set of ex.sets) {
+      setCount += 1;
+      totalVolumeKg += Math.max(0, set.weightKg) * Math.max(0, set.reps);
+    }
+  }
+  return {
+    exerciseCount: completion.exercises.length,
+    setCount,
+    totalVolumeKg: Math.round(totalVolumeKg),
+  };
+}
+
+function defaultCreateWorkoutSessionId(prefix: string): string {
+  const rand =
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10).padEnd(8, '0');
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+function convertCompletionExercisesToWeightLogs(
+  completion: WorkoutLogCompletion,
+): WeightExerciseLog[] {
+  return completion.exercises.map((ex) => {
+    const liftKey = inferPrimaryLiftKey(ex.exerciseId, ex.name);
+    const sets: CompletedSetLog[] = ex.sets.map((s, idx) => {
+      const safeWeight = Math.max(0, Number(s.weightKg.toFixed(2)));
+      const safeReps = Math.max(1, Math.round(s.reps));
+      const safeRir =
+        s.rir !== undefined && Number.isFinite(s.rir)
+          ? clamp(Number(s.rir.toFixed(1)), 0, 10)
+          : null;
+      const computedE1rm =
+        liftKey && !s.isWarmup && safeWeight > 0 && safeReps > 0
+          ? calculateE1rm(safeWeight, safeReps, safeRir ?? 0)
+          : undefined;
+      return {
+        setNumber: Number.isInteger(s.setNumber) && s.setNumber >= 1 ? s.setNumber : idx + 1,
+        weightKg: safeWeight,
+        actualReps: safeReps,
+        rir: safeRir,
+        completed: true,
+        ...(s.isWarmup ? { isWarmup: true } : {}),
+        ...(computedE1rm !== undefined && computedE1rm > 0
+          ? { e1rmKg: computedE1rm }
+          : {}),
+      };
+    });
+
+    const trimmedNote = ex.note?.trim().slice(0, 300);
+    return {
+      exerciseId: ex.exerciseId,
+      exerciseName: ex.name.trim(),
+      role: liftKey ? 'top' : 'accessory',
+      ...(liftKey ? { liftKey } : {}),
+      muscleGroup: ex.muscleGroup.trim(),
+      ...(trimmedNote ? { note: trimmedNote } : {}),
+      usedAlternative: false,
+      sets,
+    };
+  });
+}
+
+function deduplicateAppendedExerciseIds(
+  existingExercises: readonly WeightExerciseLog[],
+  incomingExercises: readonly WeightExerciseLog[],
+): WeightExerciseLog[] {
+  const usedIds = new Set(existingExercises.map((ex) => ex.exerciseId));
+  return incomingExercises.map((ex) => {
+    let candidate = ex.exerciseId;
+    let suffix = 2;
+    while (usedIds.has(candidate)) {
+      candidate = `${ex.exerciseId}_${suffix}`.slice(0, 128);
+      suffix += 1;
+    }
+    usedIds.add(candidate);
+    return candidate === ex.exerciseId ? ex : { ...ex, exerciseId: candidate };
+  });
+}
+
+/**
+ * Converts a `workout_log_completion` proposal into a `WeightSessionLog` ready to
+ * persist into `weightLogs`, Hub SQLite, and Relay:
+ * - `mergeMode === 'append'`: preserves existing completed exercises/sets for that
+ *   date and appends the new exercises behind them.
+ * - `mergeMode === 'replace'`: replaces existing logs for that date (reusing the
+ *   latest session ID on that date so Relay/Hub doesn't accumulate duplicates) and
+ *   returns all replaced logs in `previousLogsForDate` for 1-tap Undo.
+ */
+export function prepareWorkoutLogCompletionForApply(
+  existingWeightLogs: readonly WeightSessionLog[],
+  completion: WorkoutLogCompletion,
+  cycleWeek: CycleWeek,
+  createId: (prefix: string) => string = defaultCreateWorkoutSessionId,
+): PreparedWorkoutLogCompletion {
+  const previousLogsForDate = existingWeightLogs.filter(
+    (log) => log.dateISO === completion.dateISO,
+  );
+  const incomingExercises = convertCompletionExercisesToWeightLogs(completion);
+  const nextUpdatedAt = nextMonotonicIsoTimestamp(
+    ...previousLogsForDate.map((log) => log.updatedAt),
+    completion.updatedAt,
+  );
+  const dayKey = getDayKeyFromIsoDate(completion.dateISO);
+  const trimmedTitle = completion.title.trim().slice(0, 120) || '완료한 운동';
+  const trimmedNote = completion.overallNotes?.trim().slice(0, 600);
+
+  if (completion.mergeMode === 'append' && previousLogsForDate.length > 0) {
+    const targetLog = previousLogsForDate[previousLogsForDate.length - 1]!;
+    if (
+      targetLog.exercises.length + incomingExercises.length <=
+      MAX_WORKOUT_SESSION_EXERCISES
+    ) {
+      const mergedExercises = [
+        ...targetLog.exercises,
+        ...deduplicateAppendedExerciseIds(targetLog.exercises, incomingExercises),
+      ];
+      const mergedTitle =
+        targetLog.title.trim() === trimmedTitle
+          ? targetLog.title.trim()
+          : `${targetLog.title.trim()} + ${trimmedTitle}`.slice(0, 120);
+      const mergedDuration =
+        targetLog.durationMinutes !== undefined ||
+        completion.durationMinutes !== undefined
+          ? Math.min(
+              MAX_WORKOUT_SESSION_DURATION_MINUTES,
+              Math.max(
+                1,
+                (targetLog.durationMinutes ?? 0) +
+                  (completion.durationMinutes ?? 0),
+              ),
+            )
+          : undefined;
+      const mergedNote = [targetLog.note?.trim(), trimmedNote]
+        .filter((part): part is string => Boolean(part))
+        .join('\n')
+        .slice(0, 600);
+
+      const nextLog: WeightSessionLog = {
+        ...targetLog,
+        title: mergedTitle,
+        sessionKind: targetLog.sessionKind ?? completion.sessionKind,
+        ...(mergedDuration !== undefined
+          ? { durationMinutes: mergedDuration }
+          : {}),
+        ...(mergedNote ? { note: mergedNote } : {}),
+        updatedAt: nextUpdatedAt,
+        exercises: mergedExercises,
+      };
+
+      return {
+        nextLog,
+        removeSessionIds: [],
+        previousLogsForDate: [targetLog],
+      };
+    }
+
+    // Exceeding the 30-exercise per-session sync limit splits into a separate
+    // same-day session so existing records stay intact and sync validation passes.
+    const splitSessionId = createId(
+      completion.sessionKind === 'pt' ? 'pt_workout' : 'chat_workout',
+    );
+    const clampedDuration =
+      completion.durationMinutes !== undefined
+        ? Math.min(
+            MAX_WORKOUT_SESSION_DURATION_MINUTES,
+            Math.max(1, completion.durationMinutes),
+          )
+        : undefined;
+    const splitLog: WeightSessionLog = {
+      id: splitSessionId,
+      dateISO: completion.dateISO,
+      dayKey,
+      cycleWeek,
+      title: trimmedTitle,
+      sessionKind: completion.sessionKind,
+      ...(clampedDuration !== undefined
+        ? { durationMinutes: clampedDuration }
+        : {}),
+      ...(trimmedNote ? { note: trimmedNote } : {}),
+      updatedAt: nextUpdatedAt,
+      exercises: incomingExercises,
+    };
+
+    return {
+      nextLog: splitLog,
+      removeSessionIds: [],
+      previousLogsForDate: [],
+    };
+  }
+
+  const reusedTarget =
+    previousLogsForDate.length > 0
+      ? previousLogsForDate[previousLogsForDate.length - 1]!
+      : null;
+  const sessionId =
+    reusedTarget?.id ??
+    createId(completion.sessionKind === 'pt' ? 'pt_workout' : 'chat_workout');
+  const removeSessionIds =
+    previousLogsForDate.length > 1
+      ? previousLogsForDate.slice(0, -1).map((log) => log.id)
+      : [];
+  const clampedDuration =
+    completion.durationMinutes !== undefined
+      ? Math.min(
+          MAX_WORKOUT_SESSION_DURATION_MINUTES,
+          Math.max(1, completion.durationMinutes),
+        )
+      : undefined;
+
+  const nextLog: WeightSessionLog = {
+    id: sessionId,
+    dateISO: completion.dateISO,
+    dayKey,
+    cycleWeek,
+    title: trimmedTitle,
+    sessionKind: completion.sessionKind,
+    ...(clampedDuration !== undefined
+      ? { durationMinutes: clampedDuration }
+      : {}),
+    ...(trimmedNote ? { note: trimmedNote } : {}),
+    updatedAt: nextUpdatedAt,
+    exercises: incomingExercises,
+  };
+
+  return {
+    nextLog,
+    removeSessionIds,
+    previousLogsForDate,
+  };
+}
+
 export function prepareDietProfileForApply(
   prevProfile: DietProfile | null,
   incoming: DietProfile,
@@ -472,6 +792,19 @@ export function resolveProposalApplyStatus(
         }
         return 'superseded';
       }
+      case 'workout_log_completion': {
+        const weightLogs = ctx.weightLogs ?? [];
+        const targetId = appliedRecord.appliedSessionId ?? appliedRecord.entityKey;
+        const current = weightLogs.find((log) => log.id === targetId);
+        if (
+          current &&
+          current.updatedAt !== undefined &&
+          current.updatedAt === appliedRecord.appliedUpdatedAt
+        ) {
+          return 'applied';
+        }
+        return 'superseded';
+      }
       case 'meal_timeline': {
         const current = ctx.dailyMealTimelines[proposal.timeline.dateISO];
         if (
@@ -545,6 +878,20 @@ export function resolveProposalApplyStatus(
         return 'applied';
       }
       return 'available';
+    }
+    case 'workout_log_completion': {
+      const weightLogs = ctx.weightLogs ?? [];
+      const expectedExercises = convertCompletionExercisesToWeightLogs(
+        proposal.completion,
+      );
+      const matched = weightLogs.find(
+        (log) =>
+          log.dateISO === proposal.completion.dateISO &&
+          log.updatedAt === proposal.completion.updatedAt &&
+          log.title === proposal.completion.title &&
+          stableJsonEqual(log.exercises, expectedExercises),
+      );
+      return matched ? 'applied' : 'available';
     }
     case 'meal_timeline': {
       const current = ctx.dailyMealTimelines[proposal.timeline.dateISO];

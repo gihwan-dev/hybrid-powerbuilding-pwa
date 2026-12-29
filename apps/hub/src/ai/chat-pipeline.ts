@@ -891,13 +891,20 @@ export function buildChatPrompt(context: ChatContextBundle): string {
     '1. 마크다운 코드펜스나 앞뒤 설명 없이 순수 JSON 객체만 출력하세요.',
     `2. replyText는 자연스러운 한국어 해요체로 작성하고 최대 ${HUB_CHAT_MAX_REPLY_LENGTH}자 이내로 유지하세요.`,
     '3. 의학적 진단이나 치료 표현을 절대 사용하지 말고, 가운뎃점과 긴 대시도 절대 사용하지 마세요.',
-    `4. proposals는 선택적 배열(최대 ${HUB_CHAT_MAX_PROPOSALS}개)이며 필요한 경우에만 아래 6종 제안 카드를 포함하세요:`,
-    '   - workout_plan: 오늘의 동적 운동 생성 또는 재구성 (DailyWorkoutPlan)',
+    `4. proposals는 선택적 배열(최대 ${HUB_CHAT_MAX_PROPOSALS}개)이며 필요한 경우에만 아래 7종 제안 카드를 포함하세요:`,
+    '   - workout_plan: 오늘 또는 앞으로 수행할 미완료 동적 운동 계획 생성 또는 재구성 (DailyWorkoutPlan)',
+    '   - workout_log_completion: 사용자가 이미 완료한 운동이나 PT 기록을 오늘 또는 지정 날짜의 완료 기록으로 즉시 반영 (WorkoutLogCompletion)',
     '   - meal_timeline: 시간표 기반 오늘의 식단 생성 또는 결식, 외식 재분배 (DailyMealTimeline)',
     '   - diet_profile: 모호한 목표나 선호 음식에서 역산한 칼로리, 탄단지, 식사 시간 프로필 (DietProfile)',
     '   - cycle_direction: 상위 사이클 방향 제안 (AiCycleProposal)',
     '   - dynamic_form_schema: 어깨 통증 입력 등 새 데이터 수집 폼 스키마 정의 (DynamicFormSchemaDef, 관절 통증 필드는 safetyTag: "joint_pain" 및 bodyRegion 지정)',
     `   - a2ui_surface: 허용된 18종 컴포넌트(${A2UI_COMPONENT_TYPES.join(', ')})와 허용된 액션(${A2UI_ACTION_TYPES.join(', ')}), 허용된 surfaceId(${A2UI_SURFACE_IDS.join(', ')})만 사용해 최대 깊이 ${A2UI_MAX_DEPTH}, 최대 노드 ${A2UI_MAX_NODES}개로 구성한 화면 패치`,
+    '4-1. 완료 운동 기록(workout_log_completion) 작성 규칙:',
+    '   - 사용자가 이미 수행한 PT 또는 개인 운동 메모(종목, 세트, 중량, 횟수 등)를 붙여 넣고 오늘(또는 지정 날짜) 운동 완료로 반영해 달라고 요청하면 workout_plan 대신 반드시 workout_log_completion 제안을 생성하세요.',
+    '   - 세트별 중량과 횟수는 exercises[].sets 배열({ setNumber, weightKg, reps, rir?, isWarmup? })에 정확히 구조화하고, exercises[].name에는 깔끔한 종목명만 넣으세요(중량이나 횟수를 종목 이름에 우겨 넣지 마세요).',
+    '   - 예시: "스트레이트 암 풀다운 20kg 20회, 25kg 10회, 30kg 10회, 35kg 10회 2세트" -> name: "스트레이트 암 풀다운", muscleGroup: "back", sets: [{ setNumber: 1, weightKg: 20, reps: 20 }, { setNumber: 2, weightKg: 25, reps: 10 }, { setNumber: 3, weightKg: 30, reps: 10 }, { setNumber: 4, weightKg: 35, reps: 10 }, { setNumber: 5, weightKg: 35, reps: 10 }]. 맨몸 운동은 weightKg: 0을 사용하세요.',
+    '   - muscleGroup은 가능하면 chest, back, quads, posterior_chain, shoulders_arms, functional_core 중 하나를 사용하고, 종목별 트레이너 큐잉이나 팁은 exercises[].note에 담으세요.',
+    '   - mergeMode는 같은 날짜 기존 기록을 교체할 때 "replace"(기본), 하루 2회 운동처럼 기존 완료 기록 뒤에 합칠 때 "append"로 지정하세요. 반대로 앞으로 할 운동을 짜 달라는 요청은 workout_plan을 사용하세요.',
     '5. 모호한 식단 요청이 오면 diet_profile과 meal_timeline 제안을 함께 구성해 주세요.',
     '   - todayMealTimeline이 컨텍스트에 이미 있을 때 부분 수정(예: 저녁만 변경)을 제안하면, 이미 먹은 끼니(status: "completed")의 상태와 항목을 초기화하지 말고 그대로 유지하며, revision은 현재 값보다 1 이상 크게 설정하세요.',
     '   - todayWorkoutPlan, dynamicFormSchemas, activeA2uiSurfaces가 이미 있을 때도 새 제안의 revision(또는 version)을 기존 값보다 1 이상 크게 설정하고, proposalId는 매번 고유하게 생성하세요.',
@@ -1098,6 +1105,47 @@ export function normalizeChatProposalsForReply(
               finishedAt,
               existingTs,
               proposal.plan.generatedAt,
+            ),
+          },
+        };
+      }
+      case 'workout_log_completion': {
+        let latestExistingTs: string | undefined;
+        let latestExistingMs = -Infinity;
+        const considerTs = (candidate: string | undefined): void => {
+          if (!candidate) return;
+          const ms = Date.parse(candidate);
+          if (Number.isFinite(ms) && ms > latestExistingMs) {
+            latestExistingMs = ms;
+            latestExistingTs = candidate;
+          }
+        };
+        const workoutSnaps = db.listSnapshots('workout_session', {
+          includeDeleted: true,
+          limit: 100,
+        });
+        for (const snap of workoutSnaps) {
+          if (snap.deleted) {
+            considerTs(snap.updatedAt);
+            continue;
+          }
+          const snapDate =
+            snap.payload && typeof snap.payload.dateISO === 'string'
+              ? snap.payload.dateISO
+              : null;
+          if (snapDate !== proposal.completion.dateISO) continue;
+          considerTs(getSnapshotTimestamp(snap, 'updatedAt'));
+          considerTs(snap.updatedAt);
+        }
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          completion: {
+            ...proposal.completion,
+            updatedAt: nextMonotonicIsoTimestampHub(
+              finishedAt,
+              latestExistingTs,
+              proposal.completion.updatedAt,
             ),
           },
         };

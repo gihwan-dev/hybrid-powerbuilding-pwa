@@ -21,7 +21,11 @@ import {
   HubChatAiOutputSchema,
   type HubChatAiOutput,
 } from './chat-output-json-schema';
-import { AiChatPipeline, buildRecentDietHistoryContext } from './chat-pipeline';
+import {
+  AiChatPipeline,
+  buildChatContextBundle,
+  buildRecentDietHistoryContext,
+} from './chat-pipeline';
 import { AiPipeline } from './pipeline';
 import { AiRunQueue } from './queue';
 import {
@@ -1739,6 +1743,406 @@ process.stdout.write(JSON.stringify({
       expect(
         cycleProp.proposal.proposalId.startsWith('cycle_prop_reused_'),
       ).toBe(true);
+    }
+
+    db.close();
+  });
+
+  it('supports 7th proposal kind workout_log_completion in HUB_CHAT_AI_OUTPUT_JSON_SCHEMA, prompt guidance, monotonic normalization, non-mutating safety gate, and next-turn workout context', async () => {
+    // 1. Verify JSON schema includes all 7 proposal variants including workout_log_completion
+    const proposalsProp = HUB_CHAT_AI_OUTPUT_JSON_SCHEMA.properties as Record<
+      string,
+      {
+        items?: {
+          anyOf?: Array<{
+            additionalProperties?: boolean;
+            properties?: Record<
+              string,
+              {
+                enum?: string[];
+                additionalProperties?: boolean;
+                properties?: Record<
+                  string,
+                  {
+                    pattern?: string;
+                    items?: {
+                      additionalProperties?: boolean;
+                      properties?: Record<string, { pattern?: string }>;
+                    };
+                  }
+                >;
+              }
+            >;
+          }>;
+        };
+      }
+    >;
+    const variants = proposalsProp.proposals?.items?.anyOf ?? [];
+    expect(variants).toHaveLength(7);
+
+    const completionVariant = variants.find((v) =>
+      v.properties?.kind?.enum?.includes('workout_log_completion'),
+    );
+    expect(completionVariant).toBeDefined();
+    expect(completionVariant?.additionalProperties).toBe(false);
+    expect(completionVariant?.properties?.completion?.additionalProperties).toBe(
+      false,
+    );
+    expect(
+      completionVariant?.properties?.completion?.properties?.updatedAt?.pattern,
+    ).toBe(ISO_TIMESTAMP_PATTERN.source);
+
+    // 2. Seed existing workout_session + joint pain risk (NRS 7) + existing proposalId
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_existing_workout_1',
+        entityType: 'workout_session',
+        entityKey: 'pt_prev_1',
+        payload: {
+          id: 'pt_prev_1',
+          dateISO: '2026-12-29',
+          dayKey: 'tue',
+          cycleWeek: 2,
+          title: '오전 세션',
+          updatedAt: '2026-12-29T10:30:00.000Z',
+          exercises: [
+            {
+              exerciseId: 'pullup',
+              exerciseName: '풀업',
+              role: 'accessory',
+              usedAlternative: false,
+              sets: [
+                {
+                  setNumber: 1,
+                  weightKg: 0,
+                  actualReps: 10,
+                  rir: 2,
+                  completed: true,
+                },
+              ],
+            },
+          ],
+        },
+        clientUpdatedAt: '2026-12-29T10:30:00.000Z',
+      },
+      'client-1',
+      '2026-12-29T10:30:00.000Z',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_pain_shoulder_1',
+        entityType: 'body_checkin',
+        entityKey: '2026-12-29',
+        payload: {
+          dateISO: '2026-12-29',
+          updatedAt: '2026-12-29T07:00:00.000Z',
+          jointPain: [{ area: 'shoulder', score: 7 }],
+        },
+        clientUpdatedAt: '2026-12-29T07:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-29T07:00:00.000Z',
+    );
+
+    // Existing assistant message with colliding proposalId
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_prev_prop_msg',
+        entityType: 'chat_message',
+        entityKey: 'msg_ai_prev_pt',
+        payload: {
+          messageId: 'msg_ai_prev_pt',
+          role: 'assistant',
+          text: '이전 응답',
+          createdAt: '2026-12-29T09:00:00.000Z',
+          status: 'completed',
+          proposals: [
+            {
+              kind: 'workout_log_completion',
+              proposalId: 'prop_pt_dup',
+              summary: '이전 완료 제안',
+              completion: {
+                dateISO: '2026-12-28',
+                title: '이전 PT',
+                sessionKind: 'pt',
+                mergeMode: 'replace',
+                exercises: [
+                  {
+                    exerciseId: 'cable_row',
+                    name: '케이블 로우',
+                    muscleGroup: 'back',
+                    sets: [{ setNumber: 1, weightKg: 35, reps: 12 }],
+                  },
+                ],
+                updatedAt: '2026-12-28T11:00:00.000Z',
+              },
+            },
+          ],
+        },
+        clientUpdatedAt: '2026-12-29T09:00:00.000Z',
+      },
+      'hub-primary',
+      '2026-12-29T09:00:00.000Z',
+    );
+
+    const userMsg: ChatMessage = {
+      messageId: 'msg_user_pt_log',
+      role: 'user',
+      text: '방금 등 PT 끝냈어. 스트레이트 암 풀다운 20kg 20회, 25kg 10회, 30kg 10회, 35kg 10회 2세트 완료 반영해줘.',
+      createdAt: '2026-12-29T10:20:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    let capturedPrompt = '';
+    const chatPipeline = new AiChatPipeline({
+      db,
+      now: () => new Date('2026-12-29T10:25:00.000Z'),
+      cliRunner: async (inv) => {
+        capturedPrompt = inv.stdinInput ?? '';
+        return {
+          stdout: JSON.stringify({
+            replyText: '등 PT 5종목 19세트를 완료 기록 카드로 정리했어요.',
+            proposals: [
+              {
+                kind: 'workout_log_completion',
+                proposalId: 'prop_pt_dup', // Intentionally collides with earlier message
+                summary: '등 PT 5종목 19세트 완료 기록을 오늘 운동에 반영해요.',
+                completion: {
+                  dateISO: '2026-12-29',
+                  title: '등 PT 완료 기록',
+                  sessionKind: 'pt',
+                  mergeMode: 'replace',
+                  durationMinutes: 60,
+                  overallNotes: '견갑 하강과 지면 지지 집중',
+                  exercises: [
+                    {
+                      exerciseId: 'straight_arm_pulldown',
+                      name: '스트레이트 암 풀다운',
+                      muscleGroup: 'back',
+                      note: '팔 진행 방향 발 같이 누르기',
+                      sets: [
+                        { setNumber: 1, weightKg: 20, reps: 20 },
+                        { setNumber: 2, weightKg: 25, reps: 10 },
+                        { setNumber: 3, weightKg: 30, reps: 10 },
+                        { setNumber: 4, weightKg: 35, reps: 10 },
+                        { setNumber: 5, weightKg: 35, reps: 10 },
+                      ],
+                    },
+                    {
+                      exerciseId: 'lat_pulldown',
+                      name: '랫 풀다운',
+                      muscleGroup: 'back',
+                      sets: [
+                        { setNumber: 1, weightKg: 40, reps: 12 },
+                        { setNumber: 2, weightKg: 45, reps: 10 },
+                        { setNumber: 3, weightKg: 50, reps: 10 },
+                        { setNumber: 4, weightKg: 50, reps: 10 },
+                      ],
+                    },
+                    {
+                      exerciseId: 'seated_cable_row',
+                      name: '시티드 케이블 로우',
+                      muscleGroup: 'back',
+                      sets: [
+                        { setNumber: 1, weightKg: 45, reps: 12 },
+                        { setNumber: 2, weightKg: 50, reps: 10 },
+                        { setNumber: 3, weightKg: 55, reps: 10 },
+                        { setNumber: 4, weightKg: 55, reps: 10 },
+                      ],
+                    },
+                    {
+                      exerciseId: 'one_arm_db_row',
+                      name: '원암 덤벨 로우',
+                      muscleGroup: 'back',
+                      sets: [
+                        { setNumber: 1, weightKg: 22, reps: 10 },
+                        { setNumber: 2, weightKg: 24, reps: 10 },
+                        { setNumber: 3, weightKg: 24, reps: 10 },
+                      ],
+                    },
+                    {
+                      exerciseId: 'assisted_pullup',
+                      name: '어시스트 풀업',
+                      muscleGroup: 'back',
+                      sets: [
+                        { setNumber: 1, weightKg: 0, reps: 12 },
+                        { setNumber: 2, weightKg: 0, reps: 10 },
+                        { setNumber: 3, weightKg: 0, reps: 10 },
+                      ],
+                    },
+                  ],
+                  updatedAt: '2026-12-29T10:00:00.000Z', // Older than existing 10:30Z workout_session
+                },
+              },
+            ],
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 12,
+        };
+      },
+    });
+
+    const result = await chatPipeline.replyToUserMessage(userMsg.messageId, {
+      dateISO: '2026-12-29',
+    });
+    expect(result.ok).toBe(true);
+    expect(result.safetyTriggered).toBe(true);
+    expect(result.removedSuggestedWeights).toBe(0);
+    // Prompt explains workout_log_completion vs workout_plan clearly
+    expect(capturedPrompt).toContain('workout_log_completion');
+    expect(capturedPrompt).toContain('mergeMode');
+    // Safety notice prepended to replyText without mutating completed workout weights
+    expect(result.assistantMessage?.text).toContain('안전 안내(자동 적용)');
+
+    const normalized = result.assistantMessage?.proposals?.[0];
+    expect(normalized?.kind).toBe('workout_log_completion');
+    if (normalized?.kind === 'workout_log_completion') {
+      // Deduplicated proposalId
+      expect(normalized.proposalId).not.toBe('prop_pt_dup');
+      expect(normalized.proposalId.startsWith('prop_pt_dup_')).toBe(true);
+      // Monotonic updatedAt strictly above existing 10:30Z snapshot
+      expect(Date.parse(normalized.completion.updatedAt)).toBeGreaterThan(
+        Date.parse('2026-12-29T10:30:00.000Z'),
+      );
+      // Completed weights/sets preserved intact despite joint pain safety gate
+      expect(normalized.completion.exercises).toHaveLength(5);
+      const totalSets = normalized.completion.exercises.reduce(
+        (sum, ex) => sum + ex.sets.length,
+        0,
+      );
+      expect(totalSets).toBe(19);
+      expect(normalized.completion.exercises[0]?.sets[4]?.weightKg).toBe(35);
+    }
+
+    // 3. After applying the PT workout_session to Hub DB, next chat context reads all 5 exercises & 19 sets
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_applied_pt_5ex',
+        entityType: 'workout_session',
+        entityKey: 'pt_workout_20261229_applied',
+        payload: {
+          id: 'pt_workout_20261229_applied',
+          dateISO: '2026-12-29',
+          dayKey: 'tue',
+          cycleWeek: 2,
+          title: '등 PT 완료 기록',
+          sessionKind: 'pt',
+          updatedAt: '2026-12-29T10:31:00.000Z',
+          exercises: [
+            {
+              exerciseId: 'straight_arm_pulldown',
+              exerciseName: '스트레이트 암 풀다운',
+              role: 'accessory',
+              muscleGroup: 'back',
+              usedAlternative: false,
+              sets: Array.from({ length: 5 }, (_, idx) => ({
+                setNumber: idx + 1,
+                weightKg: 20 + idx * 5,
+                actualReps: 10,
+                rir: 2,
+                completed: true,
+              })),
+            },
+          ],
+        },
+        clientUpdatedAt: '2026-12-29T10:31:00.000Z',
+      },
+      'hub-primary',
+      '2026-12-29T10:31:00.000Z',
+    );
+    const nextBundle = buildChatContextBundle(
+      db,
+      '2026-12-29',
+      '2026-12-29T11:00:00.000Z',
+    );
+    expect(
+      nextBundle.recentWorkouts.some(
+        (w) => w.id === 'pt_workout_20261229_applied' && w.title === '등 PT 완료 기록',
+      ),
+    ).toBe(true);
+
+    // 4. [L2] normalizeChatProposalsForReply considers both deleted tombstones and max(payload.updatedAt, snap.updatedAt)
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_tombstone_workout_later',
+        entityType: 'workout_session',
+        entityKey: 'pt_workout_20261229_applied',
+        payload: null,
+        deleted: true,
+        clientUpdatedAt: '2026-12-29T12:00:00.000Z',
+      },
+      'hub-primary',
+      '2026-12-29T12:00:00.000Z',
+    );
+
+    const userMsgAfterTombstone: ChatMessage = {
+      messageId: 'msg_user_after_tombstone',
+      role: 'user',
+      text: '등 PT 기록 다시 반영해줘',
+      createdAt: '2026-12-29T11:50:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsgAfterTombstone);
+
+    const chatPipelineAfterTombstone = new AiChatPipeline({
+      db,
+      now: () => new Date('2026-12-29T11:55:00.000Z'),
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          replyText: '등 PT 기록을 다시 정리했어요.',
+          proposals: [
+            {
+              kind: 'workout_log_completion',
+              proposalId: 'prop_after_tombstone',
+              summary: '등 PT 재반영',
+              completion: {
+                dateISO: '2026-12-29',
+                title: '등 PT 완료 기록',
+                sessionKind: 'pt',
+                mergeMode: 'replace',
+                exercises: [
+                  {
+                    exerciseId: 'lat_pulldown',
+                    name: '랫 풀다운',
+                    muscleGroup: 'back',
+                    sets: [{ setNumber: 1, weightKg: 45, reps: 10 }],
+                  },
+                ],
+                updatedAt: '2026-12-29T11:40:00.000Z',
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 10,
+      }),
+    });
+
+    const afterTombstoneRes = await chatPipelineAfterTombstone.replyToUserMessage(
+      userMsgAfterTombstone.messageId,
+      { dateISO: '2026-12-29' },
+    );
+    expect(afterTombstoneRes.ok).toBe(true);
+    const reissued = afterTombstoneRes.assistantMessage?.proposals?.[0];
+    expect(reissued?.kind).toBe('workout_log_completion');
+    if (reissued?.kind === 'workout_log_completion') {
+      expect(Date.parse(reissued.completion.updatedAt)).toBeGreaterThan(
+        Date.parse('2026-12-29T12:00:00.000Z'),
+      );
     }
 
     db.close();

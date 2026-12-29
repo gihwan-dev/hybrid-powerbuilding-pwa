@@ -13,6 +13,9 @@ import {
   DynamicFormSchemaIdSchema,
   DynamicRecordSchema,
   IsoTimestampSchema,
+  WorkoutLogCompletionSchema,
+  WorkoutLogMergeModeSchema,
+  WorkoutLogSessionKindSchema,
   findPrototypePollutionPaths,
   isForbiddenPrototypeKey,
 } from '@liftlog/sync-protocol';
@@ -157,6 +160,7 @@ export const CompletedSetLogSchema = z.object({
   rir: z.number().min(0).max(10).nullable(),
   completed: z.boolean(),
   e1rmKg: z.number().min(0).optional(),
+  isWarmup: z.boolean().optional(),
 });
 
 export const WeightExerciseLogSchema = z.object({
@@ -164,6 +168,8 @@ export const WeightExerciseLogSchema = z.object({
   exerciseName: z.string(),
   role: SetRoleSchema,
   liftKey: LiftKeySchema.optional(),
+  muscleGroup: z.string().trim().min(1).max(48).optional(),
+  note: z.string().max(400).optional(),
   usedAlternative: z.boolean(),
   alternativeName: z.string().optional(),
   sets: z.array(CompletedSetLogSchema),
@@ -176,8 +182,10 @@ export const WeightSessionLogSchema = z.object({
   templateId: z.string().optional(),
   cycleWeek: CycleWeekSchema,
   title: z.string(),
+  sessionKind: WorkoutLogSessionKindSchema.optional(),
   durationMinutes: z.number().min(0).optional(),
   note: z.string().optional(),
+  updatedAt: IsoTimestampSchema.optional(),
   exercises: z.array(WeightExerciseLogSchema),
 }) satisfies z.ZodType<WeightSessionLog>;
 
@@ -492,6 +500,7 @@ const DynamicFormSchemasMapSchema = createSafeKeyedRecordSchema(
 
 export const AppliedProposalKindSchema = z.enum([
   'workout_plan',
+  'workout_log_completion',
   'meal_timeline',
   'diet_profile',
   'cycle_direction',
@@ -516,6 +525,8 @@ export const AppliedProposalRecordSchema = z.object({
   appliedRevision: z.number().int().min(1).optional(),
   appliedUpdatedAt: IsoTimestampSchema.optional(),
   appliedCycleId: z.string().trim().min(1).max(128).optional(),
+  appliedSessionId: z.string().trim().min(1).max(128).optional(),
+  previousWeightLogs: z.array(WeightSessionLogSchema).max(10).optional(),
   linkedProposalId: AppliedProposalIdSchema.optional(),
 });
 
@@ -678,6 +689,9 @@ export {
   DailyMealTimelineSchema,
   DailyWorkoutExerciseSchema,
   DailyWorkoutPlanSchema,
+  WorkoutLogCompletionSchema,
+  WorkoutLogMergeModeSchema,
+  WorkoutLogSessionKindSchema,
   DietProfileSchema,
   DynamicFormFieldSchema,
   DynamicFormSchemaDefSchema,
@@ -704,6 +718,11 @@ export type {
   DailyMealTimeline,
   DailyWorkoutExercise,
   DailyWorkoutPlan,
+  WorkoutLogCompletion,
+  WorkoutLogCompletionExercise,
+  WorkoutLogCompletionSet,
+  WorkoutLogMergeMode,
+  WorkoutLogSessionKind,
   DietProfile,
   DynamicFieldOption,
   DynamicFieldSafetyTag,

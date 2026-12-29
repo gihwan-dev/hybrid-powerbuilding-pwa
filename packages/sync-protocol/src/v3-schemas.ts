@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   AiCycleProposalSchema,
+  AiDayKeySchema,
   CyclePhaseIdSchema,
   IsoDateSchema,
 } from './ai-schemas';
@@ -621,12 +622,201 @@ export const DietProfileSchema = z
 
 export type DietProfile = z.infer<typeof DietProfileSchema>;
 
+function createSafeObjectPrecheck(rootPath: string) {
+  return z
+    .custom<Record<string, unknown>>(
+      (raw) => raw !== null && typeof raw === 'object' && !Array.isArray(raw),
+      { message: `${rootPath} must be a plain object` },
+    )
+    .superRefine((raw, ctx) => {
+      const protoPaths = findPrototypePollutionPaths(raw, rootPath);
+      for (const path of protoPaths) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Forbidden prototype pollution key at ${path}`,
+        });
+      }
+      const secretIssues = findSecretIssuesInPayload(raw, rootPath);
+      for (const issue of secretIssues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${issue.path}: ${issue.reason}`,
+        });
+      }
+    });
+}
+
+export const WORKOUT_LOG_SESSION_KINDS = [
+  'pt',
+  'ai_dynamic',
+  'manual',
+] as const;
+
+export type WorkoutLogSessionKind = (typeof WORKOUT_LOG_SESSION_KINDS)[number];
+export const WorkoutLogSessionKindSchema = z.enum(WORKOUT_LOG_SESSION_KINDS);
+
+export const WORKOUT_LOG_MERGE_MODES = ['replace', 'append'] as const;
+export type WorkoutLogMergeMode = (typeof WORKOUT_LOG_MERGE_MODES)[number];
+export const WorkoutLogMergeModeSchema = z.enum(WORKOUT_LOG_MERGE_MODES);
+
+export const WORKOUT_EXERCISE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,79}$/;
+export const WORKOUT_SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_:-]{0,127}$/;
+
+const SafeProposalIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key')
+  .refine(
+    (v) => findSecretIssuesInPayload({ proposalId: v }, 'proposalId').length === 0,
+    'Forbidden secret value in proposalId',
+  );
+
+const SafeProposalSummarySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(240)
+  .refine(
+    (v) => findSecretIssuesInPayload({ summary: v }, 'summary').length === 0,
+    'Forbidden secret value in summary',
+  );
+
+export const WorkoutLogCompletionSetSchema = z
+  .object({
+    setNumber: z.number().int().min(1).max(30),
+    weightKg: z.number().finite().min(0).max(1000),
+    reps: z.number().int().min(1).max(200),
+    rir: z.number().finite().min(0).max(10).optional(),
+    isWarmup: z.boolean().optional(),
+  })
+  .strict();
+
+export type WorkoutLogCompletionSet = z.infer<
+  typeof WorkoutLogCompletionSetSchema
+>;
+
+export const WorkoutLogCompletionExerciseSchema = z
+  .object({
+    exerciseId: z
+      .string()
+      .trim()
+      .regex(
+        WORKOUT_EXERCISE_ID_REGEX,
+        'exerciseId must match /^[a-z0-9][a-z0-9_-]{0,79}$/',
+      )
+      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+    name: z.string().trim().min(1).max(100),
+    muscleGroup: z.string().trim().min(1).max(48),
+    note: z.string().max(300).optional(),
+    sets: z.array(WorkoutLogCompletionSetSchema).min(1).max(20),
+  })
+  .strict();
+
+export type WorkoutLogCompletionExercise = z.infer<
+  typeof WorkoutLogCompletionExerciseSchema
+>;
+
+export const WorkoutLogCompletionSchema = createSafeObjectPrecheck(
+  'workoutLogCompletion',
+).pipe(
+  z
+    .object({
+      dateISO: IsoDateSchema,
+      title: z.string().trim().min(1).max(120),
+      sessionKind: WorkoutLogSessionKindSchema.default('pt'),
+      mergeMode: WorkoutLogMergeModeSchema.default('replace'),
+      durationMinutes: z.number().int().min(1).max(360).optional(),
+      overallNotes: z.string().max(600).optional(),
+      exercises: z.array(WorkoutLogCompletionExerciseSchema).min(1).max(20),
+      updatedAt: IsoTimestampSchema,
+    })
+    .strict(),
+);
+
+export type WorkoutLogCompletion = z.infer<typeof WorkoutLogCompletionSchema>;
+
+export const WorkoutSessionSyncSetSchema = z
+  .object({
+    setNumber: z.number().int().min(1).max(50),
+    weightKg: z.number().finite().min(0).max(1000),
+    actualReps: z.number().int().min(0).max(500),
+    distanceMeters: z.number().finite().min(0).max(10000).optional(),
+    rir: z.number().finite().min(0).max(10).nullable(),
+    completed: z.boolean(),
+    e1rmKg: z.number().finite().min(0).max(1000).optional(),
+    isWarmup: z.boolean().optional(),
+  })
+  .strict();
+
+export const WorkoutSessionSyncExerciseSchema = z
+  .object({
+    exerciseId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+    exerciseName: z.string().trim().min(1).max(120),
+    role: z.enum(['top', 'backoff', 'primer', 'accessory', 'carry']),
+    liftKey: z.enum(['bench', 'squat', 'deadlift', 'ohp']).optional(),
+    muscleGroup: z.string().trim().min(1).max(48).optional(),
+    note: z.string().max(400).optional(),
+    usedAlternative: z.boolean(),
+    alternativeName: z.string().trim().min(1).max(120).optional(),
+    sets: z.array(WorkoutSessionSyncSetSchema).min(1).max(30),
+  })
+  .strict();
+
+export const WorkoutSessionSyncSchema = createSafeObjectPrecheck(
+  'workoutSession',
+).pipe(
+  z
+    .object({
+      id: z
+        .string()
+        .trim()
+        .regex(
+          WORKOUT_SESSION_ID_REGEX,
+          'Workout session id must match /^[a-zA-Z0-9][a-zA-Z0-9_:-]{0,127}$/',
+        )
+        .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+      dateISO: IsoDateSchema,
+      dayKey: AiDayKeySchema,
+      templateId: z.string().trim().min(1).max(128).optional(),
+      cycleWeek: z.union([
+        z.literal(1),
+        z.literal(2),
+        z.literal(3),
+        z.literal(4),
+        z.literal(5),
+        z.literal(6),
+      ]),
+      title: z.string().trim().min(1).max(120),
+      sessionKind: WorkoutLogSessionKindSchema.optional(),
+      durationMinutes: z.number().finite().min(0).max(600).optional(),
+      note: z.string().max(1000).optional(),
+      updatedAt: IsoTimestampSchema.optional(),
+      exercises: z.array(WorkoutSessionSyncExerciseSchema).min(1).max(30),
+    })
+    .strict(),
+);
+
+export type WorkoutSessionSync = z.infer<typeof WorkoutSessionSyncSchema>;
+
 export const ChatProposalSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('workout_plan'),
     proposalId: z.string().trim().min(1).max(128),
     summary: z.string().trim().min(1).max(240),
     plan: DailyWorkoutPlanSchema,
+  }),
+  z.object({
+    kind: z.literal('workout_log_completion'),
+    proposalId: SafeProposalIdSchema,
+    summary: SafeProposalSummarySchema,
+    completion: WorkoutLogCompletionSchema,
   }),
   z.object({
     kind: z.literal('meal_timeline'),
@@ -679,30 +869,6 @@ export const AiActivityStepKindSchema = z.enum(AI_ACTIVITY_STEP_KINDS);
 export const AI_ACTIVITY_STEP_STATUSES = ['running', 'done', 'error'] as const;
 export type AiActivityStepStatus = (typeof AI_ACTIVITY_STEP_STATUSES)[number];
 export const AiActivityStepStatusSchema = z.enum(AI_ACTIVITY_STEP_STATUSES);
-
-function createSafeObjectPrecheck(rootPath: string) {
-  return z
-    .custom<Record<string, unknown>>(
-      (raw) => raw !== null && typeof raw === 'object' && !Array.isArray(raw),
-      { message: `${rootPath} must be a plain object` },
-    )
-    .superRefine((raw, ctx) => {
-      const protoPaths = findPrototypePollutionPaths(raw, rootPath);
-      for (const path of protoPaths) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: `Forbidden prototype pollution key at ${path}`,
-        });
-      }
-      const secretIssues = findSecretIssuesInPayload(raw, rootPath);
-      for (const issue of secretIssues) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: `${issue.path}: ${issue.reason}`,
-        });
-      }
-    });
-}
 
 export const AiActivityStepSchema = createSafeObjectPrecheck('activityStep').pipe(
   z

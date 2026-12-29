@@ -26,6 +26,7 @@ import { A2UISurfaceSlot } from '../a2ui';
 import {
   CycleConsultView,
   cancelAiGenerationTask,
+  formatCompletedExerciseSetsSummary,
   nextMonotonicIsoTimestamp,
   persistV3EntityToLocalHub,
   requestGenerateTodayPlans,
@@ -157,6 +158,56 @@ export function TodayView({
     );
     return sorted[0] ?? null;
   }, [weightLogs]);
+
+  const todayCompletedWorkouts = useMemo(
+    () => weightLogs.filter((log) => log.dateISO === todayISO),
+    [weightLogs, todayISO],
+  );
+
+  const todayCompletedSummary = useMemo(() => {
+    if (todayCompletedWorkouts.length === 0) return null;
+    const exercises = todayCompletedWorkouts.flatMap((log) =>
+      log.exercises.map((ex, idx) => ({
+        key: `${log.id}-${ex.exerciseId}-${idx}`,
+        name: ex.alternativeName ?? ex.exerciseName,
+        sets: ex.sets.filter((s) => s.completed),
+        note: ex.note,
+      })),
+    );
+    const totalSets = exercises.reduce((sum, ex) => sum + ex.sets.length, 0);
+    const totalVolumeKg = Math.round(
+      exercises.reduce(
+        (sum, ex) =>
+          sum + ex.sets.reduce((acc, s) => acc + s.weightKg * s.actualReps, 0),
+        0,
+      ),
+    );
+    const totalDuration = todayCompletedWorkouts.reduce(
+      (sum, log) => sum + (log.durationMinutes ?? 0),
+      0,
+    );
+    const titles = todayCompletedWorkouts
+      .map((log) => log.title.trim())
+      .filter(Boolean);
+    const combinedTitle =
+      titles.length > 0 ? titles.join(' + ') : '오늘 완료한 운동';
+    const notes = todayCompletedWorkouts
+      .map((log) => log.note?.trim())
+      .filter((n): n is string => Boolean(n));
+    const hasPt = todayCompletedWorkouts.some(
+      (log) => log.sessionKind === 'pt',
+    );
+    return {
+      title: combinedTitle,
+      hasPt,
+      exerciseCount: exercises.length,
+      setCount: totalSets,
+      totalVolumeKg,
+      totalDuration,
+      note: notes.join(' / '),
+      exercises,
+    };
+  }, [todayCompletedWorkouts]);
 
   const recentJointSummary = useMemo(() => {
     const logs = Object.values(bodyCheckInLogs)
@@ -372,7 +423,118 @@ export function TodayView({
               aria-label="오늘의 AI 운동"
               className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] @[640px]:h-full @[640px]:min-h-0 @[640px]:gap-4 @[640px]:space-y-0"
             >
-            {todayWorkoutPlan ? (
+            {todayCompletedSummary ? (
+              <>
+                <div className="flex flex-col space-y-3 lg:min-h-0 lg:flex-1">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F8F0] px-2.5 py-1 text-[12px] font-bold text-[#03B26C]">
+                        <CheckCircle2
+                          className="h-3.5 w-3.5"
+                          aria-hidden="true"
+                        />
+                        <span>오늘 운동 완료</span>
+                      </span>
+                      {todayCompletedSummary.hasPt ? (
+                        <span className="inline-flex items-center rounded-full bg-[#E8F3FF] px-2.5 py-1 text-[11px] font-bold text-[#0064FF]">
+                          PT
+                        </span>
+                      ) : null}
+                    </div>
+                    {todayCompletedSummary.totalDuration > 0 ? (
+                      <span className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                        {todayCompletedSummary.totalDuration}분 완료
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="shrink-0 space-y-1">
+                    <h2 className="text-[19px] font-bold tracking-tight text-[#191F28]">
+                      {todayCompletedSummary.title}
+                    </h2>
+                    {todayCompletedSummary.note ? (
+                      <p className="text-[13px] leading-relaxed text-[#6B7684]">
+                        {todayCompletedSummary.note}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap gap-1.5 tabular-nums">
+                    <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1 text-[12px] font-bold text-[#191F28]">
+                      {todayCompletedSummary.exerciseCount}개 종목
+                    </span>
+                    <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1 text-[12px] font-bold text-[#191F28]">
+                      {todayCompletedSummary.setCount}세트
+                    </span>
+                    <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF]">
+                      총 볼륨 {todayCompletedSummary.totalVolumeKg.toLocaleString()} kg
+                    </span>
+                  </div>
+
+                  {todayCompletedSummary.exercises.length > 0 ? (
+                    <OverlayScrollArea
+                      orientation="vertical"
+                      className="@[640px]:min-h-0 @[640px]:flex-1"
+                    >
+                      <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
+                        {todayCompletedSummary.exercises.map((ex) => (
+                          <li key={ex.key} className="space-y-0.5 py-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-semibold text-[#191F28]">
+                                {ex.name}
+                              </span>
+                              <span className="shrink-0 whitespace-nowrap text-[12px] font-bold text-[#4E5968] tabular-nums">
+                                {ex.sets.length}세트
+                              </span>
+                            </div>
+                            <p className="break-words text-[12px] font-medium text-[#6B7684] tabular-nums">
+                              {formatCompletedExerciseSetsSummary(ex.sets)}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    </OverlayScrollArea>
+                  ) : null}
+                </div>
+
+                <div className="shrink-0 space-y-2 pt-1">
+                  {todayWorkoutPlan ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHapticSuccess();
+                        onStartWorkout?.(todayWorkoutPlan);
+                      }}
+                      className="flex min-h-11 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
+                    >
+                      {hasActiveWorkoutDraft
+                        ? '진행 중인 운동 이어하기'
+                        : '추가 운동 시작하기'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={isGeneratingWorkout}
+                    onClick={() => void handleGenerateWorkout()}
+                    className="flex min-h-10 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[12px] bg-[#F2F4F6] px-4 text-[13px] font-bold text-[#4E5968] transition-colors hover:bg-[#E5E8EB] hover:text-[#191F28] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {isGeneratingWorkout ? (
+                      <>
+                        <Loader2
+                          className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0064FF]"
+                          aria-hidden="true"
+                        />
+                        <span className="text-[#0064FF] tabular-nums">
+                          AI가 오늘 운동을 만들고 있어요 ({workoutElapsed}초)
+                        </span>
+                      </>
+                    ) : (
+                      <span>AI와 추가 운동 짜기</span>
+                    )}
+                  </button>
+                </div>
+              </>
+            ) : todayWorkoutPlan ? (
               <>
                 <div className="flex flex-col space-y-3 lg:min-h-0 lg:flex-1">
                   <div className="flex shrink-0 items-center gap-1.5">

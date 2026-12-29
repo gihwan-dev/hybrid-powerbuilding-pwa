@@ -2,6 +2,7 @@ import { Calendar, Clock, Dumbbell } from 'lucide-react';
 import { useMemo } from 'react';
 import { FullHeightPage, OverlayScrollArea } from '../../components/ui';
 import { useWorkoutStore } from '../../store/workout-store';
+import { formatCompletedExerciseSetsSummary } from '../coach/proposal-apply';
 
 export interface WorkoutHistoryViewProps {
   onGoToday: () => void;
@@ -79,10 +80,17 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <p className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#6B7684] tabular-nums">
-                      <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{log.dateISO}</span>
-                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <p className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                        <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{log.dateISO}</span>
+                      </p>
+                      {log.sessionKind === 'pt' ? (
+                        <span className="rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[10px] font-bold text-[#0064FF]">
+                          PT
+                        </span>
+                      ) : null}
+                    </div>
                     <h2 className="mt-0.5 text-[16px] font-bold text-[#191F28]">
                       {log.title}
                     </h2>
@@ -107,19 +115,34 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
                 ) : null}
 
                 <ul className="divide-y divide-[#F2F4F6] text-[13px]">
-                  {log.exercises.map((ex) => (
-                    <li
-                      key={`${log.id}-${ex.exerciseId}`}
-                      className="flex items-center justify-between gap-2 py-1.5"
-                    >
-                      <span className="truncate font-semibold text-[#191F28]">
-                        {ex.alternativeName ?? ex.exerciseName}
-                      </span>
-                      <span className="shrink-0 whitespace-nowrap text-[#6B7684] tabular-nums">
-                        {ex.sets.filter((s) => s.completed).length}세트
-                      </span>
-                    </li>
-                  ))}
+                  {log.exercises.map((ex, idx) => {
+                    const completedSets = ex.sets.filter((s) => s.completed);
+                    return (
+                      <li
+                        key={`${log.id}-${ex.exerciseId}-${idx}`}
+                        className="space-y-0.5 py-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-semibold text-[#191F28]">
+                            {ex.alternativeName ?? ex.exerciseName}
+                          </span>
+                          <span className="shrink-0 whitespace-nowrap text-[#6B7684] tabular-nums">
+                            {completedSets.length}세트
+                          </span>
+                        </div>
+                        {completedSets.length > 0 ? (
+                          <p className="break-words text-[12px] font-medium text-[#6B7684] tabular-nums">
+                            {formatCompletedExerciseSetsSummary(completedSets)}
+                          </p>
+                        ) : null}
+                        {ex.note ? (
+                          <p className="break-words text-[11px] text-[#8B95A1]">
+                            메모: {ex.note}
+                          </p>
+                        ) : null}
+                      </li>
+                    );
+                  })}
                 </ul>
               </article>
             );

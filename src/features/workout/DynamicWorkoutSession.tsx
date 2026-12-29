@@ -21,6 +21,7 @@ import type { WeightExerciseLog } from '../../domain/types';
 import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { useWorkoutStore } from '../../store/workout-store';
 import {
+  persistV3EntityToLocalHub,
   sendCoachChatMessage,
   useAiGenerationStore,
   useElapsedSeconds,
@@ -379,6 +380,7 @@ export function DynamicWorkoutSession({
           exerciseName: ex.name,
           role: liftKey ? 'top' : 'accessory',
           ...(liftKey ? { liftKey } : {}),
+          ...(ex.muscleGroup ? { muscleGroup: ex.muscleGroup } : {}),
           usedAlternative: false,
           sets: doneSets.map((s) => {
             const safeWeight = Math.max(0, Number(s.weightKg.toFixed(2)));
@@ -420,6 +422,18 @@ export function DynamicWorkoutSession({
     if (!savedSummary) {
       toast.error('운동 기록을 저장하지 못했어요. 입력값을 확인해 주세요');
       return;
+    }
+
+    const persistedSession = useWorkoutStore
+      .getState()
+      .weightLogs.find((item) => item.id === savedSummary.sessionId);
+    if (persistedSession) {
+      persistV3EntityToLocalHub(
+        'workout_session',
+        persistedSession.id,
+        persistedSession,
+        persistedSession.updatedAt,
+      );
     }
 
     triggerHapticSuccess();
