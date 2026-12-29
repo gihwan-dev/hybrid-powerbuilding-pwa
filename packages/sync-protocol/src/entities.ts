@@ -10,6 +10,13 @@ export const CLIENT_WRITABLE_ENTITY_TYPES = [
   'coach_request',
   'profile_snapshot',
   'active_cycle',
+  'chat_message',
+  'daily_workout_plan',
+  'daily_meal_timeline',
+  'diet_profile',
+  'a2ui_surface',
+  'dynamic_form_schema',
+  'dynamic_record',
 ] as const;
 
 export const HUB_ONLY_ENTITY_TYPES = [

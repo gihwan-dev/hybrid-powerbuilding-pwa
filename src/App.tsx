@@ -8,7 +8,7 @@ import {
   UtensilsCrossed,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { Toast } from './components/ui';
+import { AppToaster, Toast } from './components/ui';
 import { CoachView } from './features/coach';
 import { DashboardView } from './features/dashboard';
 import { DietView } from './features/diet';
@@ -375,6 +375,7 @@ export default function App() {
       {isWorkoutOverlayOpen ? <WorkoutSessionOverlay /> : null}
 
       <Toast />
+      <AppToaster />
     </div>
   );
 }

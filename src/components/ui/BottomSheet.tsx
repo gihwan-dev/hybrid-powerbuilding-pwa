@@ -1,9 +1,38 @@
 import { X } from 'lucide-react';
-import { motion, useReducedMotion } from 'framer-motion';
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  type ReactNode,
+} from 'react';
+import { Drawer } from 'vaul';
 
+const NestedBottomSheetContext = createContext(false);
 const openSheetStack: string[] = [];
-let savedBodyOverflow: string | null = null;
+
+function ensureMatchMediaForDrawer(): void {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia !== 'function'
+  ) {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+}
 
 export interface BottomSheetProps {
   open: boolean;
@@ -12,6 +41,7 @@ export interface BottomSheetProps {
   description?: string;
   hideCloseButton?: boolean;
   closeLabel?: string;
+  dismissible?: boolean;
   children: ReactNode;
 }
 
@@ -22,177 +52,103 @@ export function BottomSheet({
   description,
   hideCloseButton = false,
   closeLabel = '닫기',
+  dismissible = true,
   children,
 }: BottomSheetProps) {
+  ensureMatchMediaForDrawer();
+
   const sheetId = useId();
-  const titleId = useId();
-  const descriptionId = useId();
-  const shouldReduceMotion = useReducedMotion();
-  const panelRef = useRef<HTMLDivElement>(null);
-  const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const isNested = useContext(NestedBottomSheetContext);
+  const DrawerRoot = isNested ? Drawer.NestedRoot : Drawer.Root;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
 
-    const activeElement = document.activeElement;
-    previousActiveElementRef.current =
-      activeElement instanceof HTMLElement ? activeElement : null;
-
-    if (openSheetStack.length === 0) {
-      savedBodyOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-    }
     openSheetStack.push(sheetId);
 
-    panelRef.current?.focus();
-
-    const isTopmostSheet = () =>
-      openSheetStack[openSheetStack.length - 1] === sheetId;
-
-    const getFocusableElements = (): HTMLElement[] => {
-      const root = panelRef.current;
-      if (!root) return [];
-      const selector = [
-        'a[href]',
-        'button:not([disabled])',
-        'input:not([disabled])',
-        'select:not([disabled])',
-        'textarea:not([disabled])',
-        '[tabindex]:not([tabindex="-1"])',
-      ].join(',');
-      return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
-        (el) => !el.hasAttribute('aria-hidden'),
-      );
-    };
-
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isTopmostSheet()) return;
+      if (event.key !== 'Escape') return;
+      if (!dismissible) return;
+      if (openSheetStack[openSheetStack.length - 1] !== sheetId) return;
 
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
-
-      if (event.key === 'Tab') {
-        const focusables = getFocusableElements();
-        if (focusables.length === 0) {
-          event.preventDefault();
-          panelRef.current?.focus();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (!first || !last) return;
-
-        const current = document.activeElement;
-        const root = panelRef.current;
-        if (!root || !(current instanceof Node) || !root.contains(current)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-          return;
-        }
-
-        if (event.shiftKey && (current === first || current === root)) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && current === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseRef.current();
     };
 
     window.addEventListener('keydown', handleKeyDown);
-
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
-      const stackIdx = openSheetStack.lastIndexOf(sheetId);
-      if (stackIdx !== -1) {
-        openSheetStack.splice(stackIdx, 1);
-      }
-      if (openSheetStack.length === 0 && savedBodyOverflow !== null) {
-        document.body.style.overflow = savedBodyOverflow;
-        savedBodyOverflow = null;
-      }
-      const previousTrigger = previousActiveElementRef.current;
-      previousActiveElementRef.current = null;
-      if (previousTrigger && document.contains(previousTrigger)) {
-        previousTrigger.focus();
+      const idx = openSheetStack.lastIndexOf(sheetId);
+      if (idx !== -1) {
+        openSheetStack.splice(idx, 1);
       }
     };
-  }, [open, sheetId]);
-
-  if (!open) {
-    return null;
-  }
-
-  const motionProps = shouldReduceMotion
-    ? {
-        initial: { opacity: 0 },
-        animate: { opacity: 1 },
-        transition: { duration: 0.15 },
-      }
-    : {
-        initial: { y: '100%' },
-        animate: { y: 0 },
-        transition: { type: 'spring' as const, duration: 0.26, bounce: 0 },
-      };
+  }, [open, sheetId, dismissible]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center">
-      <div
-        aria-hidden="true"
-        onClick={onClose}
-        className="fixed inset-0 bg-[#191F28]/45"
-      />
-      <motion.div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={description ? descriptionId : undefined}
-        tabIndex={-1}
-        {...motionProps}
-        className="relative z-10 w-full max-w-lg max-h-[88dvh] overflow-y-auto overscroll-contain rounded-t-[28px] bg-white px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] text-[#191F28] focus:outline-none"
-      >
-        <div
-          aria-hidden="true"
-          className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-[#E5E8EB]"
-        />
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 pt-1">
-            <h2
-              id={titleId}
-              className="text-[19px] font-bold leading-snug tracking-tight text-[#191F28]"
-            >
-              {title}
-            </h2>
-            {description ? (
-              <p
-                id={descriptionId}
-                className="mt-1 text-[14px] leading-relaxed text-[#4E5968]"
+    <DrawerRoot
+      open={open}
+      dismissible={dismissible}
+      repositionInputs={false}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          onClose();
+        }
+      }}
+    >
+      <Drawer.Portal>
+        <Drawer.Overlay className="fixed inset-0 z-50 bg-[#191F28]/45 backdrop-blur-[1px]" />
+        <Drawer.Content
+          onEscapeKeyDown={(event) => {
+            event.preventDefault();
+          }}
+          className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[88dvh] w-full max-w-lg flex-col rounded-t-[28px] bg-white px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] text-[#191F28] shadow-[0_-12px_36px_rgba(25,31,40,0.14)] focus:outline-none"
+        >
+          <div className="mx-auto mb-3 flex shrink-0 justify-center">
+            <Drawer.Handle
+              aria-hidden="true"
+              className="h-1.5 w-10 rounded-full bg-[#E5E8EB]"
+            />
+          </div>
+
+          <div className="flex shrink-0 items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 pt-1">
+              <Drawer.Title className="text-[19px] font-bold leading-snug tracking-tight text-[#191F28]">
+                {title}
+              </Drawer.Title>
+              {description ? (
+                <Drawer.Description className="mt-1 text-[14px] leading-relaxed text-[#6B7684]">
+                  {description}
+                </Drawer.Description>
+              ) : (
+                <Drawer.Description className="sr-only">
+                  {title}
+                </Drawer.Description>
+              )}
+            </div>
+
+            {!hideCloseButton ? (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={closeLabel}
+                className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#6B7684] transition-transform duration-150 hover:bg-[#F2F4F6] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
               >
-                {description}
-              </p>
+                <X className="h-5 w-5" aria-hidden="true" />
+              </button>
             ) : null}
           </div>
-          {!hideCloseButton ? (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={closeLabel}
-              className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#4E5968] hover:bg-[#F2F4F6] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              <X className="h-5 w-5" aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
-        <div className="mt-4">{children}</div>
-      </motion.div>
-    </div>
+
+          <NestedBottomSheetContext.Provider value={true}>
+            <div className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              {children}
+            </div>
+          </NestedBottomSheetContext.Provider>
+        </Drawer.Content>
+      </Drawer.Portal>
+    </DrawerRoot>
   );
 }

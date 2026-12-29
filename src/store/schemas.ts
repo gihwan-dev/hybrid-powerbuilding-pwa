@@ -1,3 +1,16 @@
+import {
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  ChatMessageSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutPlanSchema,
+  DietProfileSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicFormSchemaIdSchema,
+  DynamicRecordSchema,
+  findPrototypePollutionPaths,
+  isForbiddenPrototypeKey,
+} from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
   AiCoachReportSchema,
@@ -377,6 +390,98 @@ export const LastCompletedSummarySchema = z.object({
   sbdTotalKg: z.number().min(0),
 });
 
+function createSafeKeyedRecordSchema<
+  KeySchema extends z.ZodType<string>,
+  ValSchema extends z.ZodTypeAny,
+>(
+  keySchema: KeySchema,
+  valSchema: ValSchema,
+  fieldLabel: string,
+  checkEntry: (
+    key: string,
+    value: z.infer<ValSchema>,
+    ctx: z.RefinementCtx,
+  ) => void,
+) {
+  return z
+    .custom<Record<string, unknown>>(
+      (raw) => raw !== null && typeof raw === 'object' && !Array.isArray(raw),
+      { message: `${fieldLabel} must be a plain object` },
+    )
+    .superRefine((raw, ctx) => {
+      const protoPaths = findPrototypePollutionPaths(raw, fieldLabel);
+      for (const path of protoPaths) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Forbidden prototype key at ${path}`,
+        });
+      }
+      for (const key of Object.getOwnPropertyNames(raw)) {
+        if (isForbiddenPrototypeKey(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: `Forbidden prototype key "${key}"`,
+          });
+        }
+      }
+    })
+    .pipe(z.record(keySchema, valSchema))
+    .superRefine((record, ctx) => {
+      for (const [key, value] of Object.entries(record)) {
+        checkEntry(key, value, ctx);
+      }
+    });
+}
+
+const A2UISurfacesMapSchema = createSafeKeyedRecordSchema(
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  'a2uiSurfaces',
+  (key, surface, ctx) => {
+    if (surface.surfaceId !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key, 'surfaceId'],
+        message: `Surface key "${key}" must match surfaceId "${surface.surfaceId}"`,
+      });
+    }
+  },
+);
+
+const A2UISurfaceHistoryMapSchema = createSafeKeyedRecordSchema(
+  A2UISurfaceIdSchema,
+  z.array(A2UISurfaceSchema).max(5),
+  'a2uiSurfaceHistory',
+  (key, history, ctx) => {
+    for (let i = 0; i < history.length; i += 1) {
+      const surface = history[i]!;
+      if (surface.surfaceId !== key) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key, i, 'surfaceId'],
+          message: `History key "${key}" must match surfaceId "${surface.surfaceId}"`,
+        });
+      }
+    }
+  },
+);
+
+const DynamicFormSchemasMapSchema = createSafeKeyedRecordSchema(
+  DynamicFormSchemaIdSchema,
+  DynamicFormSchemaDefSchema,
+  'dynamicFormSchemas',
+  (key, schema, ctx) => {
+    if (schema.schemaId !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key, 'schemaId'],
+        message: `Schema key "${key}" must match schemaId "${schema.schemaId}"`,
+      });
+    }
+  },
+);
+
 export const PersistedAppStateSchema = z.object({
   schemaVersion: z.literal(1),
   isDemoMode: z.boolean(),
@@ -410,6 +515,18 @@ export const PersistedAppStateSchema = z.object({
   activeCycle: ActiveMesocycleSchema.nullable().default(null),
   cycleHistory: z.array(MesocycleHistoryEntrySchema).default([]),
   dismissedCycleProposalIds: z.array(z.string()).default([]),
+  // v3 state slice: defaults keep v1/v2 saved data and backups 100% compatible.
+  chatMessages: z.array(ChatMessageSchema).default([]),
+  dailyWorkoutPlans: z.record(IsoDateSchema, DailyWorkoutPlanSchema).default({}),
+  dailyMealTimelines: z
+    .record(IsoDateSchema, DailyMealTimelineSchema)
+    .default({}),
+  dietProfile: DietProfileSchema.nullable().default(null),
+  a2uiSurfaces: A2UISurfacesMapSchema.default({}),
+  a2uiSurfaceHistory: A2UISurfaceHistoryMapSchema.default({}),
+  hiddenA2uiSurfaceIds: z.array(A2UISurfaceIdSchema).default([]),
+  dynamicFormSchemas: DynamicFormSchemasMapSchema.default({}),
+  dynamicRecords: z.array(DynamicRecordSchema).default([]),
 });
 
 export {
@@ -483,6 +600,55 @@ export type {
   AiSessionOverride,
   SyncMeta,
 } from '../domain/ai-plan';
+
+export {
+  A2UI_ACTION_TYPES,
+  A2UI_COMPONENT_TYPES,
+  A2UI_MAX_DEPTH,
+  A2UI_MAX_NODES,
+  A2UI_SURFACE_IDS,
+  A2UIActionTypeSchema,
+  A2UIComponentTypeSchema,
+  A2UINodeSchema,
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  ChatMessageSchema,
+  ChatProposalSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutExerciseSchema,
+  DailyWorkoutPlanSchema,
+  DietProfileSchema,
+  DynamicFormFieldSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicRecordSchema,
+  MealSlotItemSchema,
+  MealSlotSchema,
+} from '@liftlog/sync-protocol';
+export type {
+  A2UIActionType,
+  A2UIComponentType,
+  A2UICreatedBy,
+  A2UINode,
+  A2UISurface,
+  A2UISurfaceId,
+  ChatMessage,
+  ChatMessageStatus,
+  ChatProposal,
+  DailyMealTimeline,
+  DailyWorkoutExercise,
+  DailyWorkoutPlan,
+  DietProfile,
+  DynamicFieldOption,
+  DynamicFieldSafetyTag,
+  DynamicFieldType,
+  DynamicFieldValue,
+  DynamicFormField,
+  DynamicFormSchemaDef,
+  DynamicRecord,
+  MealSlot,
+  MealSlotItem,
+  MealSlotStatus,
+} from '@liftlog/sync-protocol';
 
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 export type ActiveSetDraft = z.infer<typeof ActiveSetDraftSchema>;

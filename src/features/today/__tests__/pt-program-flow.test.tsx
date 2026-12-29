@@ -131,7 +131,7 @@ describe('PT program on the Today tab', () => {
       thu: 'hiit',
     });
     expect(
-      screen.getByRole('button', { name: /수요일 9일 PT/ }),
+      screen.getByRole('button', { name: /수요일 9일 PT/, hidden: true }),
     ).toBeInTheDocument();
 
     fireEvent.click(within(sheet).getByRole('button', { name: '기본 배치로 되돌리기' }));
