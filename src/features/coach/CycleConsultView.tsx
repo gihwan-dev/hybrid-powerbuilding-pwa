@@ -108,13 +108,18 @@ export function CycleConsultView({
   const strategies: readonly StrategyOption[] = [
     {
       id: 'keep',
-      title: activeCycle ? '현재 감량 및 근보존 속도 유지하기' : '감량 근보존 사이클 시작하기',
-      description:
-        '주간 감량 페이스를 유지하면서 관절 부하가 큰 동작만 가볍게 조절해요.',
+      title: activeCycle
+        ? `현재 ${activePhaseLabel} 유지하기`
+        : '감량 근보존 사이클 시작하기',
+      description: activeCycle
+        ? `${progress?.currentWeek ?? 1}주차 페이스를 유지하면서 관절 부하가 큰 동작만 가볍게 조절해요.`
+        : '주간 감량 페이스를 유지하면서 관절 부하가 큰 동작만 가볍게 조절해요.',
       recommended: true,
-      phase: 'cut_retention',
-      weeks: 4,
-      prompt: '현재 감량 근보존 속도를 유지하면서 관절 부담만 줄이는 2주차 방향을 잡아줘',
+      phase: activeCycle ? activeCycle.phase : 'cut_retention',
+      weeks: activeCycle ? activeCycle.plannedWeeks : 4,
+      prompt: activeCycle
+        ? `현재 ${activePhaseLabel} ${progress?.currentWeek ?? 1}주차 방향을 유지하면서 관절 부담만 줄이는 세부 조정을 잡아줘`
+        : '감량 근보존 1주차 방향을 시작하면서 관절 부담만 줄이는 세부 조정을 잡아줘',
     },
     {
       id: 'upper_focus',
@@ -139,17 +144,28 @@ export function CycleConsultView({
   const handleSelectStrategy = async (strategy: StrategyOption) => {
     triggerHapticSuccess();
     setSelectedStrategyId(strategy.id);
-    startManualCycle(strategy.phase, strategy.weeks, strategy.title);
+    const keepExistingCycle = strategy.id === 'keep' && Boolean(activeCycle);
+    if (!keepExistingCycle) {
+      startManualCycle(strategy.phase, strategy.weeks, strategy.title);
+    }
     const sent = await sendCoachChatMessage({
       text: strategy.prompt,
       dateISO: todayISO,
       contextHint: `cycle_consult:${strategy.phase}`,
     });
     if (!sent) {
-      toast.error('사이클은 변경했지만 AI 코치에게 메시지를 보내지 못했어요');
+      toast.error(
+        keepExistingCycle
+          ? 'AI 코치에게 메시지를 보내지 못했어요'
+          : '사이클은 변경했지만 AI 코치에게 메시지를 보내지 못했어요',
+      );
       return;
     }
-    toast.success(`${strategy.title} 방향을 반영하고 코치에게 전달했어요`);
+    toast.success(
+      keepExistingCycle
+        ? `${strategy.title} 방향을 코치에게 전달했어요`
+        : `${strategy.title} 방향을 반영하고 코치에게 전달했어요`,
+    );
     onClose();
     onNavigateCoach?.();
   };

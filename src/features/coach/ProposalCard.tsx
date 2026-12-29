@@ -98,12 +98,21 @@ export function ProposalCard({
         return 'available';
       }
       case 'diet_profile': {
-        return dietProfile &&
+        if (!dietProfile) return 'available';
+        if (
           dietProfile.updatedAt === proposal.profile.updatedAt &&
           dietProfile.dailyCalories === proposal.profile.dailyCalories &&
           dietProfile.goalSummary === proposal.profile.goalSummary
-          ? 'applied'
-          : 'available';
+        ) {
+          return 'applied';
+        }
+        if (
+          Date.parse(dietProfile.updatedAt) >
+          Date.parse(proposal.profile.updatedAt)
+        ) {
+          return 'superseded';
+        }
+        return 'available';
       }
       case 'cycle_direction': {
         return activeCycle?.proposalId === proposal.proposal.proposalId
@@ -112,19 +121,31 @@ export function ProposalCard({
       }
       case 'dynamic_form_schema': {
         const current = dynamicFormSchemas[proposal.schema.schemaId];
-        return current &&
+        if (!current) return 'available';
+        if (
           current.version === proposal.schema.version &&
           current.updatedAt === proposal.schema.updatedAt
-          ? 'applied'
-          : 'available';
+        ) {
+          return 'applied';
+        }
+        if (current.version > proposal.schema.version) {
+          return 'superseded';
+        }
+        return 'available';
       }
       case 'a2ui_surface': {
         const current = a2uiSurfaces[proposal.surface.surfaceId];
-        return current &&
+        if (!current) return 'available';
+        if (
           current.revision === proposal.surface.revision &&
           current.updatedAt === proposal.surface.updatedAt
-          ? 'applied'
-          : 'available';
+        ) {
+          return 'applied';
+        }
+        if (current.revision > proposal.surface.revision) {
+          return 'superseded';
+        }
+        return 'available';
       }
     }
   })();

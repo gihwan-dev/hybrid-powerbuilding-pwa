@@ -62,6 +62,8 @@ export interface DynamicWorkoutSessionProps {
   onChangeDraft?: (
     updater: (prev: DynamicWorkoutDraft) => DynamicWorkoutDraft,
   ) => void;
+  pendingUpdatedPlan?: DailyWorkoutPlan | null;
+  onApplyUpdatedPlan?: (plan: DailyWorkoutPlan) => void;
   onBack: () => void;
   onCompleted: (result: CompletedDynamicWorkoutResult) => void;
   onNavigateCoach?: () => void;
@@ -81,7 +83,7 @@ export function createDynamicWorkoutDraft(
     plan,
     exercises: plan.exercises.map((ex) => {
       const defaultReps = parseDefaultReps(ex.repsRange);
-      const defaultWeight = ex.suggestedWeightKg ?? 20;
+      const defaultWeight = ex.suggestedWeightKg ?? 0;
       return {
         exerciseId: ex.exerciseId,
         name: ex.name,
@@ -114,6 +116,8 @@ export function DynamicWorkoutSession({
   plan,
   draft,
   onChangeDraft,
+  pendingUpdatedPlan = null,
+  onApplyUpdatedPlan,
   onBack,
   onCompleted,
   onNavigateCoach,
@@ -252,7 +256,7 @@ export function DynamicWorkoutSession({
             ...ex.sets,
             {
               setNumber: ex.sets.length + 1,
-              weightKg: last?.weightKg ?? 20,
+              weightKg: last?.weightKg ?? 0,
               reps: last?.reps ?? 10,
               completed: false,
             },
@@ -451,6 +455,34 @@ export function DynamicWorkoutSession({
 
       <div className="flex-1 overflow-y-auto px-4 pb-44">
         <div className="mx-auto w-full max-w-lg space-y-3.5">
+          {pendingUpdatedPlan && onApplyUpdatedPlan ? (
+            <section
+              role="status"
+              aria-label="새 AI 운동 계획 안내"
+              className="flex items-center justify-between gap-3 rounded-[18px] border border-[#0064FF]/30 bg-white px-4 py-3 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+            >
+              <div className="min-w-0">
+                <p className="text-[13px] font-bold text-[#0064FF]">
+                  새 AI 운동 계획이 도착했어요
+                </p>
+                <p className="truncate text-[12px] font-medium text-[#4E5968]">
+                  {pendingUpdatedPlan.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticSuccess();
+                  onApplyUpdatedPlan(pendingUpdatedPlan);
+                  toast.success('새 AI 운동 계획을 반영했어요');
+                }}
+                className="min-h-9 shrink-0 cursor-pointer whitespace-nowrap rounded-[10px] bg-[#0064FF] px-3 text-[12px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+              >
+                새 계획 반영
+              </button>
+            </section>
+          ) : null}
+
           <section className="flex items-start gap-2.5 rounded-[20px] bg-[#E8F3FF] px-4 py-3.5">
             <Sparkles
               className="mt-0.5 h-4 w-4 shrink-0 text-[#0064FF]"
@@ -697,7 +729,10 @@ export function DynamicWorkoutSession({
         </div>
       </div>
 
-      <div className="fixed inset-x-0 bottom-0 z-40 bg-gradient-to-t from-[#F2F4F6] via-[#F2F4F6]/95 to-transparent px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
+      <div
+        aria-label="운동 하단 액션 바"
+        className="fixed inset-x-0 bottom-0 z-40 bg-gradient-to-t from-[#F2F4F6] via-[#F2F4F6]/95 to-transparent px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] lg:right-[380px]"
+      >
         <div className="mx-auto w-full max-w-lg space-y-2.5">
           {restSecondsLeft > 0 ? (
             <div

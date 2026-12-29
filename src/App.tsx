@@ -40,6 +40,7 @@ import {
   type HubAiProvider,
 } from './services/hub-local-client';
 import { useRelaySyncUiStore } from './services/relay-sync-manager';
+import { useWorkoutStore } from './store/workout-store';
 
 type MobileTab = 'today' | 'diet' | 'coach' | 'dashboard';
 type DesktopTab = 'today' | 'diet' | 'history' | 'dashboard' | 'hub';
@@ -80,6 +81,22 @@ const AI_PROVIDER_LABELS: Record<HubAiProvider, string> = {
   custom: '사용자 지정 CLI',
 };
 
+function isNewerWorkoutPlan(
+  latest: DailyWorkoutPlan,
+  current: DailyWorkoutPlan,
+): boolean {
+  if (latest.revision > current.revision) return true;
+  if (latest.revision < current.revision) return false;
+  return latest.generatedAt > current.generatedAt;
+}
+
+function countCompletedDraftSets(draft: DynamicWorkoutDraft): number {
+  return draft.exercises.reduce(
+    (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
+    0,
+  );
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('today');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -102,6 +119,7 @@ export default function App() {
   const isRelayPaired = useRelaySyncUiStore((s) => s.isPaired);
   const relayConnectionState = useRelaySyncUiStore((s) => s.connectionState);
   const relayPendingCount = useRelaySyncUiStore((s) => s.pendingCount);
+  const dailyWorkoutPlans = useWorkoutStore((s) => s.dailyWorkoutPlans);
 
   const handleOpenSettings = useCallback(() => {
     setIsSettingsOpen(true);
@@ -224,15 +242,50 @@ export default function App() {
 
   const handleStartOrResumeWorkout = useCallback(
     (plan: DailyWorkoutPlan) => {
-      setActiveWorkoutDraft((prev) =>
-        prev && prev.plan.dateISO === plan.dateISO
-          ? prev
-          : createDynamicWorkoutDraft(plan),
-      );
+      setActiveWorkoutDraft((prev) => {
+        if (!prev || prev.plan.dateISO !== plan.dateISO) {
+          return createDynamicWorkoutDraft(plan);
+        }
+        if (
+          isNewerWorkoutPlan(plan, prev.plan) &&
+          countCompletedDraftSets(prev) === 0
+        ) {
+          return createDynamicWorkoutDraft(plan);
+        }
+        return prev;
+      });
       setIsWorkoutOverlayOpen(true);
     },
     [],
   );
+
+  const latestPlanForActiveDraft = activeWorkoutDraft
+    ? (dailyWorkoutPlans[activeWorkoutDraft.plan.dateISO] ?? null)
+    : null;
+  const hasNewerPlanForActiveDraft = Boolean(
+    activeWorkoutDraft &&
+      latestPlanForActiveDraft &&
+      isNewerWorkoutPlan(latestPlanForActiveDraft, activeWorkoutDraft.plan),
+  );
+  const activeDraftCompletedSets = activeWorkoutDraft
+    ? countCompletedDraftSets(activeWorkoutDraft)
+    : 0;
+
+  useEffect(() => {
+    if (
+      activeWorkoutDraft &&
+      latestPlanForActiveDraft &&
+      hasNewerPlanForActiveDraft &&
+      activeDraftCompletedSets === 0
+    ) {
+      setActiveWorkoutDraft(createDynamicWorkoutDraft(latestPlanForActiveDraft));
+    }
+  }, [
+    activeWorkoutDraft,
+    latestPlanForActiveDraft,
+    hasNewerPlanForActiveDraft,
+    activeDraftCompletedSets,
+  ]);
 
   const isWorkoutSessionVisible =
     Boolean(activeWorkoutDraft) && isWorkoutOverlayOpen;
@@ -542,6 +595,14 @@ export default function App() {
           draft={activeWorkoutDraft}
           onChangeDraft={(updater) =>
             setActiveWorkoutDraft((prev) => (prev ? updater(prev) : prev))
+          }
+          pendingUpdatedPlan={
+            hasNewerPlanForActiveDraft && activeDraftCompletedSets > 0
+              ? latestPlanForActiveDraft
+              : null
+          }
+          onApplyUpdatedPlan={(nextPlan) =>
+            setActiveWorkoutDraft(createDynamicWorkoutDraft(nextPlan))
           }
           onBack={() => setIsWorkoutOverlayOpen(false)}
           onNavigateCoach={() => {

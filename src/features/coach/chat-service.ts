@@ -151,6 +151,27 @@ export async function syncLocalHubChatAndV3State(
       store.saveDynamicRecord(record);
     }
   }
+
+  // Resume hub reply polling if a pending user message still awaits an assistant reply (e.g. after ChatPanel remount)
+  if (activeChatPollTimer === null) {
+    const repliedUserIds = new Set<string>();
+    for (const msg of chatRes.messages) {
+      if (msg.role === 'assistant' && msg.inReplyToMessageId) {
+        repliedUserIds.add(msg.inReplyToMessageId);
+      }
+    }
+    const pendingUserMsg = [...chatRes.messages]
+      .reverse()
+      .find(
+        (msg) =>
+          msg.role === 'user' &&
+          msg.status === 'pending' &&
+          !repliedUserIds.has(msg.messageId),
+      );
+    if (pendingUserMsg) {
+      startHubReplyPolling(baseUrl, pendingUserMsg.messageId);
+    }
+  }
 }
 
 function startHubReplyPolling(baseUrl: string, userMessageId: string): void {

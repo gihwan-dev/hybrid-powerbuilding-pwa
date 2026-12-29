@@ -24,6 +24,7 @@ import {
   useHubDetectionStore,
 } from '../../../services/hub-local-client';
 import { relaySyncManager } from '../../../services/relay-sync-manager';
+import { calculateBodyMetricsSummary } from '../../../domain/body-metrics';
 import { PersistedAppStateSchema } from '../../../store/schemas';
 import { STORAGE_KEY, useWorkoutStore } from '../../../store/workout-store';
 import { A2UISurfaceRenderer } from '../../a2ui';
@@ -1069,5 +1070,342 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     expect(
       screen.getByRole('button', { name: '어깨 통증 (NRS) 7점' }),
     ).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('R3-H1 & R3-M1: offsets desktop workout bottom bar from right ChatPanel (lg:right-[380px]) and defaults omitted suggestedWeightKg to 0', () => {
+    const safetyStrippedPlan: DailyWorkoutPlan = {
+      ...SAMPLE_PLAN,
+      exercises: [
+        {
+          exerciseId: 'bodyweight_pushup',
+          name: '푸시업',
+          muscleGroup: 'chest',
+          sets: 2,
+          repsRange: '12회',
+          targetRir: 2,
+          restSeconds: 60,
+          alternatives: [],
+        },
+      ],
+    };
+    createMatchMediaController(true);
+    useWorkoutStore.getState().upsertDailyWorkoutPlan(safetyStrippedPlan);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
+
+    const session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    const bottomBar = within(session).getByLabelText('운동 하단 액션 바');
+    expect(bottomBar.className).toContain('lg:right-[380px]');
+
+    const weightInput = within(session).getByLabelText('푸시업 1세트 무게');
+    expect(weightInput).toHaveValue(0);
+  });
+
+  it('R3-M2: CycleConsultView keep strategy preserves existing activeCycle week/startDate and reflects real phase/week', async () => {
+    useWorkoutStore.getState().applyRelayStatePatch(() => ({
+      activeCycle: {
+        id: 'cycle_existing_wk3',
+        phase: 'strength',
+        startDateISO: '2026-12-14',
+        plannedWeeks: 6,
+        startedBy: 'manual',
+        reason: '스트렝스 집중',
+      },
+    }));
+
+    const onClose = vi.fn();
+    render(<CycleConsultView open onClose={onClose} />);
+
+    // Keep button reflects real phase (스트렝스 전환) rather than hardcoded cut_retention
+    const keepBtn = screen.getByRole('button', {
+      name: /현재 스트렝스 전환 유지하기/,
+    });
+    expect(keepBtn).toBeInTheDocument();
+    fireEvent.click(keepBtn);
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Existing cycle id, startDateISO, phase, plannedWeeks must remain untouched (NOT reset to week 1)
+    const afterCycle = useWorkoutStore.getState().activeCycle;
+    expect(afterCycle?.id).toBe('cycle_existing_wk3');
+    expect(afterCycle?.startDateISO).toBe('2026-12-14');
+    expect(afterCycle?.phase).toBe('strength');
+    expect(afterCycle?.plannedWeeks).toBe(6);
+
+    // Chat prompt includes real phase and current week (3주차)
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.some(
+          (m) => m.text.includes('스트렝스') && m.text.includes('3주차'),
+        ),
+    ).toBe(true);
+  });
+
+  it('R3-M3: auto-replaces 0-set workout draft on newer AI plan and offers inline apply banner when sets are already completed', () => {
+    useWorkoutStore.getState().upsertDailyWorkoutPlan(SAMPLE_PLAN);
+    render(<App />);
+
+    // 1) Open workout with 0 completed sets -> newer plan arrives -> auto-replaces immediately
+    fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
+    let session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    expect(
+      within(session).getByText('인클라인 덤벨 프레스'),
+    ).toBeInTheDocument();
+
+    const planRev2: DailyWorkoutPlan = {
+      ...SAMPLE_PLAN,
+      revision: 2,
+      title: '어깨 보호 케이블 루틴',
+      generatedAt: '2026-12-29T10:10:00.000Z',
+      exercises: [
+        {
+          exerciseId: 'cable_fly',
+          name: '케이블 플라이',
+          muscleGroup: 'chest',
+          sets: 2,
+          repsRange: '12회',
+          targetRir: 2,
+          suggestedWeightKg: 15,
+          restSeconds: 60,
+          alternatives: [],
+        },
+      ],
+    };
+    act(() => {
+      useWorkoutStore.getState().upsertDailyWorkoutPlan(planRev2);
+    });
+    session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    expect(within(session).getByText('케이블 플라이')).toBeInTheDocument();
+
+    // 2) Complete 1 set -> even newer plan arrives -> preserves draft & shows inline apply banner
+    fireEvent.click(
+      within(session).getByRole('button', { name: '케이블 플라이 1세트 완료' }),
+    );
+    const planRev3: DailyWorkoutPlan = {
+      ...planRev2,
+      revision: 3,
+      title: '등 집중 대체 루틴',
+      generatedAt: '2026-12-29T10:20:00.000Z',
+      exercises: [
+        {
+          exerciseId: 'lat_pulldown',
+          name: '랫 풀다운',
+          muscleGroup: 'back',
+          sets: 2,
+          repsRange: '10회',
+          targetRir: 2,
+          suggestedWeightKg: 45,
+          restSeconds: 75,
+          alternatives: [],
+        },
+      ],
+    };
+    act(() => {
+      useWorkoutStore.getState().upsertDailyWorkoutPlan(planRev3);
+    });
+
+    // Existing completed set is NOT wiped automatically
+    expect(within(session).getByText('케이블 플라이')).toBeInTheDocument();
+    const updateBanner = within(session).getByRole('status', {
+      name: '새 AI 운동 계획 안내',
+    });
+    expect(
+      within(updateBanner).getByText('새 AI 운동 계획이 도착했어요'),
+    ).toBeInTheDocument();
+
+    // Clicking 새 계획 반영 replaces with rev3
+    fireEvent.click(
+      within(updateBanner).getByRole('button', { name: '새 계획 반영' }),
+    );
+    expect(within(session).getByText('랫 풀다운')).toBeInTheDocument();
+  });
+
+  it('R3-M4: resumes hub reply polling automatically when ChatPanel remounts with a pending user message', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    let replyReady = false;
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockImplementation(async () => {
+      const messages: ChatMessage[] = [
+        {
+          messageId: 'pending_user_1',
+          role: 'user',
+          text: '오늘 저녁 식단 추천해줘',
+          createdAt: '2026-12-29T10:00:00.000Z',
+          status: replyReady ? 'completed' : 'pending',
+        },
+      ];
+      if (replyReady) {
+        messages.push({
+          messageId: 'assistant_reply_1',
+          role: 'assistant',
+          text: '연어 샐러드를 추천해요.',
+          createdAt: '2026-12-29T10:00:05.000Z',
+          inReplyToMessageId: 'pending_user_1',
+        });
+      }
+      return { messages };
+    });
+
+    // Mount ChatPanel -> unmount -> remount -> polling resumes and receives reply
+    const first = render(<ChatPanel variant="page" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    first.unmount();
+
+    render(<ChatPanel variant="page" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    replyReady = true;
+    await act(async () => {
+      vi.advanceTimersByTime(2_100);
+      await Promise.resolve();
+    });
+
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.some((m) => m.messageId === 'assistant_reply_1'),
+    ).toBe(true);
+  });
+
+  it('R3-L1 & R3-L2: sets latestScore accurately on newer dynamic pain dates and locks superseded diet_profile/schema/surface proposals', () => {
+    // R3-L1: Dec 27 score 7 -> Dec 29 score 2 => maxScore 7, latestScore 2 (NOT 7)
+    const summary = calculateBodyMetricsSummary({
+      referenceDateISO: SAMPLE_DATE,
+      userProfile: useWorkoutStore.getState().userProfile,
+      trainingGoal: useWorkoutStore.getState().trainingGoal,
+      bodyCheckInLogs: {},
+      weightLogs: [],
+      dynamicJointPain: [
+        {
+          dateISO: '2026-12-27',
+          area: 'shoulder',
+          bodyRegion: 'shoulder',
+          label: '어깨',
+          score: 7,
+          recordedAt: '2026-12-27T09:00:00.000Z',
+        },
+        {
+          dateISO: '2026-12-29',
+          area: 'shoulder',
+          bodyRegion: 'shoulder',
+          label: '어깨',
+          score: 2,
+          recordedAt: '2026-12-29T09:00:00.000Z',
+        },
+        {
+          dateISO: '2026-12-27',
+          area: null,
+          bodyRegion: '목',
+          label: '목 통증',
+          score: 6,
+          recordedAt: '2026-12-27T09:00:00.000Z',
+        },
+        {
+          dateISO: '2026-12-29',
+          area: null,
+          bodyRegion: '목',
+          label: '목 통증',
+          score: 1,
+          recordedAt: '2026-12-29T09:00:00.000Z',
+        },
+      ],
+    });
+    const shoulder = summary.jointPain14d.areas.find(
+      (a) => a.area === 'shoulder',
+    );
+    expect(shoulder?.maxScore).toBe(7);
+    expect(shoulder?.latestScore).toBe(2);
+    const neck = summary.jointPain14d.customAreas?.find(
+      (a) => a.bodyRegion === '목',
+    );
+    expect(neck?.maxScore).toBe(6);
+    expect(neck?.latestScore).toBe(1);
+
+    // R3-L2: newer dietProfile / dynamicFormSchema / a2uiSurface lock older proposals as superseded
+    useWorkoutStore.getState().setDietProfile({
+      goalSummary: '최신 감량 목표',
+      dailyCalories: 2050,
+      carbsG: 200,
+      proteinG: 155,
+      fatG: 55,
+      preferredFoods: [],
+      avoidedFoods: [],
+      mealTimes: ['08:00', '12:30', '19:30'],
+      updatedAt: '2026-12-29T12:00:00.000Z',
+    });
+    useWorkoutStore.getState().upsertDynamicFormSchema({
+      ...SHOULDER_SCHEMA,
+      version: 2,
+      updatedAt: '2026-12-29T12:00:00.000Z',
+    });
+    useWorkoutStore.getState().upsertA2uiSurface({
+      ...SHOULDER_SURFACE,
+      revision: 2,
+      updatedAt: '2026-12-29T12:00:00.000Z',
+    });
+
+    useWorkoutStore.getState().appendChatMessage({
+      messageId: 'msg_r3_l2',
+      role: 'assistant',
+      text: '이전 버전 제안들입니다.',
+      createdAt: '2026-12-29T08:00:00.000Z',
+      proposals: [
+        {
+          kind: 'diet_profile',
+          proposalId: 'prop_old_diet',
+          summary: '이전 식단 목표',
+          profile: {
+            goalSummary: '이전 감량 목표',
+            dailyCalories: 2200,
+            carbsG: 220,
+            proteinG: 150,
+            fatG: 60,
+            preferredFoods: [],
+            avoidedFoods: [],
+            mealTimes: ['08:00', '12:30', '19:30'],
+            updatedAt: '2026-12-29T08:00:00.000Z',
+          },
+        },
+        {
+          kind: 'dynamic_form_schema',
+          proposalId: 'prop_old_schema',
+          summary: '이전 어깨 스키마',
+          schema: SHOULDER_SCHEMA,
+        },
+        {
+          kind: 'a2ui_surface',
+          proposalId: 'prop_old_surface',
+          summary: '이전 어깨 서피스',
+          surface: SHOULDER_SURFACE,
+        },
+      ],
+    });
+
+    render(<ChatPanel variant="page" />);
+    const supersededButtons = screen.getAllByRole('button', {
+      name: '이미 적용됨 (상위 수정됨)',
+    });
+    expect(supersededButtons).toHaveLength(3);
+    supersededButtons.forEach((btn) => expect(btn).toBeDisabled());
   });
 });

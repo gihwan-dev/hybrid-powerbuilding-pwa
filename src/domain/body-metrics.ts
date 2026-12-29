@@ -1029,9 +1029,11 @@ export function calculateBodyMetricsSummary(
         });
       } else {
         existing.maxScore = Math.max(existing.maxScore, score);
-        if (dyn.dateISO >= existing.latestDateISO) {
-          existing.latestScore = Math.max(existing.latestScore, score);
+        if (dyn.dateISO > existing.latestDateISO) {
+          existing.latestScore = score;
           existing.latestDateISO = dyn.dateISO;
+        } else if (dyn.dateISO === existing.latestDateISO) {
+          existing.latestScore = Math.max(existing.latestScore, score);
         }
         existing.dates.add(dyn.dateISO);
       }
@@ -1049,9 +1051,11 @@ export function calculateBodyMetricsSummary(
         });
       } else {
         existing.maxScore = Math.max(existing.maxScore, score);
-        if (dyn.dateISO >= existing.latestDateISO) {
-          existing.latestScore = Math.max(existing.latestScore, score);
+        if (dyn.dateISO > existing.latestDateISO) {
+          existing.latestScore = score;
           existing.latestDateISO = dyn.dateISO;
+        } else if (dyn.dateISO === existing.latestDateISO) {
+          existing.latestScore = Math.max(existing.latestScore, score);
         }
         existing.dates.add(dyn.dateISO);
       }
