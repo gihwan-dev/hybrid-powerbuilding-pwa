@@ -75,7 +75,7 @@ export function SegmentedChoice({
               type="button"
               aria-pressed={isSelected}
               onClick={() => handleSelect(option.value)}
-              className={`flex min-h-12 cursor-pointer flex-col items-center justify-center rounded-[14px] border px-3.5 py-2.5 text-center transition-all duration-150 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
+              className={`flex min-h-12 cursor-pointer flex-col items-center justify-center rounded-[14px] border px-3.5 py-2.5 text-center transition-colors duration-150 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
                 isSelected
                   ? 'border-[#0064FF] bg-[#E8F3FF] text-[#0064FF]'
                   : 'border-transparent bg-[#F2F4F6] text-[#191F28] hover:bg-[#E5E8EB]'

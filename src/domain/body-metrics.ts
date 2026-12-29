@@ -410,6 +410,25 @@ export interface JointPainAreaSummary {
   safetyLabel: string;
 }
 
+export interface DynamicJointPainInput {
+  dateISO: string;
+  area: JointPainArea | null;
+  bodyRegion: string;
+  label: string;
+  score: number;
+}
+
+export interface CustomJointPainSummary {
+  bodyRegion: string;
+  label: string;
+  maxScore: number;
+  latestScore: number;
+  latestDateISO: string;
+  loggedDays: number;
+  safetyLevel: JointPainSafetyLevel;
+  safetyLabel: string;
+}
+
 export interface JointPain14dSummary {
   windowDays: 14;
   hasRecords: boolean;
@@ -417,6 +436,7 @@ export interface JointPain14dSummary {
   overallSafetyLevel: 'none' | JointPainSafetyLevel;
   guidance: string;
   areas: JointPainAreaSummary[];
+  customAreas?: CustomJointPainSummary[];
 }
 
 export interface RestingHrSummary {
@@ -463,6 +483,7 @@ export interface CalculateBodyMetricsSummaryInput {
     | Record<string, DailyBodyCheckInLog>
     | readonly DailyBodyCheckInLog[];
   weightLogs: readonly WeightSessionLog[];
+  dynamicJointPain?: readonly DynamicJointPainInput[];
 }
 
 function round1(value: number): number {
@@ -610,6 +631,7 @@ export function calculateBodyMetricsSummary(
     trainingGoal = DEFAULT_TRAINING_GOAL_PROFILE,
     bodyCheckInLogs,
     weightLogs,
+    dynamicJointPain = [],
   } = input;
 
   const referenceDays = parseIsoDateToUtcDays(referenceDateISO);
@@ -949,6 +971,71 @@ export function calculateBodyMetricsSummary(
     }
   }
 
+  const customPainByRegion = new Map<
+    string,
+    {
+      label: string;
+      maxScore: number;
+      latestScore: number;
+      latestDateISO: string;
+      dates: Set<string>;
+    }
+  >();
+
+  for (const dyn of dynamicJointPain) {
+    let dynDays: number;
+    try {
+      dynDays = parseIsoDateToUtcDays(dyn.dateISO);
+    } catch {
+      continue;
+    }
+    const deltaDays = referenceDays - dynDays;
+    if (deltaDays < 0 || deltaDays > 13) continue;
+
+    const score = Number.isFinite(dyn.score)
+      ? Math.max(0, Math.min(10, Math.round(dyn.score)))
+      : 0;
+
+    if (dyn.area) {
+      const existing = painByArea.get(dyn.area);
+      if (!existing) {
+        painByArea.set(dyn.area, {
+          maxScore: score,
+          latestScore: score,
+          latestDateISO: dyn.dateISO,
+          dates: new Set([dyn.dateISO]),
+        });
+      } else {
+        existing.maxScore = Math.max(existing.maxScore, score);
+        if (dyn.dateISO >= existing.latestDateISO) {
+          existing.latestScore = Math.max(existing.latestScore, score);
+          existing.latestDateISO = dyn.dateISO;
+        }
+        existing.dates.add(dyn.dateISO);
+      }
+    } else {
+      const key = dyn.bodyRegion.trim() || dyn.label.trim();
+      if (!key) continue;
+      const existing = customPainByRegion.get(key);
+      if (!existing) {
+        customPainByRegion.set(key, {
+          label: dyn.label.trim() || key,
+          maxScore: score,
+          latestScore: score,
+          latestDateISO: dyn.dateISO,
+          dates: new Set([dyn.dateISO]),
+        });
+      } else {
+        existing.maxScore = Math.max(existing.maxScore, score);
+        if (dyn.dateISO >= existing.latestDateISO) {
+          existing.latestScore = Math.max(existing.latestScore, score);
+          existing.latestDateISO = dyn.dateISO;
+        }
+        existing.dates.add(dyn.dateISO);
+      }
+    }
+  }
+
   const jointPainAreas: JointPainAreaSummary[] = Array.from(
     painByArea.entries(),
   )
@@ -974,9 +1061,32 @@ export function calculateBodyMetricsSummary(
       );
     });
 
-  const hasJointPainRecords = jointPainAreas.length > 0;
+  const customJointPainAreas: CustomJointPainSummary[] = Array.from(
+    customPainByRegion.entries(),
+  )
+    .map(([bodyRegion, info]) => {
+      const safetyLevel = getJointPainSafetyLevel(info.maxScore);
+      return {
+        bodyRegion,
+        label: info.label,
+        maxScore: info.maxScore,
+        latestScore: info.latestScore,
+        latestDateISO: info.latestDateISO,
+        loggedDays: info.dates.size,
+        safetyLevel,
+        safetyLabel: JOINT_PAIN_SAFETY_LABELS[safetyLevel],
+      };
+    })
+    .sort((a, b) => b.maxScore - a.maxScore);
+
+  const hasJointPainRecords =
+    jointPainAreas.length > 0 || customJointPainAreas.length > 0;
+  const allPainScores = [
+    ...jointPainAreas.map((a) => a.maxScore),
+    ...customJointPainAreas.map((a) => a.maxScore),
+  ];
   const overallMaxPainScore = hasJointPainRecords
-    ? Math.max(...jointPainAreas.map((a) => a.maxScore))
+    ? Math.max(...allPainScores)
     : 0;
   const overallSafetyLevel: 'none' | JointPainSafetyLevel = hasJointPainRecords
     ? getJointPainSafetyLevel(overallMaxPainScore)
@@ -998,6 +1108,9 @@ export function calculateBodyMetricsSummary(
     overallSafetyLevel,
     guidance: jointPainGuidance,
     areas: jointPainAreas,
+    ...(customJointPainAreas.length > 0
+      ? { customAreas: customJointPainAreas }
+      : {}),
   };
 
   // 8. Resting HR (RHR) trend (14-day range)

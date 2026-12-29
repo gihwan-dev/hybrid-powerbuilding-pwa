@@ -286,6 +286,9 @@ export const AppSettingsSchema = z.object({
   soundEnabled: z.boolean(),
   vibrationEnabled: z.boolean(),
   preferAlternatives: z.record(z.string(), z.boolean()),
+  weightUnit: z.enum(['kg', 'lb']).optional(),
+  autoMacroCalc: z.boolean().optional(),
+  autoCoachReplanNotice: z.boolean().optional(),
 });
 
 export const ActiveSetDraftSchema = z.object({

@@ -1,1192 +1,801 @@
-import { ChevronDown, Scale, Settings, Target } from 'lucide-react';
-import { useState } from 'react';
-import { BottomSheet, showToast } from '../../components/ui';
+import type { DailyWorkoutPlan, MealSlot } from '@liftlog/sync-protocol';
 import {
-  applyAiSessionOverride,
-  findMatchingAiSessionOverride,
-  isSessionLockedForAiOverride,
-  resolveAiSuggestedTemplateId,
-} from '../../domain/ai-plan';
-import { TRAINING_GOAL_META } from '../../domain/body-metrics';
+  ArrowUp,
+  CheckCircle2,
+  Dumbbell,
+  Plus,
+  Settings,
+  Sparkles,
+  UtensilsCrossed,
+} from 'lucide-react';
+import { useMemo, useState, type FormEvent } from 'react';
+import { toast } from 'sonner';
 import {
-  addIsoDays,
-  calculateCnsFatigue,
-  getDayKeyFromIsoDate,
-  getMondayIsoDate,
-} from '../../domain/fatigue-engine';
-import {
-  PT_BODY_PART_LABELS,
-  isClassicProgram,
-  resolveDayPlan,
-  resolveWeekLayout,
-  type DayPlan,
-} from '../../domain/day-plan';
-import {
-  findHiitProtections,
-  findRecentHiitMoves,
-  type HiitPlan,
-} from '../../domain/hiit-builder';
-import {
-  applyMesocycleToSession,
-  getMesocycleProgress,
-} from '../../domain/mesocycle';
-import { getProgram } from '../../domain/program';
-import { applyHighCnsTrim, prescribeSession } from '../../domain/progression-engine';
-import { DAY_ORDER, ROUTINE_DAYS } from '../../domain/routine-model-a';
-import type {
-  CnsStatus,
-  PrescribedExercise,
-  PrescribedSession,
-  TrainingProgram,
-} from '../../domain/types';
+  BottomSheet,
+  SparklineChart,
+  triggerHapticLight,
+  triggerHapticSuccess,
+} from '../../components/ui';
+import { CYCLE_PHASE_META, getMesocycleProgress } from '../../domain/mesocycle';
 import { useIsDesktop } from '../../hooks/useIsDesktop';
-import { useSoundHaptics } from '../../hooks/useSoundHaptics';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
-import { BodyCheckInSheet, TrainingGoalSheet } from '../body-metrics';
-import { CycleSwitchSheet } from '../mesocycle';
-import { DayStrip } from './DayStrip';
-import { F45CheckinSheet } from './F45CheckinSheet';
-import { HiitBuilderSheet } from './HiitBuilderSheet';
-import { HiitPlanView } from './HiitPlanView';
-import { LiftTemplateSheet } from './LiftTemplateSheet';
-import { PtLogSheet } from './PtLogSheet';
-import { RecoveryCheckSheet } from './RecoveryCheckSheet';
-import { WeekPlanSheet } from './WeekPlanSheet';
+import { A2UISurfaceSlot } from '../a2ui';
+import {
+  CycleConsultView,
+  requestGenerateTodayPlans,
+  sendCoachChatMessage,
+} from '../coach';
+import {
+  MEAL_SLOT_STATUS_LABELS,
+  MealAdjustSheet,
+  findActiveMealSlotId,
+  formatSlotItemsSummary,
+  sortMealSlots,
+  sumSlotItems,
+  summarizeMealTimeline,
+  toggleMealSlotCompleted,
+} from '../diet';
+import {
+  DynamicWorkoutSession,
+  WorkoutCompleteView,
+  type CompletedDynamicWorkoutResult,
+} from '../workout';
 
 export interface TodayViewProps {
   onOpenSettings: () => void;
+  onNavigateCoach?: () => void;
+  onNavigateDiet?: () => void;
 }
 
-const CNS_BADGE_STYLE: Record<
-  CnsStatus,
-  { container: string; dot: string; label: string }
-> = {
-  optimal: {
-    container: 'bg-[#E8FAF0] text-[#027A48]',
-    dot: 'bg-[#03B26C]',
-    label: '최적',
-  },
-  caution: {
-    container: 'bg-[#FFF5E6] text-[#B45309]',
-    dot: 'bg-[#FF9F0A]',
-    label: '보통',
-  },
-  overload: {
-    container: 'bg-[#FFEBEE] text-[#C92A2A]',
-    dot: 'bg-[#F04452]',
-    label: '주의',
-  },
-};
+const WEEKDAY_KO = ['일', '월', '화', '수', '목', '금', '토'] as const;
 
-function formatWeightText(
-  weightKg: number,
-  unit: PrescribedExercise['activeUnit'],
-): string {
-  if (unit === 'kg_added') {
-    return weightKg > 0 ? `+${weightKg}kg` : '맨몸';
-  }
-  if (unit === 'kg_per_hand') {
-    return `${weightKg}kg (한 손)`;
-  }
-  return `${weightKg}kg`;
+function formatTodayHeading(dateISO: string): string {
+  const [y, m, d] = dateISO.split('-').map(Number);
+  if (!y || !m || !d) return dateISO;
+  const dt = new Date(y, m - 1, d);
+  const weekday = WEEKDAY_KO[dt.getDay()] ?? '';
+  return `${m}월 ${d}일 ${weekday}요일`;
 }
 
-function buildWeightMissionLine(exercise: PrescribedExercise): string {
-  const cleanName = exercise.activeName.replace(/\s*\(탑세트\)\s*$/, '');
-  const weightText = formatWeightText(
-    exercise.prescribedWeightKg,
-    exercise.activeUnit,
-  );
-  if (exercise.activeUnit === 'kg_meters') {
-    const meters = exercise.definition.distanceMeters ?? 25;
-    return `${cleanName} ${weightText} ${meters}m를 완주해요`;
-  }
-  const repRange =
-    exercise.repsMin === exercise.repsMax
-      ? `${exercise.repsMin}회`
-      : `${exercise.repsMin}~${exercise.repsMax}회`;
-  return `${cleanName} ${weightText} ${repRange}에 도전해요`;
-}
-
-function formatRoutinePreviewRow(exercise: PrescribedExercise): {
-  targetText: string;
-  weightText: string;
-} {
-  const weightText = formatWeightText(
-    exercise.prescribedWeightKg,
-    exercise.activeUnit,
-  );
-  if (exercise.activeUnit === 'kg_meters') {
-    const meters = exercise.definition.distanceMeters ?? 25;
-    return {
-      targetText: `${exercise.sets}세트 × ${meters}m`,
-      weightText,
-    };
-  }
-  const repText =
-    exercise.repsMin === exercise.repsMax
-      ? `${exercise.repsMin}회`
-      : `${exercise.repsMin}~${exercise.repsMax}회`;
-  return {
-    targetText: `${exercise.sets}세트 × ${repText}`,
-    weightText,
-  };
-}
-
-type DayKind = 'weight' | 'f45' | 'pt' | 'rest';
-
-interface DayInfo {
-  kind: DayKind;
-  title: string;
-  subtitle: string;
-  f45DefaultFocus?: string;
-}
-
-/** Heading text for a day. The classic routine keeps its original names. */
-function describeDay(plan: DayPlan, program: TrainingProgram): DayInfo {
-  const routineDay = ROUTINE_DAYS[plan.dayKey];
-  const classic = isClassicProgram(program);
-  switch (plan.slot) {
-    case 'lift':
-      return {
-        kind: 'weight',
-        title: plan.template?.title ?? '웨이트',
-        subtitle: plan.template?.subtitle ?? '',
-      };
-    case 'hiit':
-      if (classic) {
-        return routineDay.type === 'f45'
-          ? {
-              kind: 'f45',
-              title: routineDay.title,
-              subtitle: routineDay.subtitle,
-              ...(routineDay.f45DefaultFocus
-                ? { f45DefaultFocus: routineDay.f45DefaultFocus }
-                : {}),
-            }
-          : {
-              kind: 'f45',
-              title: 'F45 하이브리드',
-              subtitle: ROUTINE_DAYS.mon.subtitle,
-            };
-      }
-      return {
-        kind: 'f45',
-        title: 'HIIT',
-        subtitle: '강도와 하체 부담을 기록하면 다음 웨이트 추천에 반영돼요',
-      };
-    case 'pt':
-      return {
-        kind: 'pt',
-        title: 'PT',
-        subtitle: '등, 어깨는 트레이너와 해요',
-      };
-    case 'rest':
-    default:
-      return {
-        kind: 'rest',
-        title: ROUTINE_DAYS.thu.title,
-        subtitle: ROUTINE_DAYS.thu.subtitle,
-      };
-  }
-}
-
-export function TodayView({ onOpenSettings }: TodayViewProps) {
-  const isDemoMode = useWorkoutStore((s) => s.isDemoMode);
-  const currentCycleWeek = useWorkoutStore((s) => s.currentCycleWeek);
-  const selectedDayOverride = useWorkoutStore((s) => s.selectedDayOverride);
-  const pendingCnsTrimForDay = useWorkoutStore((s) => s.pendingCnsTrimForDay);
-  const userProfile = useWorkoutStore((s) => s.userProfile);
-  const weightLogs = useWorkoutStore((s) => s.weightLogs);
-  const f45Logs = useWorkoutStore((s) => s.f45Logs);
-  const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
-  const activeSession = useWorkoutStore((s) => s.activeSession);
-  const settings = useWorkoutStore((s) => s.settings);
-  const programId = useWorkoutStore((s) => s.programId);
-  const customDefaultWeeks = useWorkoutStore((s) => s.customDefaultWeeks);
-  const weekLayoutOverrides = useWorkoutStore((s) => s.weekLayoutOverrides);
-  const liftChoices = useWorkoutStore((s) => s.liftChoices);
-  const ptLogs = useWorkoutStore((s) => s.ptLogs);
-  const hiitPlans = useWorkoutStore((s) => s.hiitPlans);
-  const trainingGoal = useWorkoutStore((s) => s.trainingGoal);
-  const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
+export function TodayView({
+  onOpenSettings,
+  onNavigateCoach,
+  onNavigateDiet,
+}: TodayViewProps) {
+  const dailyWorkoutPlans = useWorkoutStore((s) => s.dailyWorkoutPlans);
+  const dailyMealTimelines = useWorkoutStore((s) => s.dailyMealTimelines);
+  const dietProfile = useWorkoutStore((s) => s.dietProfile);
   const activeCycle = useWorkoutStore((s) => s.activeCycle);
-  const aiPlan = useWorkoutStore((s) => s.aiPlan);
-  const dismissedAiPlanRevisions = useWorkoutStore(
-    (s) => s.dismissedAiPlanRevisions,
+  const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
+  const upsertDailyWorkoutPlan = useWorkoutStore(
+    (s) => s.upsertDailyWorkoutPlan,
   );
-  const setHiitPlan = useWorkoutStore((s) => s.setHiitPlan);
-  const chooseLiftTemplate = useWorkoutStore((s) => s.chooseLiftTemplate);
-  const dismissAiPlanRevision = useWorkoutStore(
-    (s) => s.dismissAiPlanRevision,
-  );
-  const restoreAiPlanRevision = useWorkoutStore(
-    (s) => s.restoreAiPlanRevision,
-  );
-
-  const selectDay = useWorkoutStore((s) => s.selectDay);
-  const togglePendingCnsTrim = useWorkoutStore((s) => s.togglePendingCnsTrim);
-  const startWorkout = useWorkoutStore((s) => s.startWorkout);
-  const resumeWorkout = useWorkoutStore((s) => s.resumeWorkout);
-  const discardActiveWorkout = useWorkoutStore((s) => s.discardActiveWorkout);
-  const advanceToNextCycle = useWorkoutStore((s) => s.advanceToNextCycle);
-  const toggleRecoveryCheckItem = useWorkoutStore(
-    (s) => s.toggleRecoveryCheckItem,
-  );
-  const resetToLiveCleanState = useWorkoutStore(
-    (s) => s.resetToLiveCleanState,
+  const upsertDailyMealTimeline = useWorkoutStore(
+    (s) => s.upsertDailyMealTimeline,
   );
 
   const isDesktop = useIsDesktop();
-  const { unlockAudio, triggerTapHaptic } = useSoundHaptics();
-
-  const [isRoutineOpen, setIsRoutineOpen] = useState(false);
-  const [isF45SheetOpen, setIsF45SheetOpen] = useState(false);
-  const [isHiitBuilderOpen, setIsHiitBuilderOpen] = useState(false);
-  const [isRecoverySheetOpen, setIsRecoverySheetOpen] = useState(false);
-  const [isDemoResetSheetOpen, setIsDemoResetSheetOpen] = useState(false);
-  const [isPtSheetOpen, setIsPtSheetOpen] = useState(false);
-  const [isTemplateSheetOpen, setIsTemplateSheetOpen] = useState(false);
-  const [isWeekSheetOpen, setIsWeekSheetOpen] = useState(false);
-  const [isBodyCheckInOpen, setIsBodyCheckInOpen] = useState(false);
-  const [isGoalSheetOpen, setIsGoalSheetOpen] = useState(false);
-  const [isCycleSheetOpen, setIsCycleSheetOpen] = useState(false);
-
   const todayISO = getLocalTodayIso();
-  const actualTodayKey = getDayKeyFromIsoDate(todayISO);
-  const selectedDayKey = selectedDayOverride ?? actualTodayKey;
-  const mondayISO = getMondayIsoDate(todayISO);
-  const selectedDayOffset = Math.max(0, DAY_ORDER.indexOf(selectedDayKey));
-  const selectedDateISO = addIsoDays(mondayISO, selectedDayOffset);
-  const isPreviewingOtherDay = selectedDayKey !== actualTodayKey;
+  const todayWorkoutPlan = dailyWorkoutPlans[todayISO] ?? null;
+  const todayMealTimeline = dailyMealTimelines[todayISO] ?? null;
 
-  const program = getProgram(programId);
-  const layoutState = { customDefaultWeeks, weekLayoutOverrides };
-  const weekLayout = resolveWeekLayout(program, mondayISO, layoutState);
-  const plan = resolveDayPlan({
-    program,
-    dateISO: selectedDateISO,
-    ...layoutState,
-    liftChoices,
-    weightLogs,
-    f45Logs,
-    ptLogs,
-    todayISO,
-  });
-  const dayLabel = ROUTINE_DAYS[selectedDayKey].fullLabel;
-  const dayDef = describeDay(plan, program);
-  // F45 on the classic routine is a class with its own program.
-  const canBuildHiit = dayDef.kind === 'f45' && !isClassicProgram(program);
-  const hiitProtections = canBuildHiit
-    ? findHiitProtections({
-        program,
-        dateISO: selectedDateISO,
-        ...layoutState,
-        liftChoices,
-        weightLogs,
-        f45Logs,
-        ptLogs,
-      })
-    : [];
-  const recentHiitMoves = canBuildHiit
-    ? findRecentHiitMoves(f45Logs, selectedDateISO)
-    : [];
-  const savedHiitPlan: HiitPlan | undefined = canBuildHiit
-    ? hiitPlans[selectedDateISO]
-    : undefined;
+  const [quickPrompt, setQuickPrompt] = useState('');
+  const [isWorkoutActive, setIsWorkoutActive] = useState(false);
+  const [completedResult, setCompletedResult] =
+    useState<CompletedDynamicWorkoutResult | null>(null);
+  const [isCycleConsultOpen, setIsCycleConsultOpen] = useState(false);
 
-  const activeCycleProgress = activeCycle
-    ? getMesocycleProgress(activeCycle, todayISO)
-    : null;
-  const effectiveCycleWeek =
-    activeCycle && currentCycleWeek === 6 ? 1 : currentCycleWeek;
-  const effectiveCycleWeekForCns = activeCycle
-    ? activeCycleProgress?.isDeloadWeek
-      ? 6
-      : effectiveCycleWeek
-    : currentCycleWeek;
+  const [mealAdjustState, setMealAdjustState] = useState<{
+    open: boolean;
+    slot: MealSlot | null;
+    defaultTab: 'ai' | 'manual';
+  }>({ open: false, slot: null, defaultTab: 'ai' });
 
-  const cns = calculateCnsFatigue({
-    referenceDateISO: todayISO,
-    cycleWeek: effectiveCycleWeekForCns,
-    weightLogs,
-    f45Logs,
-    recoveryLogs,
-  });
-
-  const baseTemplate = plan.template;
-  const matchedAiOverride =
-    dayDef.kind === 'weight' && aiPlan
-      ? findMatchingAiSessionOverride(aiPlan, {
-          dateISO: selectedDateISO,
-          dayKey: selectedDayKey,
-          ...(baseTemplate ? { templateId: baseTemplate.id } : {}),
-        })
-      : null;
-
-  const isAiLocked = isSessionLockedForAiOverride({
-    dateISO: selectedDateISO,
-    dayKey: selectedDayKey,
-    ...(baseTemplate ? { templateId: baseTemplate.id } : {}),
-    weightLogs,
-    activeSession,
-  });
-  const isAiDismissed = Boolean(
-    aiPlan && dismissedAiPlanRevisions.includes(aiPlan.revision),
+  const [isAddWorkoutOpen, setIsAddWorkoutOpen] = useState(false);
+  const [manualTitle, setManualTitle] = useState('오늘의 맞춤 운동');
+  const [manualExerciseName, setManualExerciseName] = useState(
+    '인클라인 덤벨 프레스',
   );
-  const canShowAiBanner = Boolean(
-    dayDef.kind === 'weight' &&
-      aiPlan &&
-      matchedAiOverride &&
-      !isAiLocked &&
-      activeSession?.dateISO !== selectedDateISO,
+  const [manualSets, setManualSets] = useState('3');
+  const [manualReps, setManualReps] = useState('10회');
+  const [manualWeight, setManualWeight] = useState('24');
+
+  const cycleBadgeText = useMemo(() => {
+    if (!activeCycle) return '사이클 설정';
+    const progress = getMesocycleProgress(activeCycle, todayISO);
+    return `${CYCLE_PHASE_META[activeCycle.phase].label} ${progress.currentWeek}주차`;
+  }, [activeCycle, todayISO]);
+
+  const mealSummary = useMemo(
+    () =>
+      todayMealTimeline ? summarizeMealTimeline(todayMealTimeline) : null,
+    [todayMealTimeline],
   );
-  const isAiApplied = canShowAiBanner && !isAiDismissed;
-
-  const aiSuggestedTemplateId = isAiApplied
-    ? resolveAiSuggestedTemplateId(
-        matchedAiOverride,
-        program,
-        Boolean(liftChoices[selectedDateISO]),
-      )
-    : undefined;
-  const effectiveTemplate = aiSuggestedTemplateId
-    ? (program.templates.find((t) => t.id === aiSuggestedTemplateId) ??
-      baseTemplate)
-    : baseTemplate;
-  const effectiveDayTitle =
-    dayDef.kind === 'weight' && effectiveTemplate
-      ? effectiveTemplate.title
-      : dayDef.title;
-
-  const basePrescribed: PrescribedSession = effectiveTemplate
-    ? prescribeSession({
-        dayKey: selectedDayKey,
-        template: effectiveTemplate,
-        cycleWeek: effectiveCycleWeek,
-        weightLogs,
-        baseOneRm: userProfile.baseOneRm,
-        preferAlternatives: settings.preferAlternatives,
-      })
-    : {
-        dayKey: selectedDayKey,
-        title: dayDef.title,
-        subtitle: dayDef.subtitle,
-        cycleWeek: effectiveCycleWeek,
-        isDeloadWeek: effectiveCycleWeek === 6,
-        cnsTrimApplied: false,
-        exercises: [],
-      };
-
-  const mesocycleAppliedResult =
-    dayDef.kind === 'weight' && activeCycle
-      ? applyMesocycleToSession(basePrescribed, activeCycle, todayISO)
-      : null;
-  const mesocycleAdjustedPrescribed =
-    mesocycleAppliedResult?.session ?? basePrescribed;
-
-  const isCnsTrimApplied =
-    dayDef.kind === 'weight' &&
-    cns.shouldSuggestBackoffTrim &&
-    !mesocycleAdjustedPrescribed.isDeloadWeek &&
-    pendingCnsTrimForDay === selectedDayKey;
-
-  const cnsAdjustedPrescribed = isCnsTrimApplied
-    ? applyHighCnsTrim(mesocycleAdjustedPrescribed)
-    : mesocycleAdjustedPrescribed;
-
-  const aiAppliedResult =
-    isAiApplied && matchedAiOverride
-      ? applyAiSessionOverride(cnsAdjustedPrescribed, matchedAiOverride)
-      : null;
-  const prescribed = aiAppliedResult?.session ?? cnsAdjustedPrescribed;
-  const aiChangeHighlights = aiAppliedResult?.changeHighlights ?? [];
-
-  const existingWeightLog = weightLogs.find(
-    (log) => log.dateISO === selectedDateISO && log.dayKey === selectedDayKey,
+  const sortedSlots = useMemo(
+    () => (todayMealTimeline ? sortMealSlots(todayMealTimeline.slots) : []),
+    [todayMealTimeline],
   );
-  const existingF45Log = f45Logs.find(
-    (log) => log.dateISO === selectedDateISO,
+  const activeSlotId = useMemo(
+    () =>
+      todayMealTimeline ? findActiveMealSlotId(todayMealTimeline.slots) : null,
+    [todayMealTimeline],
   );
-  const existingRecoveryLog = recoveryLogs.find(
-    (log) => log.dateISO === selectedDateISO,
-  );
-  const existingPtLog = ptLogs.find((log) => log.dateISO === selectedDateISO);
-  const recommendation = plan.recommendation;
-  const recommendedTemplate = recommendation
-    ? program.templates.find((t) => t.id === recommendation.templateId)
-    : undefined;
 
-  const primaryExercise =
-    prescribed.exercises.find((ex) => ex.definition.role === 'top') ??
-    prescribed.exercises[0];
+  const weightTrendPoints = useMemo(() => {
+    return Object.values(bodyCheckInLogs)
+      .filter((log) => typeof log.bodyCheckIn?.weightKg === 'number')
+      .sort((a, b) => a.dateISO.localeCompare(b.dateISO))
+      .slice(-7)
+      .map((log) => ({
+        label: log.dateISO.slice(5),
+        value: log.bodyCheckIn!.weightKg!,
+      }));
+  }, [bodyCheckInLogs]);
 
-  const totalPlannedSets = prescribed.exercises.reduce(
-    (sum, ex) => sum + ex.sets,
-    0,
-  );
-  const estimatedMinutes =
-    dayDef.kind === 'weight'
-      ? Math.max(30, Math.round((totalPlannedSets * 4) / 5) * 5)
-      : dayDef.kind === 'f45'
-        ? 45
-        : dayDef.kind === 'pt'
-          ? 60
-          : 0;
-
-  let missionText = `${dayDef.title} 루틴을 진행해요`;
-  let statusPillLabel = '준비 완료';
-  let statusPillClass = 'bg-[#E8F3FF] text-[#1B64DA]';
-
-  if (dayDef.kind === 'weight' && primaryExercise) {
-    missionText = buildWeightMissionLine(primaryExercise);
-    if (existingWeightLog) {
-      statusPillLabel = '오늘 기록 완료';
-      statusPillClass = 'bg-[#E8FAF0] text-[#027A48]';
-    } else {
-      statusPillLabel = primaryExercise.progressionBadge;
-      if (primaryExercise.progressionTone === 'increase') {
-        statusPillClass = 'bg-[#E8FAF0] text-[#027A48]';
-      } else if (primaryExercise.progressionTone === 'decrease') {
-        statusPillClass = 'bg-[#FFF5E6] text-[#B45309]';
-      } else {
-        statusPillClass = 'bg-[#E8F3FF] text-[#1B64DA]';
-      }
+  const handleQuickPromptSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = quickPrompt.trim();
+    if (!trimmed) return;
+    triggerHapticLight();
+    setQuickPrompt('');
+    await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
+    toast.success('AI 코치에게 요청을 보냈어요');
+    if (!isDesktop) {
+      onNavigateCoach?.();
     }
-  } else if (dayDef.kind === 'f45') {
-    missionText = isClassicProgram(program)
-      ? `${dayDef.title} 출석과 강도를 기록해요`
-      : existingF45Log?.moves?.length
-        ? existingF45Log.moves.join(', ')
-        : savedHiitPlan
-          ? '구성대로 하고 끝나면 강도를 기록해요'
-          : '구성을 추천받고 강도와 하체 부담을 기록해요';
-    if (existingF45Log) {
-      statusPillLabel = `출석 완료 (RPE ${existingF45Log.rpe})`;
-      statusPillClass = 'bg-[#E8FAF0] text-[#027A48]';
-    } else {
-      statusPillLabel = '컨디셔닝';
-      statusPillClass = 'bg-[#E8F3FF] text-[#1B64DA]';
-    }
-  } else if (dayDef.kind === 'pt') {
-    missionText = existingPtLog
-      ? `${existingPtLog.parts.map((p) => PT_BODY_PART_LABELS[p]).join(', ')} PT를 받았어요`
-      : 'PT를 받고 한 부위를 기록해요';
-    statusPillLabel = existingPtLog ? 'PT 완료' : 'PT';
-    statusPillClass = existingPtLog
-      ? 'bg-[#E8FAF0] text-[#027A48]'
-      : 'bg-[#E8F3FF] text-[#1B64DA]';
-  } else if (dayDef.kind === 'rest') {
-    const checkedCount = existingRecoveryLog?.checkedItemIds.length ?? 0;
-    missionText = '4가지 회복 루틴을 체크해요';
-    statusPillLabel =
-      checkedCount > 0 ? `회복 ${checkedCount}/4 완료` : '휴식 및 영양';
-    statusPillClass =
-      checkedCount === 4
-        ? 'bg-[#E8FAF0] text-[#027A48]'
-        : 'bg-[#E8F3FF] text-[#1B64DA]';
-  }
-
-  const cnsStyle = CNS_BADGE_STYLE[cns.status];
-
-  let activeCompletedCount = 0;
-  let activeTotalCount = 0;
-  if (activeSession) {
-    for (const ex of activeSession.exercises) {
-      for (const s of ex.sets) {
-        activeTotalCount += 1;
-        if (s.completed || s.skipped) {
-          activeCompletedCount += 1;
-        }
-      }
-    }
-  }
-
-  const handleStartWeight = () => {
-    unlockAudio();
-    triggerTapHaptic();
-    startWorkout(selectedDayKey, {
-      applyCnsTrim: isCnsTrimApplied,
-      dateISO: todayISO,
-      ...(effectiveTemplate ? { templateId: effectiveTemplate.id } : {}),
-      ...(baseTemplate ? { baseTemplateId: baseTemplate.id } : {}),
-    });
   };
 
-  const handleResumeWeight = () => {
-    unlockAudio();
-    triggerTapHaptic();
-    resumeWorkout();
+  const handleGenerateWorkout = async () => {
+    triggerHapticLight();
+    await requestGenerateTodayPlans('workout', todayISO);
+    if (!isDesktop) {
+      onNavigateCoach?.();
+    }
+  };
+
+  const handleGenerateMeal = async () => {
+    triggerHapticLight();
+    await requestGenerateTodayPlans('meal', todayISO);
+    if (!isDesktop) {
+      onNavigateCoach?.();
+    }
+  };
+
+  const handleToggleMealDone = (slot: MealSlot) => {
+    if (!todayMealTimeline) return;
+    const next = toggleMealSlotCompleted(todayMealTimeline, slot.slotId);
+    const saved = upsertDailyMealTimeline(next);
+    if (saved) {
+      triggerHapticSuccess();
+      const nowDone = slot.status !== 'completed';
+      toast.success(
+        nowDone
+          ? `${slot.timeHHMM} ${slot.label} 먹었어요 기록 완료`
+          : `${slot.timeHHMM} ${slot.label} 완료를 취소했어요`,
+      );
+    }
+  };
+
+  const handleCreateManualWorkout = () => {
+    const cleanTitle = manualTitle.trim() || '오늘의 운동';
+    const cleanEx = manualExerciseName.trim();
+    if (!cleanEx) {
+      toast.error('종목 이름을 입력해 주세요');
+      return;
+    }
+    const setsCount = Math.max(1, Math.min(12, Math.round(Number(manualSets) || 3)));
+    const weightVal = Math.max(0, Number(manualWeight) || 0);
+
+    const newPlan: DailyWorkoutPlan = {
+      dateISO: todayISO,
+      revision: (todayWorkoutPlan?.revision ?? 0) + 1,
+      title: cleanTitle,
+      focusSummary: `${cleanEx} 중심으로 직접 구성한 루틴이에요`,
+      estimatedMinutes: 40,
+      safetyBadges: [],
+      generatedBy: 'user',
+      generatedAt: new Date().toISOString(),
+      reason: '사용자가 오늘의 운동을 직접 구성했어요',
+      exercises: [
+        {
+          exerciseId: `user_${Date.now()}`,
+          name: cleanEx,
+          muscleGroup: 'custom',
+          sets: setsCount,
+          repsRange: manualReps.trim() || '10회',
+          targetRir: 2,
+          ...(weightVal > 0 ? { suggestedWeightKg: weightVal } : {}),
+          restSeconds: 90,
+          alternatives: [],
+        },
+      ],
+    };
+
+    const saved = upsertDailyWorkoutPlan(newPlan);
+    if (saved) {
+      triggerHapticSuccess();
+      toast.success('오늘의 운동을 추가했어요');
+      setIsAddWorkoutOpen(false);
+    } else {
+      toast.error('운동 계획을 저장하지 못했어요');
+    }
   };
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-5xl lg:space-y-6 lg:px-8 lg:py-8">
-      <header className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {activeCycle && activeCycleProgress ? (
+    <>
+      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-none lg:space-y-5 lg:px-7 lg:py-6">
+        <header className="flex items-start justify-between gap-3">
+          <div className="space-y-1.5">
+            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+              {formatTodayHeading(todayISO)}
+            </h1>
             <button
               type="button"
               onClick={() => {
-                triggerTapHaptic();
-                setIsCycleSheetOpen(true);
+                triggerHapticLight();
+                setIsCycleConsultOpen(true);
               }}
-              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-full bg-white px-3 py-1 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] tabular-nums hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              className="inline-flex cursor-pointer items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
             >
-              {activeCycleProgress.shortLabel} {activeCycleProgress.currentWeek}
-              주차 / {activeCycleProgress.plannedWeeks}주
+              {cycleBadgeText}
             </button>
-          ) : (
-            <span className="inline-flex min-h-8 shrink-0 items-center whitespace-nowrap rounded-full bg-white px-3 py-1 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] tabular-nums">
-              {currentCycleWeek === 6
-                ? '6주차 디로딩 주간'
-                : `${currentCycleWeek}주차 (6주 주기)`}
-            </span>
-          )}
+          </div>
 
-          {isDemoMode ? (
+          {isDesktop ? (
             <button
               type="button"
-              onClick={() => setIsDemoResetSheetOpen(true)}
-              className="inline-flex min-h-12 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 text-[13px] font-semibold text-[#1B64DA] hover:bg-[#D5E8FF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              onClick={() => void handleGenerateWorkout()}
+              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
             >
-              체험 데이터
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>오늘 운동 새로 생성</span>
             </button>
-          ) : null}
-        </div>
-
-        {!isDesktop ? (
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="설정 열기"
-            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            <Settings className="h-5 w-5" aria-hidden="true" />
-          </button>
-        ) : null}
-      </header>
-
-      <div className="space-y-4 lg:grid lg:grid-cols-12 lg:items-start lg:gap-6 lg:space-y-0">
-        <div className="space-y-4 lg:col-span-7">
-
-      <DayStrip
-        todayISO={todayISO}
-        actualTodayKey={actualTodayKey}
-        selectedDayKey={selectedDayKey}
-        weekLayout={weekLayout}
-        weightLogs={weightLogs}
-        f45Logs={f45Logs}
-        recoveryLogs={recoveryLogs}
-        ptLogs={ptLogs}
-        onSelectDay={selectDay}
-        onOpenWeekPlan={() => {
-          triggerTapHaptic();
-          setIsWeekSheetOpen(true);
-        }}
-      />
-
-      <section
-        aria-label="신체 체크인 및 목적 빠른 실행"
-        className="flex flex-wrap items-center gap-2"
-      >
-        <button
-          type="button"
-          onClick={() => {
-            triggerTapHaptic();
-            setIsBodyCheckInOpen(true);
-          }}
-          className="inline-flex min-h-12 min-w-[168px] flex-1 cursor-pointer items-center justify-between gap-2 rounded-[16px] bg-white px-3.5 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-        >
-          <span className="inline-flex min-w-0 items-center gap-1.5">
-            <Scale
-              className="h-4 w-4 shrink-0 text-[#1B64DA]"
-              aria-hidden="true"
-            />
-            <span className="truncate">신체 체크인</span>
-          </span>
-          <span
-            className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-bold ${
-              bodyCheckInLogs[todayISO]
-                ? 'bg-[#E8FAF0] text-[#027A48]'
-                : 'bg-[#E8F3FF] text-[#1B64DA]'
-            }`}
-          >
-            {bodyCheckInLogs[todayISO] ? '오늘 완료' : '기록하기'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            triggerTapHaptic();
-            setIsGoalSheetOpen(true);
-          }}
-          className="inline-flex min-h-12 max-w-full min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-[16px] bg-white px-3 text-[13px] font-bold text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-        >
-          <Target
-            className="h-4 w-4 shrink-0 text-[#1B64DA]"
-            aria-hidden="true"
-          />
-          <span className="truncate">
-            {TRAINING_GOAL_META[trainingGoal.primary].label}
-          </span>
-        </button>
-      </section>
-
-      {!activeCycle && currentCycleWeek === 6 ? (
-        <section className="rounded-[20px] bg-[#E8F3FF] p-5 space-y-3">
-          <p className="text-[14px] font-semibold leading-relaxed text-[#191F28]">
-            6주차 디로딩 주간이에요. 중량은 유지하고 세트 수만 절반으로 줄여요.
-          </p>
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              advanceToNextCycle();
-              showToast('새 사이클 1주차를 시작해요');
-            }}
-            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-white px-4 text-[15px] font-bold text-[#1B64DA] hover:bg-[#F8FBFF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            새 사이클 1주차 시작하기
-          </button>
-        </section>
-      ) : null}
-
-      <section
-        aria-label="오늘의 훈련 요약"
-        className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5"
-      >
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28]">
-              {dayLabel} {effectiveDayTitle}
-            </h1>
-            {isPreviewingOtherDay ? (
-              <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#4E5968]">
-                미리보기 날짜
-              </span>
-            ) : null}
-          </div>
-          <p className="text-[14px] leading-relaxed text-[#4E5968]">
-            {dayDef.kind === 'weight' ? prescribed.subtitle : dayDef.subtitle}
-          </p>
-        </div>
-
-        {dayDef.kind === 'weight' &&
-        recommendation &&
-        plan.templateSource !== 'fixed' ? (
-          <div className="space-y-2">
-            {plan.templateSource === 'recommended' ? (
-              <ul aria-label="추천 이유" className="flex flex-wrap gap-1.5">
-                {recommendation.reasons.map((reason) => (
-                  <li
-                    key={reason}
-                    className="rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#4E5968]"
-                  >
-                    {reason}
-                  </li>
-                ))}
-              </ul>
-            ) : recommendedTemplate &&
-              recommendedTemplate.id !== plan.template?.id ? (
-              <p className="text-[13px] font-medium text-[#4E5968]">
-                직접 골랐어요. 추천은 {recommendedTemplate.title}예요
-              </p>
-            ) : null}
-            {plan.templateSource === 'recommended' && recommendation.warning ? (
-              <p className="rounded-[14px] bg-[#FFF5E6] px-3 py-2 text-[13px] font-semibold leading-relaxed text-[#B45309]">
-                {recommendation.warning}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-
-        <div className="space-y-2.5 border-t border-[#F2F4F6] pt-4">
-          <p className="text-[17px] font-bold leading-snug text-[#191F28] tabular-nums">
-            {missionText}
-          </p>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span
-              className={`inline-flex items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold tabular-nums ${statusPillClass}`}
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="설정 열기"
+              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E5E8EB]/60"
             >
-              {statusPillLabel}
-            </span>
-            {dayDef.kind === 'weight' &&
-            prescribed.appliedMesocycle &&
-            !existingWeightLog ? (
-              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1 text-[12px] font-bold text-[#4E5968] tabular-nums">
-                {prescribed.appliedMesocycle.label}{' '}
-                {prescribed.appliedMesocycle.currentWeek}주차
-              </span>
-            ) : null}
-          </div>
-        </div>
+              <Settings className="h-5 w-5" aria-hidden="true" />
+            </button>
+          )}
+        </header>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F4F6] pt-4">
-          <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684] tabular-nums">
-            {dayDef.kind === 'rest'
-              ? '수면 및 영양 관리'
-              : `예상 시간 약 ${estimatedMinutes}분`}
-          </span>
+        <A2UISurfaceSlot
+          surfaceId="today_top"
+          dateISO={todayISO}
+          onSendChatIntent={(text) => {
+            void sendCoachChatMessage({ text, dateISO: todayISO });
+            if (!isDesktop) onNavigateCoach?.();
+          }}
+        />
 
-          <span
-            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold tabular-nums ${cnsStyle.container}`}
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          {/* Hero Card 1: 오늘의 AI 운동 */}
+          <section
+            aria-label="오늘의 AI 운동"
+            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
           >
-            <span
-              aria-hidden="true"
-              className={`h-2 w-2 rounded-full ${cnsStyle.dot}`}
-            />
-            <span>
-              신경계 피로도 {cns.score} {cnsStyle.label}
-            </span>
-          </span>
-        </div>
-      </section>
+            {todayWorkoutPlan ? (
+              <>
+                <div className="space-y-3">
+                  <div className="flex items-center gap-1.5">
+                    <Dumbbell
+                      className="h-4 w-4 text-[#0064FF]"
+                      aria-hidden="true"
+                    />
+                    <span className="text-[13px] font-bold text-[#0064FF]">
+                      오늘의 AI 운동
+                    </span>
+                  </div>
 
-      {isAiApplied && aiPlan && matchedAiOverride ? (
-        <section
-          aria-label="AI 루틴 조정"
-          className="rounded-[20px] bg-[#E8F3FF] p-5 space-y-3"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-white px-2.5 py-1 text-[12px] font-bold text-[#1B64DA]">
-                AI 루틴 조정
-              </span>
-              {matchedAiOverride.deload ? (
-                <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#FFF5E6] px-2.5 py-1 text-[12px] font-bold text-[#B45309]">
-                  디로드 제안
+                  <div className="space-y-1">
+                    <h2 className="text-[19px] font-bold tracking-tight text-[#191F28]">
+                      {todayWorkoutPlan.title}
+                    </h2>
+                    <p className="text-[14px] leading-relaxed text-[#6B7684]">
+                      {todayWorkoutPlan.focusSummary}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] tabular-nums">
+                      예상 {todayWorkoutPlan.estimatedMinutes}분
+                    </span>
+                    <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1 text-[12px] font-semibold text-[#4E5968] tabular-nums">
+                      {todayWorkoutPlan.exercises.length}개 종목
+                    </span>
+                    {todayWorkoutPlan.safetyBadges.map((badge) => (
+                      <span
+                        key={badge}
+                        className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF]"
+                      >
+                        {badge}
+                      </span>
+                    ))}
+                  </div>
+
+                  {todayWorkoutPlan.exercises.length > 0 ? (
+                    <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
+                      {todayWorkoutPlan.exercises.slice(0, 5).map((ex) => (
+                        <li
+                          key={ex.exerciseId}
+                          className="flex items-center justify-between gap-2 py-2"
+                        >
+                          <span className="truncate font-semibold text-[#191F28]">
+                            {ex.name}
+                          </span>
+                          <span className="shrink-0 whitespace-nowrap text-[12px] font-medium text-[#6B7684] tabular-nums">
+                            {ex.suggestedWeightKg
+                              ? `${ex.suggestedWeightKg}kg `
+                              : ''}
+                            {ex.sets}세트 {ex.repsRange}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHapticSuccess();
+                      setIsWorkoutActive(true);
+                    }}
+                    className="flex min-h-12 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA] active:scale-[0.98]"
+                  >
+                    오늘 운동 시작하기
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateWorkout()}
+                    className="flex min-h-10 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-[12px] bg-transparent px-4 text-[13px] font-bold text-[#6B7684] transition-colors hover:bg-[#F2F4F6] hover:text-[#191F28]"
+                  >
+                    AI와 다시 짜기
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex items-center gap-1.5">
+                  <Dumbbell
+                    className="h-4 w-4 text-[#0064FF]"
+                    aria-hidden="true"
+                  />
+                  <span className="text-[13px] font-bold text-[#0064FF]">
+                    오늘의 AI 운동
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-[18px] font-bold text-[#191F28]">
+                    아직 오늘 운동이 준비되지 않았어요
+                  </h2>
+                  <p className="text-[14px] leading-relaxed text-[#6B7684]">
+                    현재 컨디션과 최근 관절 상태를 반영해 AI 코치가 오늘 루틴을 바로 만들어 드려요.
+                  </p>
+                </div>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateWorkout()}
+                    className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>AI로 오늘 운동 생성</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHapticLight();
+                      setIsAddWorkoutOpen(true);
+                    }}
+                    className="flex min-h-11 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <span>직접 운동 추가</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Hero Card 2: 오늘의 식단 시간표 */}
+          <section
+            aria-label="오늘의 식단 시간표"
+            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+          >
+            {todayMealTimeline && mealSummary ? (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[18px] font-bold text-[#191F28]">
+                    오늘의 식단 시간표
+                  </h2>
+                  {onNavigateDiet ? (
+                    <button
+                      type="button"
+                      onClick={onNavigateDiet}
+                      className="cursor-pointer whitespace-nowrap text-[12px] font-bold text-[#0064FF] hover:underline"
+                    >
+                      전체 보기
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="space-y-3 rounded-[16px] bg-[#F2F4F6] p-4">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684]">
+                      남은 열량
+                    </span>
+                    <span className="whitespace-nowrap text-[22px] font-bold tracking-tight text-[#191F28] tabular-nums">
+                      {mealSummary.remaining.calories.toLocaleString()} kcal
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {[
+                      {
+                        label: '탄수',
+                        rem: mealSummary.remaining.carbsG,
+                        pct: Math.min(
+                          100,
+                          Math.round(
+                            (mealSummary.consumed.carbsG /
+                              Math.max(1, todayMealTimeline.targetCarbsG)) *
+                              100,
+                          ),
+                        ),
+                      },
+                      {
+                        label: '단백질',
+                        rem: mealSummary.remaining.proteinG,
+                        pct: Math.min(
+                          100,
+                          Math.round(
+                            (mealSummary.consumed.proteinG /
+                              Math.max(1, todayMealTimeline.targetProteinG)) *
+                              100,
+                          ),
+                        ),
+                      },
+                      {
+                        label: '지방',
+                        rem: mealSummary.remaining.fatG,
+                        pct: Math.min(
+                          100,
+                          Math.round(
+                            (mealSummary.consumed.fatG /
+                              Math.max(1, todayMealTimeline.targetFatG)) *
+                              100,
+                          ),
+                        ),
+                      },
+                    ].map((m) => (
+                      <div key={m.label} className="space-y-1">
+                        <div className="flex items-center justify-between gap-1 text-[11px] tabular-nums">
+                          <span className="whitespace-nowrap font-medium text-[#6B7684]">
+                            {m.label}
+                          </span>
+                          <span className="whitespace-nowrap font-bold text-[#191F28]">
+                            {m.rem}g
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E8F3FF]">
+                          <div
+                            className="h-full rounded-full bg-[#0064FF]"
+                            style={{ width: `${m.pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  {sortedSlots.map((slot) => {
+                    const totals = sumSlotItems(slot.items);
+                    const isCompleted = slot.status === 'completed';
+                    const isActive = slot.slotId === activeSlotId;
+
+                    return (
+                      <div
+                        key={slot.slotId}
+                        className={`space-y-2.5 rounded-[16px] p-3.5 ${
+                          isActive
+                            ? 'border border-[#0064FF] bg-[#E8F3FF]/30'
+                            : 'border border-[#E5E8EB]/60 bg-[#F8FAFC]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`whitespace-nowrap text-[13px] font-bold tabular-nums ${
+                              isActive ? 'text-[#0064FF]' : 'text-[#4E5968]'
+                            }`}
+                          >
+                            {slot.timeHHMM} {slot.label}
+                          </span>
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                              isCompleted
+                                ? 'bg-[#E8F8F0] text-[#03B26C]'
+                                : isActive
+                                  ? 'bg-[#E8F3FF] text-[#0064FF]'
+                                  : 'bg-[#F2F4F6] text-[#6B7684]'
+                            }`}
+                          >
+                            {isCompleted ? (
+                              <CheckCircle2
+                                className="h-3 w-3"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span>
+                              {isActive && slot.status === 'upcoming'
+                                ? '지금 식사'
+                                : MEAL_SLOT_STATUS_LABELS[slot.status]}
+                            </span>
+                          </span>
+                        </div>
+
+                        <p className="text-[13px] leading-relaxed text-[#4E5968]">
+                          {formatSlotItemsSummary(slot)}{' '}
+                          {slot.status !== 'skipped' ? (
+                            <span className="font-bold text-[#191F28] tabular-nums">
+                              {totals.calories} kcal
+                            </span>
+                          ) : null}
+                        </p>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            aria-pressed={isCompleted}
+                            onClick={() => handleToggleMealDone(slot)}
+                            className={`min-h-9 flex-1 cursor-pointer whitespace-nowrap rounded-[10px] px-3 text-[12px] font-bold transition-colors active:scale-[0.98] ${
+                              isCompleted
+                                ? 'bg-[#E8F8F0] text-[#03B26C]'
+                                : 'bg-[#0064FF] text-white hover:bg-[#1B64DA]'
+                            }`}
+                          >
+                            {isCompleted ? '먹었어요 완료' : '먹었어요'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHapticLight();
+                              setMealAdjustState({
+                                open: true,
+                                slot,
+                                defaultTab: 'ai',
+                              });
+                            }}
+                            className="min-h-9 flex-1 cursor-pointer whitespace-nowrap rounded-[10px] border border-[#E5E8EB] bg-white px-3 text-[12px] font-bold text-[#0064FF] transition-colors hover:bg-[#E8F3FF]/50 active:scale-[0.98]"
+                          >
+                            조정하기
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex items-center gap-1.5">
+                  <UtensilsCrossed
+                    className="h-4 w-4 text-[#0064FF]"
+                    aria-hidden="true"
+                  />
+                  <span className="text-[13px] font-bold text-[#0064FF]">
+                    오늘의 식단 시간표
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-[18px] font-bold text-[#191F28]">
+                    아직 오늘 식단 시간표가 없어요
+                  </h2>
+                  <p className="text-[14px] leading-relaxed text-[#6B7684]">
+                    칼로리 계산이 어려워도 괜찮아요. 목표와 평소 식사 패턴을 말해주면 AI가 시간표를 짜드려요.
+                  </p>
+                </div>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateMeal()}
+                    className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>AI와 식단 시간표 만들기</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHapticLight();
+                      setMealAdjustState({
+                        open: true,
+                        slot: null,
+                        defaultTab: 'manual',
+                      });
+                    }}
+                    className="flex min-h-11 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <span>직접 슬롯 추가</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+
+        {isDesktop ? (
+          <section
+            aria-label="체중과 탄단지 준수 추세"
+            className="space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-[16px] font-bold text-[#191F28]">
+                  체중과 탄단지 준수 추세
+                </h2>
+                <p className="mt-0.5 text-[12px] text-[#6B7684]">
+                  최근 7일 신체 체크인 체중 흐름을 한눈에 확인해요
+                </p>
+              </div>
+              {dietProfile ? (
+                <span className="rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] tabular-nums">
+                  일일 목표 {Math.round(dietProfile.dailyCalories)} kcal
                 </span>
               ) : null}
             </div>
-            {aiPlan.basedOnLogDate ? (
-              <span className="text-[12px] font-medium text-[#4E5968] tabular-nums">
-                {aiPlan.basedOnLogDate} 기록 반영
-              </span>
-            ) : null}
-          </div>
-
-          <div className="space-y-1">
-            <p className="text-[15px] font-bold leading-snug text-[#191F28]">
-              {aiPlan.summary}
-            </p>
-            <p className="text-[13px] leading-relaxed text-[#4E5968]">
-              {matchedAiOverride.reason}
-            </p>
-            {matchedAiOverride.intensityNote ? (
-              <p className="text-[12px] font-semibold text-[#1B64DA]">
-                {matchedAiOverride.intensityNote}
-              </p>
-            ) : null}
-            {aiPlan.coachingNote ? (
-              <p className="text-[12px] leading-relaxed text-[#4E5968]">
-                {aiPlan.coachingNote}
-              </p>
-            ) : null}
-          </div>
-
-          {aiChangeHighlights.length > 0 ? (
-            <ul className="space-y-1 rounded-[14px] bg-white/80 px-3.5 py-2.5 text-[12px] font-medium text-[#191F28] tabular-nums">
-              {aiChangeHighlights.map((line) => (
-                <li key={line}>{line}</li>
-              ))}
-            </ul>
-          ) : null}
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              dismissAiPlanRevision(aiPlan.revision);
-              showToast('원래 루틴으로 되돌렸어요');
-            }}
-            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-white px-4 text-[14px] font-bold text-[#191F28] hover:bg-[#F8FBFF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            원래 루틴 유지
-          </button>
-        </section>
-      ) : canShowAiBanner && isAiDismissed && aiPlan && matchedAiOverride ? (
-        <section
-          aria-label="AI 루틴 조정 해제됨"
-          className="rounded-[20px] bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-2.5"
-        >
-          <div className="space-y-1">
-            <p className="text-[13px] font-bold text-[#191F28]">
-              원래 루틴을 유지하고 있어요
-            </p>
-            <p className="text-[12px] leading-relaxed text-[#4E5968]">
-              {aiPlan.summary}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              restoreAiPlanRevision(aiPlan.revision);
-              showToast('AI 루틴 조정을 다시 적용했어요');
-            }}
-            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#1B64DA] hover:bg-[#D5E8FF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            AI 조정 다시 적용
-          </button>
-        </section>
-      ) : null}
-
-        </div>
-
-        <div className="space-y-4 lg:col-span-5">
-      {dayDef.kind === 'weight' &&
-      cns.shouldSuggestBackoffTrim &&
-      !mesocycleAdjustedPrescribed.isDeloadWeek ? (
-        <section className="rounded-[20px] bg-[#FFF5E6] p-5 space-y-3">
-          <p className="text-[14px] font-semibold leading-relaxed text-[#191F28]">
-            피로도가 높아요. 백오프 1세트를 줄일까요?
-          </p>
-          <button
-            type="button"
-            aria-pressed={isCnsTrimApplied}
-            onClick={() => {
-              triggerTapHaptic();
-              togglePendingCnsTrim(selectedDayKey);
-            }}
-            className={`min-h-12 w-full cursor-pointer rounded-[14px] px-4 text-[14px] font-bold active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] ${
-              isCnsTrimApplied
-                ? 'bg-[#B45309] text-white'
-                : 'bg-white text-[#B45309]'
-            }`}
-          >
-            {isCnsTrimApplied
-              ? '감량 적용됨 (누르면 해제)'
-              : '백오프 1세트 줄이기 적용'}
-          </button>
-        </section>
-      ) : null}
-
-      {dayDef.kind === 'weight' && prescribed.exercises.length > 0 ? (
-        <section className="rounded-[20px] bg-white px-5 py-1 shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
-          <button
-            type="button"
-            aria-expanded={isRoutineOpen}
-            onClick={() => setIsRoutineOpen((prev) => !prev)}
-            className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            <span className="text-[15px] font-semibold text-[#191F28] tabular-nums">
-              오늘 루틴 {prescribed.exercises.length}종목 살펴보기
-            </span>
-            <ChevronDown
-              aria-hidden="true"
-              className={`h-5 w-5 shrink-0 text-[#6B7684] transition-transform duration-150 ${
-                isRoutineOpen ? 'rotate-180' : ''
-              }`}
+            <SparklineChart
+              data={weightTrendPoints}
+              unit="kg"
+              ariaLabel="최근 7일 체중 추세 차트"
+              emptyLabel="신체 체크인에 체중을 기록하면 추세 차트가 표시돼요"
             />
-          </button>
+          </section>
+        ) : null}
+      </main>
 
-          {isRoutineOpen ? (
-            <div className="divide-y divide-[#F2F4F6] pb-2">
-              {prescribed.exercises.map((exercise) => {
-                const row = formatRoutinePreviewRow(exercise);
-                return (
-                  <div
-                    key={exercise.definition.id}
-                    className="flex items-start justify-between gap-3 py-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="text-[14px] font-semibold leading-snug text-[#191F28]">
-                          {exercise.activeName}
-                        </p>
-                        {exercise.aiAdjustmentReason ? (
-                          <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#1B64DA]">
-                            {exercise.progressionBadge}
-                          </span>
-                        ) : exercise.mesocycleBadge ? (
-                          <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#F2F4F6] px-2 py-0.5 text-[11px] font-bold text-[#4E5968]">
-                            {exercise.mesocycleBadge}
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className="mt-0.5 text-[12px] font-medium text-[#6B7684] tabular-nums">
-                        {row.targetText}
-                      </p>
-                      {exercise.aiAdjustmentReason ? (
-                        <p className="mt-0.5 text-[12px] leading-snug text-[#1B64DA]">
-                          {exercise.aiAdjustmentReason}
-                        </p>
-                      ) : exercise.mesocycleReason ? (
-                        <p className="mt-0.5 text-[12px] leading-snug text-[#4E5968]">
-                          {exercise.mesocycleReason}
-                        </p>
-                      ) : null}
-                    </div>
-                    <span className="shrink-0 text-[14px] font-bold text-[#1B64DA] tabular-nums">
-                      {row.weightText}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {savedHiitPlan ? (
-        <HiitPlanView plan={savedHiitPlan} showReasons={false} />
-      ) : null}
-
-      {dayDef.kind === 'weight' && !activeSession && !existingWeightLog ? (
-        <div className="flex flex-wrap justify-end gap-2">
-          {plan.templateSource === 'chosen' ? (
-            <button
-              type="button"
-              onClick={() => {
-                triggerTapHaptic();
-                chooseLiftTemplate(selectedDateISO, null);
-              }}
-              className="inline-flex min-h-12 cursor-pointer items-center whitespace-nowrap rounded-[12px] px-3 text-[14px] font-semibold text-[#4E5968] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+      {!isDesktop && !isWorkoutActive && !completedResult ? (
+        <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] z-20 px-4">
+          <div className="pointer-events-auto mx-auto max-w-md">
+            <form
+              onSubmit={(e) => void handleQuickPromptSubmit(e)}
+              className="flex items-center gap-2 rounded-full border border-[#E5E8EB] bg-white py-1.5 pr-1.5 pl-4 shadow-[0_4px_16px_rgba(25,31,40,0.08)]"
             >
-              {plan.recommendation ? '추천대로 하기' : '원래 루틴으로'}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              setIsTemplateSheetOpen(true);
-            }}
-            className="inline-flex min-h-12 cursor-pointer items-center whitespace-nowrap rounded-[12px] px-3 text-[14px] font-semibold text-[#1B64DA] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            다른 루틴 고르기
-          </button>
+              <input
+                type="text"
+                value={quickPrompt}
+                onChange={(e) => setQuickPrompt(e.target.value)}
+                placeholder="점심 못 먹었어, 운동 바꿔줘..."
+                aria-label="빠른 AI 코치 입력"
+                className="min-w-0 flex-1 bg-transparent text-[14px] text-[#191F28] placeholder:text-[#8B95A1] focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!quickPrompt.trim()}
+                aria-label="AI에게 보내기"
+                className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0064FF] text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-40"
+              >
+                <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </form>
+          </div>
         </div>
       ) : null}
 
-      <div className="space-y-2 pt-1">
-        {activeSession ? (
-          <>
-            <button
-              type="button"
-              onClick={handleResumeWeight}
-              className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white tabular-nums hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              이어서 운동하기 ({activeCompletedCount}/{activeTotalCount} 세트)
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                triggerTapHaptic();
-                discardActiveWorkout();
-                showToast('진행 중인 운동 기록을 비웠어요');
-              }}
-              className="min-h-12 w-full cursor-pointer rounded-[16px] px-4 text-[14px] font-semibold text-[#4E5968] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              진행 중인 기록 비우기
-            </button>
-          </>
-        ) : dayDef.kind === 'weight' ? (
-          <button
-            type="button"
-            onClick={handleStartWeight}
-            className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            {isPreviewingOtherDay
-              ? `${dayLabel} ${dayDef.title} 당겨서 시작하기`
-              : '오늘 운동 시작하기'}
-          </button>
-        ) : canBuildHiit ? (
-          <>
-            <button
-              type="button"
-              onClick={() => {
-                triggerTapHaptic();
-                if (savedHiitPlan || existingF45Log) {
-                  setIsF45SheetOpen(true);
-                } else {
-                  setIsHiitBuilderOpen(true);
-                }
-              }}
-              className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              {existingF45Log
-                ? 'HIIT 기록 수정하기'
-                : savedHiitPlan
-                  ? 'HIIT 끝내고 기록하기'
-                  : 'HIIT 구성 추천받기'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                triggerTapHaptic();
-                if (savedHiitPlan || existingF45Log) {
-                  setIsHiitBuilderOpen(true);
-                } else {
-                  setIsF45SheetOpen(true);
-                }
-              }}
-              className="min-h-12 w-full cursor-pointer rounded-[16px] px-4 text-[14px] font-semibold text-[#4E5968] hover:bg-white/70 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              {savedHiitPlan
-                ? '구성 다시 짜기'
-                : existingF45Log
-                  ? 'HIIT 구성 추천받기'
-                  : '추천 없이 바로 기록하기'}
-            </button>
-          </>
-        ) : dayDef.kind === 'f45' ? (
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              setIsF45SheetOpen(true);
-            }}
-            className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            {isClassicProgram(program)
-              ? existingF45Log
-                ? 'F45 기록 수정하기'
-                : '오늘 F45 출석 기록하기'
-              : existingF45Log
-                ? 'HIIT 기록 수정하기'
-                : 'HIIT 기록하기'}
-          </button>
-        ) : dayDef.kind === 'pt' ? (
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              setIsPtSheetOpen(true);
-            }}
-            className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            {existingPtLog ? 'PT 기록 수정하기' : 'PT 기록하기'}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              setIsRecoverySheetOpen(true);
-            }}
-            className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            오늘 회복 체크하기
-          </button>
-        )}
-      </div>
-        </div>
-      </div>
-
-      <F45CheckinSheet
-        open={isF45SheetOpen}
-        onClose={() => setIsF45SheetOpen(false)}
-        dateISO={selectedDateISO}
-        dayKey={selectedDayKey}
-        defaultFocus={dayDef.f45DefaultFocus}
-        existingLog={existingF45Log}
-        label={isClassicProgram(program) ? 'F45' : 'HIIT'}
-        {...(savedHiitPlan ? { plan: savedHiitPlan } : {})}
+      <MealAdjustSheet
+        open={mealAdjustState.open}
+        onClose={() =>
+          setMealAdjustState((prev) => ({ ...prev, open: false }))
+        }
+        dateISO={todayISO}
+        timeline={todayMealTimeline ?? undefined}
+        slot={mealAdjustState.slot}
+        dietProfile={dietProfile}
+        defaultTab={mealAdjustState.defaultTab}
+        onAiRequestSent={() => {
+          if (!isDesktop) onNavigateCoach?.();
+        }}
       />
 
-      {canBuildHiit ? (
-        <HiitBuilderSheet
-          key={`${selectedDateISO}:${savedHiitPlan?.moveNames.join() ?? ''}`}
-          open={isHiitBuilderOpen}
-          onClose={() => setIsHiitBuilderOpen(false)}
-          dateISO={selectedDateISO}
-          protections={hiitProtections}
-          recentMoveNames={recentHiitMoves}
-          {...(savedHiitPlan ? { initialPlan: savedHiitPlan } : {})}
-          onUsePlan={(picked) => {
-            setHiitPlan(selectedDateISO, picked);
-            setIsHiitBuilderOpen(false);
-            showToast('오늘 HIIT 구성을 정했어요');
+      <CycleConsultView
+        open={isCycleConsultOpen}
+        onClose={() => setIsCycleConsultOpen(false)}
+        onNavigateCoach={onNavigateCoach}
+      />
+
+      <BottomSheet
+        open={isAddWorkoutOpen}
+        onClose={() => setIsAddWorkoutOpen(false)}
+        title="직접 오늘 운동 추가"
+        description="종목과 세트를 입력하면 바로 오늘 운동을 시작할 수 있어요"
+      >
+        <div className="space-y-3.5 pb-2">
+          <label className="block space-y-1 text-[13px] font-semibold text-[#4E5968]">
+            <span>운동 제목</span>
+            <input
+              type="text"
+              value={manualTitle}
+              onChange={(e) => setManualTitle(e.target.value)}
+              className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-[14px] font-bold text-[#191F28]"
+            />
+          </label>
+          <label className="block space-y-1 text-[13px] font-semibold text-[#4E5968]">
+            <span>첫 번째 종목</span>
+            <input
+              type="text"
+              value={manualExerciseName}
+              onChange={(e) => setManualExerciseName(e.target.value)}
+              className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-[14px] font-bold text-[#191F28]"
+            />
+          </label>
+          <div className="grid grid-cols-3 gap-2 tabular-nums">
+            <label className="space-y-1 text-[12px] font-semibold text-[#4E5968]">
+              <span>세트 수</span>
+              <input
+                type="number"
+                min={1}
+                value={manualSets}
+                onChange={(e) => setManualSets(e.target.value)}
+                className="min-h-10 w-full rounded-[10px] bg-[#F2F4F6] px-2.5 text-center text-[14px] font-bold text-[#191F28]"
+              />
+            </label>
+            <label className="space-y-1 text-[12px] font-semibold text-[#4E5968]">
+              <span>목표 횟수</span>
+              <input
+                type="text"
+                value={manualReps}
+                onChange={(e) => setManualReps(e.target.value)}
+                className="min-h-10 w-full rounded-[10px] bg-[#F2F4F6] px-2.5 text-center text-[14px] font-bold text-[#191F28]"
+              />
+            </label>
+            <label className="space-y-1 text-[12px] font-semibold text-[#4E5968]">
+              <span>무게 (kg)</span>
+              <input
+                type="number"
+                min={0}
+                value={manualWeight}
+                onChange={(e) => setManualWeight(e.target.value)}
+                className="min-h-10 w-full rounded-[10px] bg-[#F2F4F6] px-2.5 text-center text-[14px] font-bold text-[#191F28]"
+              />
+            </label>
+          </div>
+          <button
+            type="button"
+            onClick={handleCreateManualWorkout}
+            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-[#0064FF] text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+          >
+            오늘 운동 저장하기
+          </button>
+        </div>
+      </BottomSheet>
+
+      {isWorkoutActive && todayWorkoutPlan ? (
+        <DynamicWorkoutSession
+          plan={todayWorkoutPlan}
+          onBack={() => setIsWorkoutActive(false)}
+          onNavigateCoach={() => {
+            setIsWorkoutActive(false);
+            if (!isDesktop) onNavigateCoach?.();
+          }}
+          onCompleted={(res) => {
+            setIsWorkoutActive(false);
+            setCompletedResult(res);
           }}
         />
       ) : null}
 
-      <PtLogSheet
-        open={isPtSheetOpen}
-        onClose={() => setIsPtSheetOpen(false)}
-        dateISO={selectedDateISO}
-        existingLog={existingPtLog}
-      />
-
-      <LiftTemplateSheet
-        open={isTemplateSheetOpen}
-        onClose={() => setIsTemplateSheetOpen(false)}
-        templates={program.templates}
-        currentTemplateId={plan.template?.id}
-        recommendedTemplateId={recommendation?.templateId}
-        doneTemplateIds={recommendation?.doneTemplateIds ?? []}
-        onPick={(templateId) => {
-          const backToDefault =
-            plan.templateSource === 'fixed'
-              ? templateId === plan.template?.id
-              : templateId === recommendation?.templateId;
-          chooseLiftTemplate(selectedDateISO, backToDefault ? null : templateId);
-          setIsTemplateSheetOpen(false);
-        }}
-      />
-
-      <WeekPlanSheet
-        open={isWeekSheetOpen}
-        onClose={() => setIsWeekSheetOpen(false)}
-        mondayISO={mondayISO}
-        weekLayout={weekLayout}
-        hasWeekChanges={Boolean(weekLayoutOverrides[mondayISO])}
-      />
-
-      <RecoveryCheckSheet
-        open={isRecoverySheetOpen}
-        onClose={() => setIsRecoverySheetOpen(false)}
-        dateISO={selectedDateISO}
-        checkedItemIds={existingRecoveryLog?.checkedItemIds ?? []}
-        onToggleItem={toggleRecoveryCheckItem}
-      />
-
-      <BodyCheckInSheet
-        open={isBodyCheckInOpen}
-        onClose={() => setIsBodyCheckInOpen(false)}
-        dateISO={todayISO}
-      />
-
-      <TrainingGoalSheet
-        open={isGoalSheetOpen}
-        onClose={() => setIsGoalSheetOpen(false)}
-      />
-
-      <CycleSwitchSheet
-        open={isCycleSheetOpen}
-        onClose={() => setIsCycleSheetOpen(false)}
-      />
-
-      <BottomSheet
-        open={isDemoResetSheetOpen}
-        onClose={() => setIsDemoResetSheetOpen(false)}
-        title="체험 데이터를 초기화할까요?"
-        description="샘플로 채워진 4주 기록을 지우고 내 실제 기록으로 1주차부터 시작할 수 있어요"
-      >
-        <div className="space-y-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              triggerTapHaptic();
-              resetToLiveCleanState();
-              setIsDemoResetSheetOpen(false);
-              showToast('내 기록 모드로 1주차부터 시작해요');
-            }}
-            className="min-h-[56px] w-full cursor-pointer rounded-[18px] bg-[#1B64DA] px-5 text-[17px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            내 기록으로 새로 시작하기
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsDemoResetSheetOpen(false)}
-            className="min-h-[52px] w-full cursor-pointer rounded-[18px] bg-[#F2F4F6] px-5 text-[16px] font-semibold text-[#4E5968] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            계속 체험하기
-          </button>
-        </div>
-      </BottomSheet>
-    </main>
+      {completedResult ? (
+        <WorkoutCompleteView
+          result={completedResult}
+          onBackHome={() => setCompletedResult(null)}
+        />
+      ) : null}
+    </>
   );
 }
