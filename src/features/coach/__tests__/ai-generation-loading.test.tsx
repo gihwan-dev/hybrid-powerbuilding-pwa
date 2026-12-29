@@ -797,7 +797,7 @@ describe('Immediate AI generation loading UI and progress state', () => {
     });
   });
 
-  it('R2-H1: desktop views defer multi-column splits to xl (>=1280px) and wrap left columns & TodayView body in OverlayScrollArea', () => {
+  it('R2-H1: desktop views defer multi-column splits to container width (@[640px]) and wrap left columns & TodayView body in OverlayScrollArea', () => {
     mockMatchMedia(true);
     vi.spyOn(hubLocalClient, 'detectLocalHub').mockResolvedValue({
       detected: false,
@@ -810,25 +810,26 @@ describe('Immediate AI generation loading UI and progress state', () => {
     });
     const nav = within(sidebar).getByRole('navigation', { name: '주요 메뉴' });
 
-    // TodayView: body wrapped in OverlayScrollArea and 2-col split uses xl:grid-cols-2 (not lg:grid-cols-2)
+    // TodayView: body wrapped in OverlayScrollArea and 2-col split uses @[640px]:grid-cols-2 inside @container
     let main = container.querySelector('main')!;
+    expect(main.closest('.\\@container')).not.toBeNull();
     expect(main.querySelector('.overlay-scroll-viewport')).toBeInTheDocument();
-    expect(main.innerHTML).toContain('xl:grid-cols-2');
+    expect(main.innerHTML).toContain('@[640px]:grid-cols-2');
     expect(main.innerHTML).not.toContain('lg:grid-cols-2');
 
-    // DietView: uses xl:grid-cols-12 and wraps left column in OverlayScrollArea
+    // DietView: uses @[640px]:grid-cols-12 and wraps left column in OverlayScrollArea
     fireEvent.click(within(nav).getByRole('button', { name: '식단 시간표' }));
     main = container.querySelector('main')!;
-    expect(main.innerHTML).toContain('xl:grid-cols-12');
+    expect(main.innerHTML).toContain('@[640px]:grid-cols-12');
     expect(main.innerHTML).not.toContain('lg:grid-cols-12');
     expect(
       main.querySelectorAll('.overlay-scroll-viewport').length,
     ).toBeGreaterThanOrEqual(2);
 
-    // DashboardView: uses xl:grid-cols-12 and wraps both left & right columns in OverlayScrollArea
+    // DashboardView: uses @[640px]:grid-cols-12 and wraps both left & right columns in OverlayScrollArea
     fireEvent.click(within(nav).getByRole('button', { name: '사이클과 신체' }));
     main = container.querySelector('main')!;
-    expect(main.innerHTML).toContain('xl:grid-cols-12');
+    expect(main.innerHTML).toContain('@[640px]:grid-cols-12');
     expect(main.innerHTML).not.toContain('lg:grid-cols-12');
     expect(
       main.querySelectorAll('.overlay-scroll-viewport').length,
@@ -1172,7 +1173,7 @@ describe('Immediate AI generation loading UI and progress state', () => {
     expect(useAiGenerationStore.getState().chat).toBeNull();
   });
 
-  it('R3-M1 & R3-M2: mobile ChatPanel uses non-fixed flex footer with viewport.scrollTo, and desktop TodayView uses xl:h-full', async () => {
+  it('R3-M1 & R3-M2: mobile ChatPanel uses non-fixed flex footer with viewport.scrollTo, and desktop TodayView uses @[640px]:h-full', async () => {
     // 1. Mobile ChatPanel footer is shrink-0 (not fixed) and auto-scrolls viewport via scrollTo
     const { container: chatContainer, unmount } = render(
       <ChatPanel variant="page" />,
@@ -1211,7 +1212,7 @@ describe('Immediate AI generation loading UI and progress state', () => {
     });
     unmount();
 
-    // 2. Desktop TodayView outer OverlayScrollArea content carries xl:h-full
+    // 2. Desktop TodayView outer OverlayScrollArea content carries @[640px]:h-full
     mockMatchMedia(true);
     vi.spyOn(hubLocalClient, 'detectLocalHub').mockResolvedValue({
       detected: false,
@@ -1219,7 +1220,7 @@ describe('Immediate AI generation loading UI and progress state', () => {
     });
     const { container: appContainer } = render(<App />);
     const main = appContainer.querySelector('main')!;
-    expect(main.innerHTML).toContain('xl:h-full');
+    expect(main.innerHTML).toContain('@[640px]:h-full');
   });
 
   it('R3-L1: cancelling while hub POST is in-flight prevents late response from restarting polling or showing toast', async () => {
