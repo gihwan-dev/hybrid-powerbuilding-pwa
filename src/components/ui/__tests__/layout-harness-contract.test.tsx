@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
 import { DashboardView } from '../../../features/dashboard';
@@ -14,7 +14,11 @@ import {
 import { useWorkoutStore } from '../../../store/workout-store';
 
 const RAW_OVERFLOW_TOKEN_REGEX =
-  /\b(?:[a-z0-9[\]-]+:)*overflow-(?:x-|y-)?(?:auto|scroll)\b/;
+  /(?:^|\s)(?:[^\s]+:)*!?overflow-(?:x-|y-)?(?:auto|scroll)!?(?=\s|$)/;
+const TRANSITION_ALL_TOKEN_REGEX =
+  /(?:^|\s)(?:[^\s]+:)*!?transition-all!?(?=\s|$)/;
+const BORDER_LEFT_TOKEN_REGEX =
+  /(?:^|\s)(?:[^\s]+:)*!?border-l(?:-[^\s]+)?!?(?=\s|$)/;
 
 function mockViewportMediaQuery(isDesktop: boolean) {
   Object.defineProperty(window, 'matchMedia', {
@@ -79,12 +83,12 @@ function assertFullHeightDesktopContract(container: HTMLElement, viewName: strin
       `${viewName} rendered forbidden raw overflow class "${className}" on <${el.tagName.toLowerCase()}>`,
     ).toBe(false);
     expect(
-      className.includes('transition-all'),
+      TRANSITION_ALL_TOKEN_REGEX.test(className),
       `${viewName} rendered forbidden transition-all class`,
     ).toBe(false);
     expect(
-      /\bborder-l-/.test(className),
-      `${viewName} rendered forbidden border-l-* class`,
+      BORDER_LEFT_TOKEN_REGEX.test(className),
+      `${viewName} rendered forbidden border-l / border-l-* class`,
     ).toBe(false);
   });
 }
@@ -129,7 +133,7 @@ describe('DOM layout harness contract (Desktop FullHeightPage & OverlayScrollAre
     assertFullHeightDesktopContract(container, 'DashboardView');
   });
 
-  it('enforces FullHeightPage shell and zero raw overflow classes on HubView (disconnected & connected)', () => {
+  it('enforces FullHeightPage shell and zero raw overflow classes on HubView (disconnected & connected)', async () => {
     const disconnected = render(<HubView onOpenSettings={vi.fn()} />);
     assertFullHeightDesktopContract(disconnected.container, 'HubView(offline)');
     disconnected.unmount();
@@ -194,6 +198,11 @@ describe('DOM layout harness contract (Desktop FullHeightPage & OverlayScrollAre
     });
 
     const connected = render(<HubView onOpenSettings={vi.fn()} />);
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: '상태 새로고침' }),
+      ).toBeEnabled();
+    });
     assertFullHeightDesktopContract(connected.container, 'HubView(connected)');
   });
 

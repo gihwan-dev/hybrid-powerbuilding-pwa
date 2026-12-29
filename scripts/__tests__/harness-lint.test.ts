@@ -634,4 +634,158 @@ describe('scripts/harness-lint.mjs (9 AST & static defense rules)', () => {
       l3Secrets.filter((v) => v.ruleId === 'no-hardcoded-secrets'),
     ).toHaveLength(2);
   });
+
+  it('Adversarial review round-2 regressions (M1, M2, L1, L2)', () => {
+    // [R2-M1] Ternary return branches inspected independently + sm:/md: width traps + branch-scoped lg:max-w-none
+    const r2M1TernaryReturn = lintSourceText(
+      'src/features/today/TodayView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      export function TodayView({ ready }: { ready: boolean }) {
+        return ready ? (
+          <FullHeightPage header={<h1>Today</h1>}>Ready</FullHeightPage>
+        ) : (
+          <main className="p-4">Loading</main>
+        );
+      }
+      `,
+    );
+    expect(getRuleIds(r2M1TernaryReturn)).toContain('ast-full-height-page');
+
+    const r2M1SmMdTrap = lintSourceText(
+      'src/features/diet/DietView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      export function DietView({ compact }: { compact: boolean }) {
+        return (
+          <FullHeightPage
+            className={compact ? 'md:max-w-2xl' : 'lg:max-w-none'}
+            header={<h1>Diet</h1>}
+          >
+            Body
+          </FullHeightPage>
+        );
+      }
+      `,
+    );
+    expect(getRuleIds(r2M1SmMdTrap)).toContain('ast-full-height-page');
+
+    const r2M1SmTrap = lintSourceText(
+      'src/features/workout/WorkoutHistoryView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      export function WorkoutHistoryView() {
+        return (
+          <FullHeightPage className="sm:max-w-xl" header={<h1>History</h1>}>
+            Body
+          </FullHeightPage>
+        );
+      }
+      `,
+    );
+    expect(getRuleIds(r2M1SmTrap)).toContain('ast-full-height-page');
+
+    // Valid conditional className where BOTH branches include lg:max-w-none still passes
+    const r2M1ValidConditional = lintSourceText(
+      'src/features/today/TodayView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      export function TodayView({ alt }: { alt: boolean }) {
+        return (
+          <FullHeightPage
+            className={\`max-w-md \${alt ? 'gap-4' : 'gap-5'} lg:max-w-none\`}
+            header={<h1>Today</h1>}
+          >
+            Body
+          </FullHeightPage>
+        );
+      }
+      `,
+    );
+    expect(r2M1ValidConditional).toEqual([]);
+
+    // [R2-M2] Tailwind v4 ! important modifiers (prefix and suffix) across Rules 1/2/3
+    const r2M2Important = lintSourceText(
+      'src/features/demo/ImportantMods.tsx',
+      `
+      export function ImportantMods() {
+        return (
+          <div className="!overflow-y-auto overflow-x-auto!">
+            <section className="transition-all! !transition-all" />
+            <aside className="border-l! !border-l-4" />
+          </div>
+        );
+      }
+      `,
+    );
+    expect(getRuleIds(r2M2Important)).toContain('ast-overlay-scrollbar');
+    expect(
+      r2M2Important.filter((v) => v.ruleId === 'ast-no-banned-css').length,
+    ).toBeGreaterThanOrEqual(2);
+
+    const r2M2MaxWImportant = lintSourceText(
+      'src/features/hub/HubView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      export function HubView() {
+        return (
+          <FullHeightPage className="max-w-2xl! lg:max-w-xl!" header={<h1>Hub</h1>}>
+            Body
+          </FullHeightPage>
+        );
+      }
+      `,
+    );
+    expect(getRuleIds(r2M2MaxWImportant)).toContain('ast-full-height-page');
+
+    // [R2-L1] Exact OverlayScrollArea.tsx exemption path + inline style overflow blocking
+    const r2L1SpoofedPath = lintSourceText(
+      'src/features/fake/OverlayScrollArea.tsx',
+      `export function Fake() { return <div className="overflow-y-auto" />; }`,
+    );
+    expect(getRuleIds(r2L1SpoofedPath)).toContain('ast-overlay-scrollbar');
+
+    const r2L1InlineStyle = lintSourceText(
+      'src/features/demo/InlineScroll.tsx',
+      `
+      const SCROLL_STYLE = { overflowX: 'scroll' };
+      export function InlineScroll() {
+        return (
+          <div style={{ overflowY: 'auto' }}>
+            <section style={{ overflow: 'hidden scroll' }} />
+            <aside style={SCROLL_STYLE} />
+            <span style={{ overflow: 'hidden' }} />
+          </div>
+        );
+      }
+      `,
+    );
+    expect(
+      r2L1InlineStyle.filter((v) => v.ruleId === 'ast-overlay-scrollbar'),
+    ).toHaveLength(3);
+
+    // [R2-L2] substr(0, 10), eval.call/apply, Function.call/apply, *.innerHTML = ...
+    const r2L2UtcSubstr = lintSourceText(
+      'src/features/today/SubstrDate.ts',
+      `export const d = new Date().toISOString().substr(0, 10);`,
+    );
+    expect(getRuleIds(r2L2UtcSubstr)).toContain('ast-no-utc-date-slice');
+
+    const r2L2Unsafe = lintSourceText(
+      'src/features/demo/UnsafeCalls.ts',
+      `
+      export function unsafe(el: HTMLElement, code: string) {
+        eval.call(null, code);
+        window.eval.apply(window, [code]);
+        Function.call(null, code);
+        globalThis['Function'].apply(null, [code]);
+        el.innerHTML = '<b>x</b>';
+        el['innerHTML'] += '<i>y</i>';
+      }
+      `,
+    );
+    expect(
+      r2L2Unsafe.filter((v) => v.ruleId === 'ast-no-unsafe-dom-eval'),
+    ).toHaveLength(6);
+  });
 });
