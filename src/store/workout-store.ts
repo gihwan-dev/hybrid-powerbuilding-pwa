@@ -3056,11 +3056,11 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             finalValues = validation.values;
           }
 
-          const nextRecord: DynamicRecord = {
+          const nextRecord: DynamicRecord = cloneDeep({
             ...parsed.data,
             recordId: parsed.data.recordId ?? createSessionId('dyn'),
             values: finalValues,
-          };
+          });
           savedRecord = nextRecord;
 
           const exists = state.dynamicRecords.some(
@@ -3078,7 +3078,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           };
         });
 
-        return savedRecord;
+        return savedRecord ? cloneDeep(savedRecord) : null;
       },
 
       upsertDailyWorkoutPlan: (plan) => {
@@ -3148,21 +3148,23 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         if (findSecretIssuesInPayload(parsed.data, 'chat_message').length > 0) {
           return null;
         }
-        const validMessage = parsed.data;
+        const storedMessage = cloneDeep(parsed.data);
         commitPersisted((state) => {
           const exists = state.chatMessages.some(
-            (item) => item.messageId === validMessage.messageId,
+            (item) => item.messageId === storedMessage.messageId,
           );
           const nextMessages = exists
             ? state.chatMessages.map((item) =>
-                item.messageId === validMessage.messageId ? validMessage : item,
+                item.messageId === storedMessage.messageId
+                  ? storedMessage
+                  : item,
               )
-            : [...state.chatMessages, validMessage];
+            : [...state.chatMessages, storedMessage];
           return {
             chatMessages: nextMessages,
           };
         });
-        return validMessage;
+        return cloneDeep(storedMessage);
       },
 
       exportBackupJson: () => {

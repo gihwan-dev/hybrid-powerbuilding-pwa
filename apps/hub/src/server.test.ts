@@ -5,10 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AiChatPipeline } from './ai/chat-pipeline';
 import { AiPipeline } from './ai/pipeline';
 import { AiRunQueue } from './ai/queue';
 import { MemoryCredentialsStore } from './credentials';
 import { HubDatabase } from './db';
+import { createHubDaemon } from './index';
 import { RelayBridge } from './relay-bridge';
 import { HUB_HOST, HubHttpServer } from './server';
 
@@ -499,5 +501,421 @@ process.stdout.write(JSON.stringify({
       });
       expect(lintOut).toContain('OK');
     }
+  });
+
+  it('serves v3 chat and state endpoints (/api/chat/send, /api/chat/messages, /api/v3/generate-today, /api/v3/state) with secret guards', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore();
+    const relayBridge = new RelayBridge({ db, credentials });
+
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const pipeline = new AiPipeline({ db, relayBridge });
+    const chatPipeline = new AiChatPipeline({
+      db,
+      relayBridge,
+      cliRunner: async (inv) => {
+        const prompt = inv.stdinInput ?? '';
+        if (prompt.includes('proposals 배열에 반드시 다음 kind를 포함해야 합니다')) {
+          return {
+            stdout: JSON.stringify({
+              replyText: '오늘 운동과 식단 시간표를 준비했어요.',
+              proposals: [
+                {
+                  kind: 'workout_plan',
+                  proposalId: 'prop_http_wk_1',
+                  summary: '오늘 상체 운동',
+                  plan: {
+                    dateISO: '2026-12-29',
+                    revision: 1,
+                    title: '상체 푸시 세션',
+                    focusSummary: '가슴과 어깨 중심',
+                    estimatedMinutes: 45,
+                    safetyBadges: [],
+                    generatedBy: 'ai',
+                    generatedAt: '2026-12-29T12:00:00.000Z',
+                    reason: '컨디션이 좋아 표준 볼륨으로 구성했어요',
+                    exercises: [
+                      {
+                        exerciseId: 'incline_db',
+                        name: '인클라인 덤벨 프레스',
+                        muscleGroup: 'chest',
+                        sets: 3,
+                        repsRange: '8~10',
+                        targetRir: 2,
+                        suggestedWeightKg: 28,
+                        restSeconds: 120,
+                        alternatives: ['머신 체스트 프레스'],
+                      },
+                    ],
+                  },
+                },
+                {
+                  kind: 'meal_timeline',
+                  proposalId: 'prop_http_meal_1',
+                  summary: '오늘 3끼 시간표',
+                  timeline: {
+                    dateISO: '2026-12-29',
+                    revision: 1,
+                    targetCalories: 2300,
+                    targetCarbsG: 260,
+                    targetProteinG: 165,
+                    targetFatG: 65,
+                    slots: [
+                      {
+                        slotId: 'slot_lunch',
+                        timeHHMM: '12:30',
+                        label: '점심',
+                        items: [
+                          {
+                            name: '닭가슴살 덮밥',
+                            amountText: '1그릇',
+                            calories: 700,
+                            carbsG: 80,
+                            proteinG: 50,
+                            fatG: 15,
+                          },
+                        ],
+                        status: 'upcoming',
+                        adjustedBy: 'ai',
+                      },
+                    ],
+                    updatedAt: '2026-12-29T12:00:00.000Z',
+                  },
+                },
+              ],
+            }),
+            stderr: '',
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            durationMs: 8,
+          };
+        }
+
+        return {
+          stdout: JSON.stringify({
+            replyText: '오늘 컨디션에 맞춰 가볍게 진행하시면 좋아요.',
+            proposals: [],
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 8,
+        };
+      },
+      now: () => new Date('2026-12-29T12:00:00.000Z'),
+    });
+
+    const aiQueue = new AiRunQueue({ db, pipeline, chatPipeline });
+    const server = new HubHttpServer({
+      db,
+      relayBridge,
+      aiQueue,
+      port: 0,
+      now: () => new Date('2026-12-29T12:00:00.000Z'),
+    });
+
+    const addr = await server.listen();
+    try {
+      // Secret payload in /api/chat/send is blocked with 400
+      const secretRes = await fetch(`${addr.url}/api/chat/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '토큰 github_pat_1234567890abcdefghij 저장해줘',
+        }),
+      });
+      expect(secretRes.status).toBe(400);
+
+      // Default async /api/chat/send returns 202 and processes in background
+      const sendRes = await fetch(`${addr.url}/api/chat/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '오늘 컨디션 체크 부탁해요',
+          dateISO: '2026-12-29',
+        }),
+      });
+      expect(sendRes.status).toBe(202);
+      const sendBody = (await sendRes.json()) as {
+        accepted: boolean;
+        status: string;
+        message: { messageId: string; role: string; status: string };
+      };
+      expect(sendBody.accepted).toBe(true);
+      expect(sendBody.status).toBe('pending');
+      expect(sendBody.message.role).toBe('user');
+
+      await aiQueue.waitForIdle();
+
+      // GET /api/chat/messages returns chronological user + assistant messages
+      const msgsRes = await fetch(`${addr.url}/api/chat/messages?limit=50`);
+      expect(msgsRes.status).toBe(200);
+      const msgsBody = (await msgsRes.json()) as {
+        messages: Array<{
+          messageId: string;
+          role: string;
+          status?: string;
+          inReplyToMessageId?: string;
+        }>;
+      };
+      expect(msgsBody.messages).toHaveLength(2);
+      expect(msgsBody.messages[0]?.role).toBe('user');
+      expect(msgsBody.messages[0]?.status).toBe('completed');
+      expect(msgsBody.messages[1]?.role).toBe('assistant');
+      expect(msgsBody.messages[1]?.inReplyToMessageId).toBe(
+        sendBody.message.messageId,
+      );
+
+      // POST /api/v3/generate-today returns 202 and materializes workout + meal plans
+      const genRes = await fetch(`${addr.url}/api/v3/generate-today`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dateISO: '2026-12-29', scope: 'both' }),
+      });
+      expect(genRes.status).toBe(202);
+      const genBody = (await genRes.json()) as {
+        accepted: boolean;
+        dateISO: string;
+        scope: string;
+      };
+      expect(genBody.accepted).toBe(true);
+      expect(genBody.dateISO).toBe('2026-12-29');
+      expect(genBody.scope).toBe('both');
+
+      await aiQueue.waitForIdle();
+
+      // Seed diet_profile, a2ui_surface, dynamic_form_schema, dynamic_record and verify /api/v3/state
+      db.recordLocalEvent({
+        eventId: 'evt_state_diet_1',
+        entityType: 'diet_profile',
+        entityKey: 'current',
+        payload: {
+          goalSummary: '유지 식단',
+          dailyCalories: 2300,
+          carbsG: 260,
+          proteinG: 165,
+          fatG: 65,
+          preferredFoods: ['현미밥'],
+          avoidedFoods: [],
+          mealTimes: ['08:00', '12:30', '19:00'],
+          updatedAt: '2026-12-29T11:00:00.000Z',
+        },
+        clientUpdatedAt: '2026-12-29T11:00:00.000Z',
+      });
+
+      const stateRes = await fetch(`${addr.url}/api/v3/state`);
+      expect(stateRes.status).toBe(200);
+      const stateBody = (await stateRes.json()) as {
+        dailyWorkoutPlans: Record<string, { title: string }>;
+        dailyMealTimelines: Record<string, { targetCalories: number }>;
+        dietProfile: { goalSummary: string } | null;
+        a2uiSurfaces: Record<string, unknown>;
+        dynamicFormSchemas: Record<string, unknown>;
+        recentDynamicRecords: unknown[];
+      };
+      expect(stateBody.dailyWorkoutPlans['2026-12-29']?.title).toBe(
+        '상체 푸시 세션',
+      );
+      expect(
+        stateBody.dailyMealTimelines['2026-12-29']?.targetCalories,
+      ).toBe(2300);
+      expect(stateBody.dietProfile?.goalSummary).toBe('유지 식단');
+      expect(Array.isArray(stateBody.recentDynamicRecords)).toBe(true);
+
+      // [M-1] Sync POST /api/chat/send returns updated message.status === 'completed'
+      const syncSendRes = await fetch(`${addr.url}/api/chat/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '동기 응답 상태 확인해요',
+          dateISO: '2026-12-29',
+          async: false,
+        }),
+      });
+      expect(syncSendRes.status).toBe(200);
+      const syncSendBody = (await syncSendRes.json()) as {
+        ok: boolean;
+        message: { messageId: string; status: string };
+        assistantMessage: { messageId: string } | null;
+      };
+      expect(syncSendBody.ok).toBe(true);
+      expect(syncSendBody.message.status).toBe('completed');
+      expect(syncSendBody.assistantMessage).not.toBeNull();
+      expect(
+        db.getSnapshot('chat_message', syncSendBody.message.messageId)?.payload
+          ?.status,
+      ).toBe('completed');
+
+      // [M-2] Multiple same-day dynamic_records with distinct recordId entityKeys all appear in /api/v3/state
+      db.recordLocalEvent({
+        eventId: 'evt_dyn_multi_am',
+        entityType: 'dynamic_record',
+        entityKey: 'dyn_shoulder_am',
+        payload: {
+          recordId: 'dyn_shoulder_am',
+          schemaId: 'shoulder_pain',
+          schemaVersion: 1,
+          dateISO: '2026-12-29',
+          recordedAt: '2026-12-29T08:00:00.000Z',
+          values: { shoulderPainNrs: 7 },
+        },
+        clientUpdatedAt: '2026-12-29T08:00:00.000Z',
+      });
+      db.recordLocalEvent({
+        eventId: 'evt_dyn_multi_pm',
+        entityType: 'dynamic_record',
+        entityKey: 'dyn_shoulder_pm',
+        payload: {
+          recordId: 'dyn_shoulder_pm',
+          schemaId: 'shoulder_pain',
+          schemaVersion: 1,
+          dateISO: '2026-12-29',
+          recordedAt: '2026-12-29T18:00:00.000Z',
+          values: { shoulderPainNrs: 2 },
+        },
+        clientUpdatedAt: '2026-12-29T18:00:00.000Z',
+      });
+
+      const multiStateRes = await fetch(`${addr.url}/api/v3/state`);
+      expect(multiStateRes.status).toBe(200);
+      const multiStateBody = (await multiStateRes.json()) as {
+        recentDynamicRecords: Array<{ recordId?: string; values: { shoulderPainNrs: number } }>;
+      };
+      const recordIds = multiStateBody.recentDynamicRecords.map(
+        (rec) => rec.recordId,
+      );
+      expect(recordIds).toContain('dyn_shoulder_am');
+      expect(recordIds).toContain('dyn_shoulder_pm');
+    } finally {
+      await server.close();
+      await aiQueue.stopAndWait();
+      relayBridge.stop();
+      db.close();
+    }
+  });
+
+  it('rejects POST /api/chat/send with 503 without pre-saving to DB when chatPipeline is unavailable', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore();
+    const relayBridge = new RelayBridge({ db, credentials });
+    const pipeline = new AiPipeline({ db, relayBridge });
+    const aiQueue = new AiRunQueue({ db, pipeline });
+    const server = new HubHttpServer({
+      db,
+      relayBridge,
+      aiQueue,
+      port: 0,
+    });
+
+    const addr = await server.listen();
+    try {
+      const res = await fetch(`${addr.url}/api/chat/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '파이프라인 없을 때 저장되면 안 돼요' }),
+      });
+      expect(res.status).toBe(503);
+      expect(db.listChatMessages(50)).toHaveLength(0);
+      expect(db.countAllSyncEvents()).toBe(0);
+    } finally {
+      await server.close();
+      await aiQueue.stopAndWait();
+      relayBridge.stop();
+      db.close();
+    }
+  });
+
+  it('aborts an in-flight sync POST /api/chat/send cleanly during daemon.stop() without deadlock', async () => {
+    let signalAborted = false;
+    let markCliStarted!: () => void;
+    const cliStartedPromise = new Promise<void>((resolve) => {
+      markCliStarted = resolve;
+    });
+
+    const daemon = createHubDaemon({
+      dbPath: ':memory:',
+      credentials: new MemoryCredentialsStore(),
+      port: 0,
+      staticDir: null,
+      autoConnectRelay: false,
+      chatPipelineOptions: {
+        cliRunner: async (_inv, options) => {
+          markCliStarted();
+          await new Promise<void>((resolve) => {
+            if (options?.signal?.aborted) {
+              signalAborted = true;
+              resolve();
+              return;
+            }
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                signalAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return {
+            stdout: '',
+            stderr: '',
+            exitCode: null,
+            signal: 'SIGTERM',
+            timedOut: false,
+            aborted: true,
+            durationMs: 15,
+          };
+        },
+      },
+    });
+
+    daemon.db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    const addr = await daemon.start();
+
+    const inFlightRequest = fetch(`${addr.url}/api/chat/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '종료 테스트용 동기 요청',
+        async: false,
+      }),
+    });
+
+    await cliStartedPromise;
+
+    const stopStartMs = Date.now();
+    await daemon.stop();
+    const stopElapsedMs = Date.now() - stopStartMs;
+
+    expect(signalAborted).toBe(true);
+    expect(stopElapsedMs).toBeLessThan(3_000);
+
+    const syncRes = await inFlightRequest;
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as {
+      ok: boolean;
+      message: { status: string };
+    };
+    expect(syncBody.ok).toBe(false);
+    expect(syncBody.message.status).toBe('failed');
+
+    await expect(daemon.aiQueue.runManual('after-stop')).rejects.toThrow(
+      /stopped/i,
+    );
+    await expect(daemon.aiQueue.startManualAsync('after-stop')).rejects.toThrow(
+      /stopped/i,
+    );
   });
 });

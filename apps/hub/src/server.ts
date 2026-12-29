@@ -1,9 +1,15 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
+  ChatMessageSchema,
   DeviceRevokeRequestSchema,
+  IsoDateSchema,
   PairCreateRequestSchema,
+  SecretPayloadError,
+  assertNoSecretKeysInPayload,
+  type ChatMessage,
 } from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
@@ -67,6 +73,30 @@ const TriggerAiRunBodySchema = z
     trigger: z.string().trim().min(1).max(80).optional(),
   })
   .strict();
+
+const ChatSendBodySchema = z
+  .object({
+    text: z.string().trim().min(1).max(4000),
+    dateISO: IsoDateSchema.optional(),
+    contextHint: z.string().trim().max(1000).optional(),
+    async: z.boolean().optional(),
+  })
+  .strict();
+
+const GenerateTodayBodySchema = z
+  .object({
+    dateISO: IsoDateSchema.optional(),
+    scope: z.enum(['workout', 'meal', 'both']).optional(),
+    async: z.boolean().optional(),
+  })
+  .strict();
+
+function formatLocalIsoDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -212,6 +242,7 @@ export class HubHttpServer {
   private readonly server: http.Server;
 
   private boundPort: number | null = null;
+  private closing = false;
 
   constructor(options: HubHttpServerOptions) {
     if (options.host !== undefined && options.host !== HUB_HOST) {
@@ -269,14 +300,21 @@ export class HubHttpServer {
     return this.address!;
   }
 
+  closeIdleConnections(): void {
+    this.server.closeIdleConnections?.();
+  }
+
   async close(): Promise<void> {
     if (this.boundPort === null) return;
+    this.closing = true;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => {
         this.boundPort = null;
+        this.closing = false;
         if (error) reject(error);
         else resolve();
       });
+      this.server.closeIdleConnections?.();
     });
   }
 
@@ -700,6 +738,296 @@ export class HubHttpServer {
           {
             runs: this.db.listAiRuns(limit),
           },
+          cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/chat/messages') {
+        if (method !== 'GET') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'GET',
+          });
+          return;
+        }
+        const limit = parsePositiveInt(url.searchParams.get('limit'), 50, 200);
+        sendJson(
+          res,
+          200,
+          {
+            messages: this.db.listChatMessages(limit),
+          },
+          cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/chat/send') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, false);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        try {
+          assertNoSecretKeysInPayload(bodyResult.data, 'chat_send');
+        } catch (error) {
+          if (error instanceof SecretPayloadError) {
+            sendError(
+              res,
+              400,
+              'secret_payload_blocked',
+              'Sensitive keys or token values are not allowed in chat messages',
+              cors.headers,
+            );
+            return;
+          }
+          throw error;
+        }
+        const parsed = ChatSendBodySchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid chat send request',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+
+        if (!this.aiQueue.hasChatPipeline()) {
+          sendError(
+            res,
+            503,
+            'chat_pipeline_unavailable',
+            'Chat AI pipeline is not configured on this hub',
+            cors.headers,
+          );
+          return;
+        }
+
+        const nowIso = this.now().toISOString();
+        const messageId = `msg_${crypto.randomUUID()}`;
+        const userMessage: ChatMessage = ChatMessageSchema.parse({
+          messageId,
+          role: 'user',
+          text: parsed.data.text,
+          createdAt: nowIso,
+          status: 'pending',
+        });
+
+        this.db.recordLocalEvent(
+          {
+            eventId: `evt_chat_user_${crypto.randomUUID()}`,
+            entityType: 'chat_message',
+            entityKey: messageId,
+            payload: userMessage as unknown as Record<string, unknown>,
+            clientUpdatedAt: nowIso,
+          },
+          this.db.getHubDeviceId(),
+          nowIso,
+        );
+
+        const isAsync = parsed.data.async !== false;
+        if (isAsync) {
+          void this.aiQueue
+            .enqueueChatMessage(messageId, {
+              dateISO: parsed.data.dateISO,
+              contextHint: parsed.data.contextHint,
+              immediate: true,
+            })
+            .catch(() => {
+              // Errors are persisted on user message status and ai_runs
+            });
+          sendJson(
+            res,
+            202,
+            {
+              accepted: true,
+              status: 'pending',
+              message: userMessage,
+            },
+            this.closing
+              ? { ...cors.headers, Connection: 'close' }
+              : cors.headers,
+          );
+          return;
+        }
+
+        const result = await this.aiQueue.runChatMessage(messageId, {
+          dateISO: parsed.data.dateISO,
+          contextHint: parsed.data.contextHint,
+        });
+        const latestSnap = this.db.getSnapshot('chat_message', messageId);
+        const latestPayload =
+          latestSnap && !latestSnap.deleted ? latestSnap.payload : null;
+        const resolvedStatus =
+          latestPayload &&
+          (latestPayload.status === 'completed' ||
+            latestPayload.status === 'failed')
+            ? latestPayload.status
+            : result.ok
+              ? 'completed'
+              : 'failed';
+        const responseMessage: ChatMessage = {
+          ...userMessage,
+          status: resolvedStatus,
+        };
+        sendJson(
+          res,
+          200,
+          {
+            ok: result.ok,
+            message: responseMessage,
+            assistantMessage: result.assistantMessage ?? null,
+            proposals: result.output?.proposals ?? [],
+            attempts: result.attempts,
+            safetyTriggered: result.safetyTriggered,
+            removedSuggestedWeights: result.removedSuggestedWeights,
+            run: result.run,
+            ...(result.error ? { error: result.error } : {}),
+          },
+          this.closing
+            ? { ...cors.headers, Connection: 'close' }
+            : cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/v3/generate-today') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, true);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        try {
+          assertNoSecretKeysInPayload(bodyResult.data, 'v3_generate_today');
+        } catch (error) {
+          if (error instanceof SecretPayloadError) {
+            sendError(
+              res,
+              400,
+              'secret_payload_blocked',
+              'Sensitive keys or token values are not allowed',
+              cors.headers,
+            );
+            return;
+          }
+          throw error;
+        }
+        const parsed = GenerateTodayBodySchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid generate-today request',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+
+        if (!this.aiQueue.hasChatPipeline()) {
+          sendError(
+            res,
+            503,
+            'chat_pipeline_unavailable',
+            'Chat AI pipeline is not configured on this hub',
+            cors.headers,
+          );
+          return;
+        }
+
+        const dateISO = parsed.data.dateISO ?? formatLocalIsoDate(this.now());
+        const scope = parsed.data.scope ?? 'both';
+        const isAsync = parsed.data.async !== false;
+
+        if (isAsync) {
+          void this.aiQueue
+            .enqueueGenerateTodayPlans(dateISO, scope)
+            .catch(() => {
+              // Background failures are recorded in ai_runs
+            });
+          sendJson(
+            res,
+            202,
+            {
+              accepted: true,
+              status: 'queued',
+              dateISO,
+              scope,
+            },
+            cors.headers,
+          );
+          return;
+        }
+
+        const result = await this.aiQueue.runGenerateTodayPlans(dateISO, scope);
+        sendJson(
+          res,
+          200,
+          {
+            ok: result.ok,
+            dateISO: result.dateISO,
+            scope: result.scope,
+            attempts: result.attempts,
+            safetyTriggered: result.safetyTriggered,
+            removedSuggestedWeights: result.removedSuggestedWeights,
+            workoutPlan: result.workoutPlan ?? null,
+            mealTimeline: result.mealTimeline ?? null,
+            replyText: result.replyText ?? null,
+            run: result.run,
+            ...(result.error ? { error: result.error } : {}),
+          },
+          this.closing
+            ? { ...cors.headers, Connection: 'close' }
+            : cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/v3/state') {
+        if (method !== 'GET') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'GET',
+          });
+          return;
+        }
+        const limit = parsePositiveInt(url.searchParams.get('limit'), 50, 200);
+        sendJson(
+          res,
+          200,
+          this.db.getV3StateSnapshot({ recentLimit: limit }),
           cors.headers,
         );
         return;

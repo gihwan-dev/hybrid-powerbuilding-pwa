@@ -1,3 +1,13 @@
+import type {
+  A2UISurface,
+  ChatMessage,
+  ChatProposal,
+  DailyMealTimeline,
+  DailyWorkoutPlan,
+  DietProfile,
+  DynamicFormSchemaDef,
+  DynamicRecord,
+} from '@liftlog/sync-protocol';
 import { create } from 'zustand';
 
 export const ALLOWED_HUB_AI_PROVIDERS = [
@@ -105,6 +115,65 @@ export interface HubAiRunsResponse {
   runs: HubAiRunRecord[];
 }
 
+export type HubTodayPlanScope = 'workout' | 'meal' | 'both';
+
+export interface HubChatMessagesResponse {
+  messages: ChatMessage[];
+}
+
+export interface HubChatSendRequest {
+  text: string;
+  dateISO?: string;
+  contextHint?: string;
+  async?: boolean;
+}
+
+export interface HubChatSendResponse {
+  accepted?: boolean;
+  ok?: boolean;
+  status?: 'pending';
+  message: ChatMessage;
+  assistantMessage?: ChatMessage | null;
+  proposals?: ChatProposal[];
+  attempts?: number;
+  safetyTriggered?: boolean;
+  removedSuggestedWeights?: number;
+  run?: HubAiRunRecord | null;
+  error?: string;
+}
+
+export interface HubGenerateTodayRequest {
+  dateISO?: string;
+  scope?: HubTodayPlanScope;
+  async?: boolean;
+}
+
+export interface HubGenerateTodayResponse {
+  accepted?: boolean;
+  ok?: boolean;
+  status?: 'queued';
+  dateISO: string;
+  scope: HubTodayPlanScope;
+  attempts?: number;
+  safetyTriggered?: boolean;
+  removedSuggestedWeights?: number;
+  workoutPlan?: DailyWorkoutPlan | null;
+  mealTimeline?: DailyMealTimeline | null;
+  replyText?: string | null;
+  run?: HubAiRunRecord | null;
+  error?: string;
+}
+
+export interface HubV3StateResponse {
+  dailyWorkoutPlans: Record<string, DailyWorkoutPlan>;
+  dailyMealTimelines: Record<string, DailyMealTimeline>;
+  dietProfile: DietProfile | null;
+  a2uiSurfaces: Record<string, A2UISurface>;
+  dynamicFormSchemas: Record<string, DynamicFormSchemaDef>;
+  recentDynamicRecords: DynamicRecord[];
+  lastPulledSeq: number;
+}
+
 export interface HubDetectionResult {
   detected: boolean;
   baseUrl: string | null;
@@ -159,6 +228,7 @@ export class HubLocalApiError extends Error {
 
 const ALLOWED_PROVIDER_SET = new Set<string>(ALLOWED_HUB_AI_PROVIDERS);
 const DEFAULT_HUB_TIMEOUT_MS = 10_000;
+export const SYNC_HUB_AI_TIMEOUT_MS = 185_000;
 const HEALTH_TIMEOUT_MS = 2_000;
 
 export function filterAllowedProviders(
@@ -394,6 +464,62 @@ export function createHubLocalClient(
       return fetchHubJson<HubAiRunsResponse>(
         fetchImpl,
         `${baseUrl.replace(/\/+$/, '')}/api/ai/runs?limit=${Math.max(1, Math.min(limit, 100))}`,
+        { method: 'GET' },
+      );
+    },
+
+    async getChatMessages(
+      baseUrl: string,
+      limit: number = 50,
+    ): Promise<HubChatMessagesResponse> {
+      return fetchHubJson<HubChatMessagesResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/chat/messages?limit=${Math.max(1, Math.min(limit, 200))}`,
+        { method: 'GET' },
+      );
+    },
+
+    async sendChatMessage(
+      baseUrl: string,
+      params: HubChatSendRequest,
+    ): Promise<HubChatSendResponse> {
+      return fetchHubJson<HubChatSendResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/chat/send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        },
+        params.async === false ? SYNC_HUB_AI_TIMEOUT_MS : DEFAULT_HUB_TIMEOUT_MS,
+      );
+    },
+
+    async generateTodayPlans(
+      baseUrl: string,
+      params?: HubGenerateTodayRequest,
+    ): Promise<HubGenerateTodayResponse> {
+      return fetchHubJson<HubGenerateTodayResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/generate-today`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params ?? {}),
+        },
+        params?.async === false
+          ? SYNC_HUB_AI_TIMEOUT_MS
+          : DEFAULT_HUB_TIMEOUT_MS,
+      );
+    },
+
+    async getV3State(
+      baseUrl: string,
+      limit: number = 50,
+    ): Promise<HubV3StateResponse> {
+      return fetchHubJson<HubV3StateResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/state?limit=${Math.max(1, Math.min(limit, 200))}`,
         { method: 'GET' },
       );
     },

@@ -8,6 +8,8 @@ import {
 } from '@liftlog/sync-protocol';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NumberStepper, ToggleSwitch } from '../../../components/ui';
+import { createWorkoutStore } from '../../../store/workout-store';
 import {
   A2UISurfaceRenderer,
   extractDynamicJointPainRecords,
@@ -622,5 +624,63 @@ describe('A2UISurfaceRenderer & dynamic form engine', () => {
     fireEvent.click(screen.getByRole('button', { name: '제출하기' }));
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByRole('alert')).toHaveTextContent('숨겨진 필수 통증 항목을 입력해 주세요');
+  });
+
+  it('supports ToggleSwitch inline error, fractional NumberStepper precision, appendChatMessage deep clone isolation, and English plural joint area matching', () => {
+    // 1. ToggleSwitch inline error rendering
+    render(
+      <ToggleSwitch
+        label="공복 측정 여부"
+        checked={false}
+        error="필수 선택 항목이에요"
+        onChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('필수 선택 항목이에요');
+    cleanup();
+
+    // 2. NumberStepper preserves step decimal places (e.g. 0.125)
+    const onStepChange = vi.fn();
+    render(
+      <NumberStepper
+        label="미세 증량"
+        value={1.0}
+        step={0.125}
+        min={0}
+        max={10}
+        allowDecimal={true}
+        directInput={true}
+        onChange={onStepChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '미세 증량 0.125 증가' }));
+    expect(onStepChange).toHaveBeenCalledWith(1.125);
+    cleanup();
+
+    // 3. appendChatMessage isolates external mutations via cloneDeep
+    const store = createWorkoutStore(null);
+    const inputMsg = {
+      messageId: 'msg_clone_1',
+      role: 'user' as const,
+      text: '원본 메시지',
+      createdAt: NOW_ISO,
+      status: 'pending' as const,
+      proposals: [],
+    };
+    const stored = store.getState().appendChatMessage(inputMsg);
+    expect(stored).not.toBeNull();
+    inputMsg.text = '외부에서 변조됨';
+    if (stored) {
+      stored.text = '반환값 변조됨';
+    }
+    expect(store.getState().chatMessages[0]?.text).toBe('원본 메시지');
+
+    // 4. English plural joint names resolve accurately
+    expect(resolveJointPainArea('shoulders')).toBe('shoulder');
+    expect(resolveJointPainArea('knees')).toBe('knee');
+    expect(resolveJointPainArea('wrists')).toBe('wrist');
+    expect(resolveJointPainArea('elbows')).toBe('elbow');
+    expect(resolveJointPainArea('ankles')).toBe('ankle');
+    expect(resolveJointPainArea('hips')).toBe('hip');
   });
 });
