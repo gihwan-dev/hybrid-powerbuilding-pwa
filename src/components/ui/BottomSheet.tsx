@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { Drawer } from 'vaul';
+import { OverlayScrollArea } from './OverlayScrollArea';
 
 const NestedBottomSheetContext = createContext(false);
 const openSheetStack: string[] = [];
@@ -143,9 +144,13 @@ export function BottomSheet({
           </div>
 
           <NestedBottomSheetContext.Provider value={true}>
-            <div className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <OverlayScrollArea
+              orientation="vertical"
+              className="mt-4 min-h-0 flex-1"
+              viewportClassName="overscroll-contain"
+            >
               {children}
-            </div>
+            </OverlayScrollArea>
           </NestedBottomSheetContext.Provider>
         </Drawer.Content>
       </Drawer.Portal>

@@ -6,8 +6,8 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { triggerHapticLight } from '../../components/ui';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { OverlayScrollArea, triggerHapticLight } from '../../components/ui';
 import {
   useHubDetectionStore,
 } from '../../services/hub-local-client';
@@ -19,6 +19,8 @@ import {
   sendCoachChatMessage,
   stopHubChatPolling,
   syncLocalHubChatAndV3State,
+  useAiGenerationStore,
+  useElapsedSeconds,
 } from './chat-service';
 
 const QUICK_CHIPS = [
@@ -46,12 +48,50 @@ export function ChatPanel({
   const hubBaseUrl = useHubDetectionStore((s) => s.baseUrl);
   const isRelayPaired = useRelaySyncUiStore((s) => s.isPaired);
   const relayConnectionState = useRelaySyncUiStore((s) => s.connectionState);
+  const chatTask = useAiGenerationStore((s) => s.chat);
 
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [sendingStartedAtMs, setSendingStartedAtMs] = useState<number | null>(
+    null,
+  );
   const [pendingHubText, setPendingHubText] = useState<string | null>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
   const todayISO = getLocalTodayIso();
+
+  const pendingUnrepliedUserMsg = useMemo(() => {
+    const repliedIds = new Set<string>();
+    for (const msg of chatMessages) {
+      if (msg.role === 'assistant' && msg.inReplyToMessageId) {
+        repliedIds.add(msg.inReplyToMessageId);
+      }
+    }
+    return (
+      [...chatMessages]
+        .reverse()
+        .find(
+          (msg) =>
+            msg.role === 'user' &&
+            msg.status === 'pending' &&
+            !repliedIds.has(msg.messageId),
+        ) ?? null
+    );
+  }, [chatMessages]);
+
+  const isAiWaiting = Boolean(
+    chatTask?.active || isSending || pendingUnrepliedUserMsg,
+  );
+  const waitingStartedAtMs = useMemo(() => {
+    if (!isAiWaiting) return null;
+    if (chatTask?.active) return chatTask.startedAtMs;
+    if (sendingStartedAtMs !== null) return sendingStartedAtMs;
+    if (pendingUnrepliedUserMsg) {
+      const parsed = Date.parse(pendingUnrepliedUserMsg.createdAt);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return Date.now();
+  }, [isAiWaiting, chatTask, sendingStartedAtMs, pendingUnrepliedUserMsg]);
+  const chatElapsedSeconds = useElapsedSeconds(waitingStartedAtMs);
 
   useEffect(() => {
     if (hubDetected && hubBaseUrl) {
@@ -66,7 +106,7 @@ export function ChatPanel({
     if (typeof threadEndRef.current?.scrollIntoView === 'function') {
       threadEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [chatMessages.length]);
+  }, [chatMessages.length, isAiWaiting]);
 
   const connectionBadge = (() => {
     if (hubDetected) {
@@ -98,6 +138,7 @@ export function ChatPanel({
     if (!trimmed || isSending) return;
     triggerHapticLight();
     setIsSending(true);
+    setSendingStartedAtMs(Date.now());
     setInputText('');
     if (hubDetected && hubBaseUrl) {
       setPendingHubText(trimmed);
@@ -113,6 +154,7 @@ export function ChatPanel({
     } finally {
       setPendingHubText(null);
       setIsSending(false);
+      setSendingStartedAtMs(null);
     }
   };
 
@@ -126,10 +168,8 @@ export function ChatPanel({
   return (
     <section
       aria-label="AI 코치 채팅"
-      className={`flex flex-col ${
-        isSidebar
-          ? 'h-screen bg-white'
-          : 'min-h-[calc(100dvh-5rem)] bg-[#F2F4F6]'
+      className={`flex min-h-0 flex-col overflow-hidden ${
+        isSidebar ? 'h-full bg-white' : 'h-full bg-[#F2F4F6]'
       } ${className}`}
     >
       <header
@@ -193,8 +233,10 @@ export function ChatPanel({
         </div>
       </header>
 
-      <div
-        className={`flex-1 space-y-4 overflow-y-auto ${
+      <OverlayScrollArea
+        orientation="vertical"
+        className="min-h-0 flex-1"
+        contentClassName={`space-y-4 ${
           isSidebar ? 'px-5 py-4' : 'px-4 pt-2 pb-44'
         }`}
       >
@@ -295,8 +337,27 @@ export function ChatPanel({
           </div>
         ) : null}
 
+        {isAiWaiting ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-col items-start"
+          >
+            <div className="inline-flex max-w-[94%] items-center gap-2 rounded-[20px] rounded-tl-[6px] bg-[#E8F3FF] px-4 py-3 text-[13px] font-bold text-[#0064FF]">
+              <Loader2
+                className="h-4 w-4 shrink-0 animate-spin"
+                aria-hidden="true"
+              />
+              <span className="tabular-nums">
+                {chatTask?.message ?? 'AI 코치가 계획을 구성하고 있어요'} (
+                {chatElapsedSeconds}초)
+              </span>
+            </div>
+          </div>
+        ) : null}
+
         <div ref={threadEndRef} />
-      </div>
+      </OverlayScrollArea>
 
       <div
         className={
@@ -305,9 +366,12 @@ export function ChatPanel({
             : 'fixed inset-x-0 bottom-[calc(4.25rem+env(safe-area-inset-bottom,0px))] z-20 mx-auto w-full max-w-md space-y-2 bg-[#F2F4F6]/95 px-4 pt-2 pb-2.5 backdrop-blur-sm'
         }
       >
-        <div
-          aria-label="빠른 질문 제안"
-          className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+        <OverlayScrollArea
+          orientation="horizontal"
+          wheelHorizontal={true}
+          ariaLabel="빠른 질문 제안"
+          className="w-full"
+          contentClassName="flex items-center gap-1.5 pb-1"
         >
           {QUICK_CHIPS.map((chip) => (
             <button
@@ -319,7 +383,7 @@ export function ChatPanel({
               {chip}
             </button>
           ))}
-        </div>
+        </OverlayScrollArea>
 
         <form
           onSubmit={handleSubmit}

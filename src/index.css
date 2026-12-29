@@ -26,6 +26,7 @@
 
 html,
 body {
+  height: 100%;
   background-color: var(--lift-surface);
   color: var(--lift-ink);
   font-family: var(--font-sans);
@@ -33,6 +34,48 @@ body {
   overflow-wrap: break-word;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  overscroll-behavior: none;
+}
+
+#root {
+  height: 100%;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+textarea::-webkit-scrollbar,
+.overlay-scroll-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+textarea,
+.overlay-scroll-viewport {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.overlay-scroll-viewport[data-overlay-orientation="vertical"] {
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+}
+
+.overlay-scroll-viewport[data-overlay-orientation="horizontal"] {
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+}
+
+.overlay-scroll-viewport[data-overlay-orientation="both"] {
+  overflow: auto !important;
+}
+
+.overlay-scroll-bar[data-orientation="vertical"]:not([data-has-overflow-y]),
+.overlay-scroll-bar[data-orientation="horizontal"]:not([data-has-overflow-x]) {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 ::selection {

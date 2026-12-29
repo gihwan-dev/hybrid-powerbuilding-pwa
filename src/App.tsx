@@ -10,12 +10,18 @@ import {
   UtensilsCrossed,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { AppToaster, Toast, triggerHapticLight } from './components/ui';
+import {
+  AppToaster,
+  OverlayScrollArea,
+  Toast,
+  triggerHapticLight,
+} from './components/ui';
 import {
   ChatPanel,
   CoachView,
   CycleConsultView,
-  stopHubGeneratePolling,
+  stopAllHubPolling,
+  syncActiveAiRunFromHub,
 } from './features/coach';
 import { DashboardView } from './features/dashboard';
 import { DietView } from './features/diet';
@@ -134,8 +140,10 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     void hubLocalClient.detectLocalHub().then((result) => {
-      if (!cancelled) {
-        setHubDetection(result);
+      if (cancelled) return;
+      setHubDetection(result);
+      if (result.detected && result.baseUrl) {
+        void syncActiveAiRunFromHub(result.baseUrl).catch(() => {});
       }
     });
     return () => {
@@ -145,7 +153,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      stopHubGeneratePolling();
+      stopAllHubPolling();
     };
   }, []);
 
@@ -389,9 +397,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-dvh bg-[#F2F4F6] text-[#191F28]">
+    <div className="h-dvh overflow-hidden bg-[#F2F4F6] text-[#191F28]">
       {isDesktop ? (
-        <div className="flex h-screen w-full overflow-hidden">
+        <div className="flex h-dvh w-full overflow-hidden">
           <div
             inert={isBackgroundInert || undefined}
             aria-hidden={isBackgroundInert || undefined}
@@ -400,108 +408,116 @@ export default function App() {
             {/* 1. Left Sidebar (240px) */}
             <aside
               aria-label="데스크톱 사이드바"
-              className="flex h-screen w-60 shrink-0 flex-col justify-between border-r border-[#E5E8EB] bg-white px-4 py-6"
+              className="h-dvh w-60 shrink-0 overflow-hidden border-r border-[#E5E8EB] bg-white"
             >
-              <div className="space-y-6">
-                <div className="px-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[20px] font-bold tracking-tight text-[#191F28]">
-                      LiftLog
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#0064FF]">
-                      <span
-                        aria-hidden="true"
-                        className={`h-1.5 w-1.5 rounded-full ${sidebarHubSummary.dotClass}`}
-                      />
-                      <span>Hub</span>
-                    </span>
+              <OverlayScrollArea
+                orientation="vertical"
+                className="h-full w-full"
+                contentClassName="flex min-h-full flex-col justify-between gap-6 px-4 py-6"
+              >
+                <div className="space-y-6">
+                  <div className="px-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[20px] font-bold tracking-tight text-[#191F28]">
+                        LiftLog
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${sidebarHubSummary.dotClass}`}
+                        />
+                        <span>Hub</span>
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] font-semibold text-[#6B7684]">
+                      {sidebarHubSummary.subtitle}
+                    </p>
                   </div>
-                  <p className="mt-1 text-[12px] font-semibold text-[#6B7684]">
-                    {sidebarHubSummary.subtitle}
-                  </p>
+
+                  <nav aria-label="주요 메뉴" className="space-y-1">
+                    {DESKTOP_NAV_ITEMS.map(({ id, label, Icon }) => {
+                      const isActive = effectiveDesktopTab === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-current={isActive ? 'page' : undefined}
+                          onClick={() => {
+                            triggerHapticLight();
+                            setActiveTab(id);
+                          }}
+                          className={`flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-[14px] px-3 text-[14px] font-bold transition-colors active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
+                            isActive
+                              ? 'bg-[#E8F3FF] text-[#0064FF]'
+                              : 'text-[#4E5968] hover:bg-[#F2F4F6] hover:text-[#191F28]'
+                          }`}
+                        >
+                          <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
+                          <span className="truncate whitespace-nowrap">
+                            {label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </nav>
                 </div>
 
-                <nav aria-label="주요 메뉴" className="space-y-1">
-                  {DESKTOP_NAV_ITEMS.map(({ id, label, Icon }) => {
-                    const isActive = effectiveDesktopTab === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-current={isActive ? 'page' : undefined}
-                        onClick={() => {
-                          triggerHapticLight();
-                          setActiveTab(id);
-                        }}
-                        className={`flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-[14px] px-3 text-[14px] font-bold transition-colors active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
-                          isActive
-                            ? 'bg-[#E8F3FF] text-[#0064FF]'
-                            : 'text-[#4E5968] hover:bg-[#F2F4F6] hover:text-[#191F28]'
-                        }`}
-                      >
-                        <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-                        <span className="truncate whitespace-nowrap">
-                          {label}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </nav>
-              </div>
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      hubDetected ? setActiveTab('hub') : handleOpenSettings()
+                    }
+                    className="w-full cursor-pointer space-y-2 rounded-[16px] bg-[#F2F4F6] p-3.5 text-left transition-colors hover:bg-[#E5E8EB]/70"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-[#6B7684]">AI 엔진</span>
+                      <span className="font-bold text-[#191F28]">
+                        {sidebarAiEngineLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-[#6B7684]">
+                        연결된 기기
+                      </span>
+                      <span className="truncate font-semibold text-[#191F28]">
+                        {sidebarHubSummary.devicesText}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 border-t border-[#E5E8EB] pt-2 text-[11px] font-bold text-[#0064FF]">
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 rounded-full ${sidebarHubSummary.dotClass}`}
+                      />
+                      <span className="truncate">
+                        {sidebarHubSummary.syncStatus}
+                      </span>
+                    </div>
+                  </button>
 
-              <div className="space-y-2.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    hubDetected ? setActiveTab('hub') : handleOpenSettings()
-                  }
-                  className="w-full cursor-pointer space-y-2 rounded-[16px] bg-[#F2F4F6] p-3.5 text-left transition-colors hover:bg-[#E5E8EB]/70"
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-semibold text-[#6B7684]">AI 엔진</span>
-                    <span className="font-bold text-[#191F28]">
-                      {sidebarAiEngineLabel}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-semibold text-[#6B7684]">
-                      연결된 기기
-                    </span>
-                    <span className="truncate font-semibold text-[#191F28]">
-                      {sidebarHubSummary.devicesText}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5 border-t border-[#E5E8EB] pt-2 text-[11px] font-bold text-[#0064FF]">
-                    <span
+                  <button
+                    type="button"
+                    onClick={handleOpenSettings}
+                    aria-label="설정 열기"
+                    className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-[14px] bg-[#F2F4F6] px-3.5 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
+                  >
+                    <Settings
+                      className="h-4 w-4 shrink-0 text-[#4E5968]"
                       aria-hidden="true"
-                      className={`h-2 w-2 rounded-full ${sidebarHubSummary.dotClass}`}
                     />
-                    <span className="truncate">
-                      {sidebarHubSummary.syncStatus}
-                    </span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleOpenSettings}
-                  aria-label="설정 열기"
-                  className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-[14px] bg-[#F2F4F6] px-3.5 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
-                >
-                  <Settings
-                    className="h-4 w-4 shrink-0 text-[#4E5968]"
-                    aria-hidden="true"
-                  />
-                  <span>설정</span>
-                </button>
-              </div>
+                    <span>설정</span>
+                  </button>
+                </div>
+              </OverlayScrollArea>
             </aside>
 
             {/* 2. Center Main Column */}
-            <div className="min-w-0 flex-1 overflow-y-auto">
+            <div className="flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
               <OtaUpdateBanner />
               {renderResumeWorkoutBanner()}
-              {renderMainContent(effectiveDesktopTab)}
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {renderMainContent(effectiveDesktopTab)}
+              </div>
             </div>
           </div>
 
@@ -512,7 +528,7 @@ export default function App() {
             aria-hidden={
               isSettingsOpen || Boolean(completedWorkoutResult) || undefined
             }
-            className="w-[380px] shrink-0 bg-white shadow-[-1px_0_0_#E5E8EB]"
+            className="h-dvh w-[380px] shrink-0 overflow-hidden bg-white shadow-[-1px_0_0_#E5E8EB]"
           >
             <ChatPanel
               variant="sidebar"
@@ -524,14 +540,27 @@ export default function App() {
         <div
           inert={isBackgroundInert || undefined}
           aria-hidden={isBackgroundInert || undefined}
+          className="flex h-dvh flex-col overflow-hidden"
         >
-          <div className="mx-auto flex w-full max-w-md items-start justify-center">
-            <div className="w-full min-w-0 flex-1">
+          {effectiveMobileTab === 'coach' ? (
+            <div className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col overflow-hidden">
+              <OtaUpdateBanner />
+              {renderResumeWorkoutBanner()}
+              <div className="min-h-0 flex-1 overflow-hidden">
+                {renderMainContent(effectiveMobileTab)}
+              </div>
+            </div>
+          ) : (
+            <OverlayScrollArea
+              orientation="vertical"
+              className="min-h-0 flex-1"
+              contentClassName="mx-auto w-full max-w-md"
+            >
               <OtaUpdateBanner />
               {renderResumeWorkoutBanner()}
               {renderMainContent(effectiveMobileTab)}
-            </div>
-          </div>
+            </OverlayScrollArea>
+          )}
 
           <nav
             aria-label="주요 메뉴"

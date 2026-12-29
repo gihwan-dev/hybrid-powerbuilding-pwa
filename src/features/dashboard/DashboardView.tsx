@@ -2,6 +2,7 @@ import { Plus, Settings, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   CollapsibleSection,
+  OverlayScrollArea,
   SparklineChart,
   triggerHapticLight,
 } from '../../components/ui';
@@ -182,8 +183,8 @@ export function DashboardView({
   }, [bodyMetrics.weightTrend.weeklyChangeKg]);
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-5xl lg:space-y-5 lg:px-7 lg:py-6">
-      <header className="flex items-center justify-between gap-2">
+    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
+      <header className="flex shrink-0 items-center justify-between gap-2">
         <h1 className="text-[24px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
           대시보드
         </h1>
@@ -214,194 +215,209 @@ export function DashboardView({
         </div>
       </header>
 
-      {/* Card 1: 현재 사이클 방향 */}
-      <section
-        aria-label="현재 사이클 방향"
-        className="space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] tabular-nums">
-            {activeCycleProgress
-              ? `진행 중 ${activeCycleProgress.currentWeek}주차 / ${activeCycleProgress.plannedWeeks}주`
-              : '사이클 시작 전'}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              triggerHapticLight();
-              setIsCycleSwitchOpen(true);
-            }}
-            className="cursor-pointer whitespace-nowrap text-[12px] font-bold text-[#6B7684] hover:text-[#191F28]"
+      <div className="space-y-4 lg:grid lg:min-h-0 lg:flex-1 lg:grid-cols-12 lg:gap-5 lg:space-y-0">
+        {/* Left column: Cycle + Body KPIs */}
+        <div className="space-y-4 lg:col-span-5 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-4 lg:space-y-0">
+          {/* Card 1: 현재 사이클 방향 */}
+          <section
+            aria-label="현재 사이클 방향"
+            className="shrink-0 space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
           >
-            사이클 직접 변경
-          </button>
-        </div>
-
-        <div className="space-y-1">
-          <h2 className="text-[20px] font-bold tracking-tight text-[#191F28]">
-            {activeCycle
-              ? `${CYCLE_PHASE_META[activeCycle.phase].label} 사이클`
-              : '나만의 훈련 사이클을 설정해 보세요'}
-          </h2>
-          <p className="text-[14px] leading-relaxed text-[#6B7684]">
-            {activeCycle
-              ? activeCycle.reason || CYCLE_PHASE_META[activeCycle.phase].summary
-              : '목표와 관절 상태에 맞춰 AI 코치가 매일 운동과 식단 방향을 맞춰드려요.'}
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            triggerHapticLight();
-            setIsCycleConsultOpen(true);
-          }}
-          className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF] active:scale-[0.98]"
-        >
-          <Sparkles className="h-4 w-4" aria-hidden="true" />
-          <span>AI와 사이클 방향 상담하기</span>
-        </button>
-      </section>
-
-      {/* Card 2: 신체 핵심 지표 2x2 그리드 */}
-      <section
-        aria-label="신체 핵심 지표"
-        className="space-y-3.5 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
-      >
-        <h2 className="text-[17px] font-bold text-[#191F28]">신체 핵심 지표</h2>
-
-        <div className="grid grid-cols-2 gap-2.5">
-          {/* 1. 7일 평균 체중 */}
-          <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
-            <span className="text-[12px] font-semibold text-[#6B7684]">
-              7일 평균 체중
-            </span>
-            <div className="space-y-0.5 tabular-nums">
-              <p className="text-[20px] font-bold text-[#191F28]">
-                {bodyMetrics.weightTrend.sevenDayAvgKg} kg
-              </p>
-              <p className="text-[11px] font-bold text-[#0064FF]">
-                {weightDeltaText}
-              </p>
-            </div>
-          </div>
-
-          {/* 2. 허리 신장비 WHtR */}
-          <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
-            <span className="text-[12px] font-semibold text-[#6B7684]">
-              허리 신장비 (WHtR)
-            </span>
-            <div className="flex flex-col items-start gap-1 tabular-nums">
-              <p className="text-[20px] font-bold text-[#191F28]">
-                {bodyMetrics.whtr.ratio !== null
-                  ? bodyMetrics.whtr.ratio.toFixed(2)
-                  : '미측정'}
-              </p>
-              <span className="whitespace-nowrap rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
-                {bodyMetrics.whtr.statusLabel
-                  ? `${bodyMetrics.whtr.statusLabel} 범위`
-                  : '허리둘레 입력 필요'}
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] tabular-nums">
+                {activeCycleProgress
+                  ? `진행 중 ${activeCycleProgress.currentWeek}주차 / ${activeCycleProgress.plannedWeeks}주`
+                  : '사이클 시작 전'}
               </span>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticLight();
+                  setIsCycleSwitchOpen(true);
+                }}
+                className="cursor-pointer whitespace-nowrap text-[12px] font-bold text-[#6B7684] hover:text-[#191F28]"
+              >
+                사이클 직접 변경
+              </button>
             </div>
-          </div>
 
-          {/* 3. 상대 근력 */}
-          <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
-            <span className="text-[12px] font-semibold text-[#6B7684]">
-              상대 근력
-            </span>
-            <div className="space-y-0.5 tabular-nums">
-              <p className="text-[20px] font-bold text-[#191F28]">
-                {avgRelativeStrength}x
-              </p>
-              <p className="text-[11px] font-semibold text-[#6B7684]">
-                벤치 {bodyMetrics.relativeStrength.bench.ratio}x / 데드{' '}
-                {bodyMetrics.relativeStrength.deadlift.ratio}x
+            <div className="space-y-1">
+              <h2 className="text-[20px] font-bold tracking-tight text-[#191F28]">
+                {activeCycle
+                  ? `${CYCLE_PHASE_META[activeCycle.phase].label} 사이클`
+                  : '나만의 훈련 사이클을 설정해 보세요'}
+              </h2>
+              <p className="text-[14px] leading-relaxed text-[#6B7684]">
+                {activeCycle
+                  ? activeCycle.reason ||
+                    CYCLE_PHASE_META[activeCycle.phase].summary
+                  : '목표와 관절 상태에 맞춰 AI 코치가 매일 운동과 식단 방향을 맞춰드려요.'}
               </p>
             </div>
-          </div>
 
-          {/* 4. 14일 관절 안전 (코어 + 동적 safetyTag:'joint_pain' 통합) */}
-          <div
-            aria-label="14일 관절 안전"
-            className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4"
+            <button
+              type="button"
+              onClick={() => {
+                triggerHapticLight();
+                setIsCycleConsultOpen(true);
+              }}
+              className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF] active:scale-[0.98]"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>AI와 사이클 방향 상담하기</span>
+            </button>
+          </section>
+
+          {/* Card 2: 신체 핵심 지표 2x2 그리드 */}
+          <section
+            aria-label="신체 핵심 지표"
+            className="flex flex-col space-y-3.5 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:min-h-0 lg:flex-1"
           >
-            <span className="text-[12px] font-semibold text-[#6B7684]">
-              14일 관절 안전
-            </span>
-            <div className="flex flex-wrap gap-1 tabular-nums">
-              {combinedPainBadges.length > 0 ? (
-                <>
-                  {combinedPainBadges.slice(0, 3).map((badge) => (
-                    <span
-                      key={badge.key}
-                      className={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-bold ${PAIN_BADGE_STYLE[badge.level]}`}
-                    >
-                      {badge.label}
-                    </span>
-                  ))}
-                  {combinedPainBadges.length > 3 ? (
-                    <span className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-[#6B7684]">
-                      +{combinedPainBadges.length - 3}
-                    </span>
-                  ) : null}
-                </>
-              ) : (
-                <span className="inline-flex items-center rounded-full bg-[#E8F8F0] px-2.5 py-1 text-[11px] font-bold text-[#03B26C]">
-                  통증 없음 (안전)
+            <h2 className="shrink-0 text-[17px] font-bold text-[#191F28]">
+              신체 핵심 지표
+            </h2>
+
+            <div className="grid grid-cols-2 gap-2.5 lg:flex-1">
+              {/* 1. 7일 평균 체중 */}
+              <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
+                <span className="text-[12px] font-semibold text-[#6B7684]">
+                  7일 평균 체중
                 </span>
-              )}
+                <div className="space-y-0.5 tabular-nums">
+                  <p className="text-[20px] font-bold text-[#191F28]">
+                    {bodyMetrics.weightTrend.sevenDayAvgKg} kg
+                  </p>
+                  <p className="text-[11px] font-bold text-[#0064FF]">
+                    {weightDeltaText}
+                  </p>
+                </div>
+              </div>
+
+              {/* 2. 허리 신장비 WHtR */}
+              <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
+                <span className="text-[12px] font-semibold text-[#6B7684]">
+                  허리 신장비 (WHtR)
+                </span>
+                <div className="flex flex-col items-start gap-1 tabular-nums">
+                  <p className="text-[20px] font-bold text-[#191F28]">
+                    {bodyMetrics.whtr.ratio !== null
+                      ? bodyMetrics.whtr.ratio.toFixed(2)
+                      : '미측정'}
+                  </p>
+                  <span className="whitespace-nowrap rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                    {bodyMetrics.whtr.statusLabel
+                      ? `${bodyMetrics.whtr.statusLabel} 범위`
+                      : '허리둘레 입력 필요'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 3. 상대 근력 */}
+              <div className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4">
+                <span className="text-[12px] font-semibold text-[#6B7684]">
+                  상대 근력
+                </span>
+                <div className="space-y-0.5 tabular-nums">
+                  <p className="text-[20px] font-bold text-[#191F28]">
+                    {avgRelativeStrength}x
+                  </p>
+                  <p className="text-[11px] font-semibold text-[#6B7684]">
+                    벤치 {bodyMetrics.relativeStrength.bench.ratio}x / 데드{' '}
+                    {bodyMetrics.relativeStrength.deadlift.ratio}x
+                  </p>
+                </div>
+              </div>
+
+              {/* 4. 14일 관절 안전 (코어 + 동적 safetyTag:'joint_pain' 통합) */}
+              <div
+                aria-label="14일 관절 안전"
+                className="flex flex-col justify-between gap-2 rounded-[16px] bg-[#F2F4F6] p-4"
+              >
+                <span className="text-[12px] font-semibold text-[#6B7684]">
+                  14일 관절 안전
+                </span>
+                <div className="flex flex-wrap gap-1 tabular-nums">
+                  {combinedPainBadges.length > 0 ? (
+                    <>
+                      {combinedPainBadges.slice(0, 3).map((badge) => (
+                        <span
+                          key={badge.key}
+                          className={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-bold ${PAIN_BADGE_STYLE[badge.level]}`}
+                        >
+                          {badge.label}
+                        </span>
+                      ))}
+                      {combinedPainBadges.length > 3 ? (
+                        <span className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-[#6B7684]">
+                          +{combinedPainBadges.length - 3}
+                        </span>
+                      ) : null}
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center rounded-full bg-[#E8F8F0] px-2.5 py-1 text-[11px] font-bold text-[#03B26C]">
+                      통증 없음 (안전)
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
+          </section>
         </div>
-      </section>
 
-      {/* Card 3: 최근 체중 및 칼로리 준수 추세 */}
-      <section
-        aria-label="최근 체중 및 칼로리 준수 추세"
-        className="space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-[17px] font-bold text-[#191F28]">
-            최근 체중 및 칼로리 준수 추세
-          </h2>
-          {mealAdherencePct !== null ? (
-            <span className="whitespace-nowrap rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[12px] font-bold text-[#0064FF] tabular-nums">
-              식단 준수율 {mealAdherencePct}%
-            </span>
-          ) : null}
-        </div>
-        <SparklineChart
-          data={weightSparklinePoints}
-          unit="kg"
-          ariaLabel="최근 체중 추세 차트"
-          emptyLabel="신체 체크인에 체중을 기록하면 최근 추세가 표시돼요"
-        />
-      </section>
+        {/* Right column: Trend Chart + A2UI Widgets + Deep Analytics */}
+        <OverlayScrollArea
+          orientation="vertical"
+          className="lg:col-span-7 lg:h-full lg:min-h-0"
+          contentClassName="flex flex-col gap-4 lg:min-h-full"
+        >
+          {/* Card 3: 최근 체중 및 칼로리 준수 추세 */}
+          <section
+            aria-label="최근 체중 및 칼로리 준수 추세"
+            className="flex flex-col justify-between space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:flex-1"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-[17px] font-bold text-[#191F28]">
+                최근 체중 및 칼로리 준수 추세
+              </h2>
+              {mealAdherencePct !== null ? (
+                <span className="whitespace-nowrap rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[12px] font-bold text-[#0064FF] tabular-nums">
+                  식단 준수율 {mealAdherencePct}%
+                </span>
+              ) : null}
+            </div>
+            <SparklineChart
+              data={weightSparklinePoints}
+              unit="kg"
+              ariaLabel="최근 체중 추세 차트"
+              emptyLabel="신체 체크인에 체중을 기록하면 최근 추세가 표시돼요"
+            />
+          </section>
 
-      {/* A2UI Custom Dashboard Widgets Slot */}
-      <A2UISurfaceSlot
-        surfaceId="dashboard_widgets"
-        dateISO={todayISO}
-        onSendChatIntent={(text) => {
-          void sendCoachChatMessage({ text, dateISO: todayISO });
-          if (!isDesktop) onNavigateCoach?.();
-        }}
-      />
-
-      {/* Optional collapsible deep analytics */}
-      <CollapsibleSection
-        title="세부 운동 분석 보기"
-        subtitle="신경계 피로도와 주간 부위별 볼륨을 확인해요"
-      >
-        <div className="space-y-4">
-          <CnsFatigueCard cns={cns} />
-          <MuscleVolumeCard
-            summaries={weeklyVolume}
-            isDeloadWeek={isVolumeDeload}
+          {/* A2UI Custom Dashboard Widgets Slot */}
+          <A2UISurfaceSlot
+            surfaceId="dashboard_widgets"
+            dateISO={todayISO}
+            onSendChatIntent={(text) => {
+              void sendCoachChatMessage({ text, dateISO: todayISO });
+              if (!isDesktop) onNavigateCoach?.();
+            }}
           />
-        </div>
-      </CollapsibleSection>
+
+          {/* Optional collapsible deep analytics */}
+          <CollapsibleSection
+            title="세부 운동 분석 보기"
+            subtitle="신경계 피로도와 주간 부위별 볼륨을 확인해요"
+          >
+            <div className="space-y-4">
+              <CnsFatigueCard cns={cns} />
+              <MuscleVolumeCard
+                summaries={weeklyVolume}
+                isDeloadWeek={isVolumeDeload}
+              />
+            </div>
+          </CollapsibleSection>
+        </OverlayScrollArea>
+      </div>
 
       <BodyCheckInSheet
         open={isBodyCheckInOpen}

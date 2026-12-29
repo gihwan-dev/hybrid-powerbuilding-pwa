@@ -4,18 +4,27 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Loader2,
   Plus,
   Sparkles,
   Timer,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { triggerHapticLight, triggerHapticSuccess } from '../../components/ui';
+import {
+  OverlayScrollArea,
+  triggerHapticLight,
+  triggerHapticSuccess,
+} from '../../components/ui';
 import { calculateE1rm, inferPrimaryLiftKey } from '../../domain/e1rm-engine';
 import type { WeightExerciseLog } from '../../domain/types';
 import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { useWorkoutStore } from '../../store/workout-store';
-import { sendCoachChatMessage } from '../coach/chat-service';
+import {
+  sendCoachChatMessage,
+  useAiGenerationStore,
+  useElapsedSeconds,
+} from '../coach/chat-service';
 
 export interface CompletedDynamicWorkoutResult {
   sessionId: string;
@@ -148,6 +157,15 @@ export function DynamicWorkoutSession({
   const [newExSets, setNewExSets] = useState('3');
   const [newExReps, setNewExReps] = useState('10');
   const [newExWeight, setNewExWeight] = useState('20');
+  const [isRequestingSwap, setIsRequestingSwap] = useState(false);
+  const [swapStartedAtMs, setSwapStartedAtMs] = useState<number | null>(null);
+  const chatTask = useAiGenerationStore((s) => s.chat);
+  const isSwapPending =
+    isRequestingSwap ||
+    Boolean(chatTask?.active && chatTask.contextHint === 'workout_swap');
+  const swapElapsed = useElapsedSeconds(
+    isSwapPending ? (chatTask?.startedAtMs ?? swapStartedAtMs ?? Date.now()) : null,
+  );
 
   useEffect(() => {
     const tick = () => setNowMs(Date.now());
@@ -303,22 +321,30 @@ export function DynamicWorkoutSession({
   };
 
   const handleRequestAiSwap = async (exerciseName?: string) => {
+    if (isSwapPending) return;
     triggerHapticLight();
-    const prompt = exerciseName
-      ? `오늘 운동 중 ${exerciseName} 대신 관절 부담이 적은 대체 종목을 추천해줘`
-      : `오늘 운동(${plan.title})에서 대체 종목을 추천해줘`;
-    const sent = await sendCoachChatMessage({
-      text: prompt,
-      dateISO: plan.dateISO,
-      contextHint: 'workout_swap',
-    });
-    if (!sent) {
-      toast.error('AI 코치에게 요청을 보내지 못했어요');
-      return;
-    }
-    toast.success('AI 코치에게 대체 종목을 요청했어요');
-    if (!isDesktop) {
-      onNavigateCoach?.();
+    setIsRequestingSwap(true);
+    setSwapStartedAtMs(Date.now());
+    try {
+      const prompt = exerciseName
+        ? `오늘 운동 중 ${exerciseName} 대신 관절 부담이 적은 대체 종목을 추천해줘`
+        : `오늘 운동(${plan.title})에서 대체 종목을 추천해줘`;
+      const sent = await sendCoachChatMessage({
+        text: prompt,
+        dateISO: plan.dateISO,
+        contextHint: 'workout_swap',
+      });
+      if (!sent) {
+        toast.error('AI 코치에게 요청을 보내지 못했어요');
+        return;
+      }
+      toast.success('AI 코치에게 대체 종목을 요청했어요');
+      if (!isDesktop) {
+        onNavigateCoach?.();
+      }
+    } finally {
+      setIsRequestingSwap(false);
+      setSwapStartedAtMs(null);
     }
   };
 
@@ -445,15 +471,32 @@ export function DynamicWorkoutSession({
 
           <button
             type="button"
+            disabled={isSwapPending}
             onClick={() => void handleRequestAiSwap()}
-            className="shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-[#E5E8EB] bg-white px-3 py-1.5 text-[12px] font-bold text-[#4E5968] transition-colors hover:bg-[#E8F3FF] hover:text-[#0064FF]"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-[#E5E8EB] bg-white px-3 py-1.5 text-[12px] font-bold text-[#4E5968] transition-colors hover:bg-[#E8F3FF] hover:text-[#0064FF] disabled:cursor-not-allowed disabled:opacity-70"
           >
-            AI 종목 교체
+            {isSwapPending ? (
+              <>
+                <Loader2
+                  className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0064FF]"
+                  aria-hidden="true"
+                />
+                <span className="text-[#0064FF] tabular-nums">
+                  AI 종목 추천 중 ({swapElapsed}초)
+                </span>
+              </>
+            ) : (
+              <span>AI 종목 교체</span>
+            )}
           </button>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-4 pb-44">
+      <OverlayScrollArea
+        orientation="vertical"
+        className="min-h-0 flex-1"
+        contentClassName="px-4 pb-44"
+      >
         <div className="mx-auto w-full max-w-lg space-y-3.5">
           {pendingUpdatedPlan && onApplyUpdatedPlan ? (
             <section
@@ -639,10 +682,23 @@ export function DynamicWorkoutSession({
                       </button>
                       <button
                         type="button"
+                        disabled={isSwapPending}
                         onClick={() => void handleRequestAiSwap(ex.name)}
-                        className="cursor-pointer whitespace-nowrap py-1 text-[13px] font-semibold text-[#6B7684] hover:text-[#191F28]"
+                        className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap py-1 text-[13px] font-semibold text-[#6B7684] hover:text-[#191F28] disabled:cursor-not-allowed disabled:opacity-70"
                       >
-                        AI로 다른 종목 추천받기
+                        {isSwapPending ? (
+                          <>
+                            <Loader2
+                              className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0064FF]"
+                              aria-hidden="true"
+                            />
+                            <span className="text-[#0064FF] tabular-nums">
+                              AI 종목 추천 중 ({swapElapsed}초)
+                            </span>
+                          </>
+                        ) : (
+                          <span>AI로 다른 종목 추천받기</span>
+                        )}
                       </button>
                     </div>
                   </div>
@@ -727,7 +783,7 @@ export function DynamicWorkoutSession({
             </button>
           )}
         </div>
-      </div>
+      </OverlayScrollArea>
 
       <div
         aria-label="운동 하단 액션 바"

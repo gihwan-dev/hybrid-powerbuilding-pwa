@@ -6,6 +6,7 @@ export * from './haptics';
 export * from './NrsScale';
 export * from './NumberStepper';
 export * from './NumericPadSheet';
+export * from './OverlayScrollArea';
 export * from './ProgressRing';
 export * from './SegmentedChoice';
 export * from './SegmentedTabs';

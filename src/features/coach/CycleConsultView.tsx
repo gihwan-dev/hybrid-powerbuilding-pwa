@@ -1,5 +1,6 @@
 import {
   Activity,
+  Loader2,
   Scale,
   Send,
   ShieldAlert,
@@ -8,7 +9,12 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
-import { BottomSheet, triggerHapticLight, triggerHapticSuccess } from '../../components/ui';
+import {
+  BottomSheet,
+  OverlayScrollArea,
+  triggerHapticLight,
+  triggerHapticSuccess,
+} from '../../components/ui';
 import { calculateBodyMetricsSummary } from '../../domain/body-metrics';
 import {
   CYCLE_PHASE_META,
@@ -17,7 +23,7 @@ import {
 } from '../../domain/mesocycle';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { extractDynamicJointPainRecords } from '../a2ui/dynamic-form-validator';
-import { sendCoachChatMessage } from './chat-service';
+import { sendCoachChatMessage, useElapsedSeconds } from './chat-service';
 
 export interface CycleConsultViewProps {
   open: boolean;
@@ -57,6 +63,17 @@ export function CycleConsultView({
 
   const [selectedStrategyId, setSelectedStrategyId] = useState<string>('keep');
   const [questionDraft, setQuestionDraft] = useState('');
+  const [sendingStrategyId, setSendingStrategyId] = useState<string | null>(
+    null,
+  );
+  const [isSendingQuestion, setIsSendingQuestion] = useState(false);
+  const [sendingStartedAtMs, setSendingStartedAtMs] = useState<number | null>(
+    null,
+  );
+  const isSendingAny = sendingStrategyId !== null || isSendingQuestion;
+  const sendingElapsed = useElapsedSeconds(
+    isSendingAny ? sendingStartedAtMs : null,
+  );
   const todayISO = getLocalTodayIso();
 
   const metrics = useMemo(() => {
@@ -142,50 +159,65 @@ export function CycleConsultView({
   ];
 
   const handleSelectStrategy = async (strategy: StrategyOption) => {
+    if (isSendingAny) return;
     triggerHapticSuccess();
     setSelectedStrategyId(strategy.id);
-    const keepExistingCycle = strategy.id === 'keep' && Boolean(activeCycle);
-    if (!keepExistingCycle) {
-      startManualCycle(strategy.phase, strategy.weeks, strategy.title);
-    }
-    const sent = await sendCoachChatMessage({
-      text: strategy.prompt,
-      dateISO: todayISO,
-      contextHint: `cycle_consult:${strategy.phase}`,
-    });
-    if (!sent) {
-      toast.error(
+    setSendingStrategyId(strategy.id);
+    setSendingStartedAtMs(Date.now());
+    try {
+      const keepExistingCycle = strategy.id === 'keep' && Boolean(activeCycle);
+      if (!keepExistingCycle) {
+        startManualCycle(strategy.phase, strategy.weeks, strategy.title);
+      }
+      const sent = await sendCoachChatMessage({
+        text: strategy.prompt,
+        dateISO: todayISO,
+        contextHint: `cycle_consult:${strategy.phase}`,
+      });
+      if (!sent) {
+        toast.error(
+          keepExistingCycle
+            ? 'AI 코치에게 메시지를 보내지 못했어요'
+            : '사이클은 변경했지만 AI 코치에게 메시지를 보내지 못했어요',
+        );
+        return;
+      }
+      toast.success(
         keepExistingCycle
-          ? 'AI 코치에게 메시지를 보내지 못했어요'
-          : '사이클은 변경했지만 AI 코치에게 메시지를 보내지 못했어요',
+          ? `${strategy.title} 방향을 코치에게 전달했어요`
+          : `${strategy.title} 방향을 반영하고 코치에게 전달했어요`,
       );
-      return;
+      onClose();
+      onNavigateCoach?.();
+    } finally {
+      setSendingStrategyId(null);
+      setSendingStartedAtMs(null);
     }
-    toast.success(
-      keepExistingCycle
-        ? `${strategy.title} 방향을 코치에게 전달했어요`
-        : `${strategy.title} 방향을 반영하고 코치에게 전달했어요`,
-    );
-    onClose();
-    onNavigateCoach?.();
   };
 
   const handleSendQuestion = async (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed || isSendingAny) return;
     triggerHapticLight();
-    const sent = await sendCoachChatMessage({
-      text: trimmed,
-      dateISO: todayISO,
-      contextHint: 'cycle_consult',
-    });
-    if (!sent) {
-      return;
+    setIsSendingQuestion(true);
+    setSendingStartedAtMs(Date.now());
+    try {
+      const sent = await sendCoachChatMessage({
+        text: trimmed,
+        dateISO: todayISO,
+        contextHint: 'cycle_consult',
+      });
+      if (!sent) {
+        return;
+      }
+      setQuestionDraft('');
+      toast.success('AI 코치에게 사이클 상담 질문을 보냈어요');
+      onClose();
+      onNavigateCoach?.();
+    } finally {
+      setIsSendingQuestion(false);
+      setSendingStartedAtMs(null);
     }
-    setQuestionDraft('');
-    toast.success('AI 코치에게 사이클 상담 질문을 보냈어요');
-    onClose();
-    onNavigateCoach?.();
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -269,12 +301,14 @@ export function CycleConsultView({
 
           {strategies.map((item) => {
             const isSelected = selectedStrategyId === item.id;
+            const isSendingThis = sendingStrategyId === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
+                disabled={isSendingAny}
                 onClick={() => void handleSelectStrategy(item)}
-                className={`w-full cursor-pointer rounded-[18px] border p-4 text-left transition-colors active:scale-[0.99] ${
+                className={`w-full cursor-pointer rounded-[18px] border p-4 text-left transition-colors active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-70 ${
                   isSelected
                     ? 'border-[#0064FF] bg-[#E8F3FF]/35'
                     : 'border-[#E5E8EB] bg-white hover:border-[#3182F6]'
@@ -282,16 +316,23 @@ export function CycleConsultView({
               >
                 <div className="mb-1 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    {item.id === 'keep' ? (
+                    {isSendingThis ? (
+                      <Loader2
+                        className="h-4 w-4 shrink-0 animate-spin text-[#0064FF]"
+                        aria-hidden="true"
+                      />
+                    ) : item.id === 'keep' ? (
                       <TrendingDown className="h-4 w-4 text-[#0064FF]" aria-hidden="true" />
                     ) : (
                       <Activity className="h-4 w-4 text-[#4E5968]" aria-hidden="true" />
                     )}
                     <span className="text-[15px] font-bold text-[#191F28]">
-                      {item.title}
+                      {isSendingThis
+                        ? `AI 코치에게 전달 중 (${sendingElapsed}초)`
+                        : item.title}
                     </span>
                   </div>
-                  {item.recommended ? (
+                  {item.recommended && !isSendingThis ? (
                     <span className="shrink-0 whitespace-nowrap rounded-full bg-[#E8F3FF] px-2 py-0.5 text-[11px] font-bold text-[#0064FF]">
                       추천
                     </span>
@@ -306,18 +347,24 @@ export function CycleConsultView({
         </section>
 
         <div className="space-y-2.5 border-t border-[#F2F4F6] pt-3">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <OverlayScrollArea
+            orientation="horizontal"
+            wheelHorizontal={true}
+            className="w-full"
+            contentClassName="flex items-center gap-1.5 pb-1"
+          >
             {QUICK_QUESTIONS.map((q) => (
               <button
                 key={q}
                 type="button"
+                disabled={isSendingAny}
                 onClick={() => void handleSendQuestion(q)}
-                className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1.5 text-[12px] font-semibold text-[#4E5968] transition-colors hover:bg-[#E8F3FF] hover:text-[#0064FF]"
+                className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-[#F2F4F6] px-3 py-1.5 text-[12px] font-semibold text-[#4E5968] transition-colors hover:bg-[#E8F3FF] hover:text-[#0064FF] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {q}
               </button>
             ))}
-          </div>
+          </OverlayScrollArea>
 
           <form onSubmit={handleSubmit} className="flex items-center gap-2">
             <input
@@ -330,11 +377,18 @@ export function CycleConsultView({
             />
             <button
               type="submit"
-              disabled={!questionDraft.trim()}
+              disabled={!questionDraft.trim() || isSendingAny}
               aria-label="상담 질문 전송"
               className="inline-flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-[14px] bg-[#0064FF] text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-40"
             >
-              <Send className="h-4 w-4" aria-hidden="true" />
+              {isSendingQuestion ? (
+                <Loader2
+                  className="h-4 w-4 animate-spin"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Send className="h-4 w-4" aria-hidden="true" />
+              )}
             </button>
           </form>
         </div>

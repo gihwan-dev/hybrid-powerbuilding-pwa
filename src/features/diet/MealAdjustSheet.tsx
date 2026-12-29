@@ -5,7 +5,7 @@ import {
   type MealSlot,
   type MealSlotItem,
 } from '@liftlog/sync-protocol';
-import { Plus, Sparkles, Trash2 } from 'lucide-react';
+import { Loader2, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -16,7 +16,11 @@ import {
 } from '../../components/ui';
 import { useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
-import { sendCoachChatMessage } from '../coach/chat-service';
+import {
+  sendCoachChatMessage,
+  useAiGenerationStore,
+  useElapsedSeconds,
+} from '../coach/chat-service';
 import {
   createMealSlotId,
   sortMealSlots,
@@ -101,6 +105,16 @@ export function MealAdjustSheet({
   );
   const [aiNote, setAiNote] = useState('');
   const [isSendingAi, setIsSendingAi] = useState(false);
+  const [sendingStartedAtMs, setSendingStartedAtMs] = useState<number | null>(
+    null,
+  );
+  const mealTask = useAiGenerationStore((s) => s.meal);
+  const isAiAdjustBusy = isSendingAi || Boolean(mealTask?.active);
+  const aiAdjustElapsed = useElapsedSeconds(
+    isAiAdjustBusy
+      ? (mealTask?.startedAtMs ?? sendingStartedAtMs ?? Date.now())
+      : null,
+  );
 
   const [timeDraft, setTimeDraft] = useState('12:30');
   const [labelDraft, setLabelDraft] = useState('점심');
@@ -142,9 +156,10 @@ export function MealAdjustSheet({
   }, [timeline, slot]);
 
   const handleSendAiRedistribution = async () => {
-    if (isSendingAi) return;
+    if (isAiAdjustBusy) return;
     triggerHapticLight();
     setIsSendingAi(true);
+    setSendingStartedAtMs(Date.now());
     try {
       const slotDesc = slot ? `${slot.timeHHMM} ${slot.label}` : '오늘 식단';
       const summary = timeline ? summarizeMealTimeline(timeline) : null;
@@ -167,6 +182,7 @@ export function MealAdjustSheet({
       onAiRequestSent?.();
     } finally {
       setIsSendingAi(false);
+      setSendingStartedAtMs(null);
     }
   };
 
@@ -386,11 +402,23 @@ export function MealAdjustSheet({
               </button>
               <button
                 type="button"
-                disabled={isSendingAi}
+                disabled={isAiAdjustBusy}
                 onClick={() => void handleSendAiRedistribution()}
-                className="min-h-12 min-w-0 flex-1 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-50"
+                className="inline-flex min-h-12 min-w-0 flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
               >
-                {isSendingAi ? '요청 중...' : 'AI로 남은 식단 재분배하기'}
+                {isAiAdjustBusy ? (
+                  <>
+                    <Loader2
+                      className="h-4 w-4 shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span className="tabular-nums">
+                      AI가 남은 식단을 재분배하고 있어요 ({aiAdjustElapsed}초)
+                    </span>
+                  </>
+                ) : (
+                  <span>AI로 남은 식단 재분배하기</span>
+                )}
               </button>
             </div>
           </div>

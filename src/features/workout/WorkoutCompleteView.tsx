@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
-import { triggerHapticLight } from '../../components/ui';
+import { OverlayScrollArea, triggerHapticLight } from '../../components/ui';
 import { useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import { sendCoachChatMessage } from '../coach/chat-service';
@@ -50,7 +50,11 @@ export function WorkoutCompleteView({
       aria-label="운동 완료 및 AI 피드백"
       className="fixed inset-0 z-50 flex flex-col bg-[#F2F4F6] text-[#191F28]"
     >
-      <div className="flex-1 overflow-y-auto px-4 pt-[calc(1.25rem+env(safe-area-inset-top,0px))] pb-28">
+      <OverlayScrollArea
+        orientation="vertical"
+        className="min-h-0 flex-1"
+        contentClassName="px-4 pt-[calc(1.25rem+env(safe-area-inset-top,0px))] pb-28"
+      >
         <div className="mx-auto w-full max-w-lg space-y-5">
           <section className="space-y-2">
             <div className="inline-flex items-center gap-1.5 rounded-full bg-[#E8F3FF] px-3 py-1 text-[13px] font-bold text-[#0064FF]">
@@ -199,7 +203,7 @@ export function WorkoutCompleteView({
             }
           />
         </div>
-      </div>
+      </OverlayScrollArea>
 
       <div className="fixed inset-x-0 bottom-0 z-40 bg-[#F2F4F6]/95 px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] backdrop-blur-sm">
         <div className="mx-auto w-full max-w-lg">

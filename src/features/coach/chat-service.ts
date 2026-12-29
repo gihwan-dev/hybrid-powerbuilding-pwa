@@ -11,6 +11,20 @@ import {
   type HubTodayPlanScope,
 } from '../../services/hub-local-client';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
+import {
+  DEFAULT_AI_TASK_MESSAGES,
+  useAiGenerationStore,
+  type AiGenerationScope,
+} from './ai-generation-store';
+
+export {
+  DEFAULT_AI_TASK_MESSAGES,
+  useAiGenerationStore,
+  useElapsedSeconds,
+  type AiGenerationScope,
+  type AiGenerationStoreState,
+  type AiGenerationTask,
+} from './ai-generation-store';
 
 function createClientMessageId(): string {
   const rand =
@@ -21,11 +35,18 @@ function createClientMessageId(): string {
   return `msg_${Date.now()}_${rand}`;
 }
 
+type GeneratePollScope = 'workout' | 'meal';
+
 let activeChatPollTimer: ReturnType<typeof setInterval> | null = null;
 let activeChatPollGeneration = 0;
 
-let activeGeneratePollTimer: ReturnType<typeof setInterval> | null = null;
-let activeGeneratePollGeneration = 0;
+const activeGeneratePollTimers: Partial<
+  Record<GeneratePollScope, ReturnType<typeof setInterval>>
+> = {};
+const activeGeneratePollGenerations: Record<GeneratePollScope, number> = {
+  workout: 0,
+  meal: 0,
+};
 
 export function stopHubChatPolling(): void {
   activeChatPollGeneration += 1;
@@ -35,17 +56,22 @@ export function stopHubChatPolling(): void {
   }
 }
 
-export function stopHubGeneratePolling(): void {
-  activeGeneratePollGeneration += 1;
-  if (activeGeneratePollTimer !== null) {
-    clearInterval(activeGeneratePollTimer);
-    activeGeneratePollTimer = null;
+export function stopHubGeneratePolling(scope?: GeneratePollScope): void {
+  const scopes: GeneratePollScope[] = scope ? [scope] : ['workout', 'meal'];
+  for (const key of scopes) {
+    activeGeneratePollGenerations[key] += 1;
+    const timer = activeGeneratePollTimers[key];
+    if (timer !== undefined) {
+      clearInterval(timer);
+      delete activeGeneratePollTimers[key];
+    }
   }
 }
 
 export function stopAllHubPolling(): void {
   stopHubChatPolling();
   stopHubGeneratePolling();
+  useAiGenerationStore.getState().reset();
 }
 
 function isNewerRevision(
@@ -58,6 +84,160 @@ function isNewerRevision(
   if (remoteRev > localRev) return true;
   if (remoteRev < localRev) return false;
   return Boolean(localTs && remoteTs > localTs);
+}
+
+function resolveChatProgressMessage(contextHint?: string): string {
+  if (!contextHint) return DEFAULT_AI_TASK_MESSAGES.chat;
+  if (contextHint.startsWith('meal_adjust:')) {
+    return 'AI가 남은 식단을 재분배하고 있어요';
+  }
+  if (contextHint === 'workout_swap') {
+    return 'AI 코치가 대체 종목을 찾고 있어요';
+  }
+  if (contextHint.startsWith('cycle_consult')) {
+    return 'AI 코치가 사이클 방향을 분석하고 있어요';
+  }
+  if (contextHint === 'generate_today:workout') {
+    return DEFAULT_AI_TASK_MESSAGES.workout;
+  }
+  if (contextHint === 'generate_today:meal') {
+    return DEFAULT_AI_TASK_MESSAGES.meal;
+  }
+  return DEFAULT_AI_TASK_MESSAGES.chat;
+}
+
+function hasChatMessageCompleted(
+  messages: readonly ChatMessage[],
+  messageId: string,
+): boolean {
+  let userStatus: ChatMessage['status'] | undefined;
+  for (const msg of messages) {
+    if (msg.messageId === messageId) {
+      userStatus = msg.status;
+    }
+    if (msg.role === 'assistant' && msg.inReplyToMessageId === messageId) {
+      return true;
+    }
+  }
+  return userStatus === 'completed' || userStatus === 'failed';
+}
+
+// Automatically clear active AI generation states when remote Relay sync or
+// local store updates deliver the requested workout plan, meal timeline, or chat reply.
+useWorkoutStore.subscribe((state, prevState) => {
+  const aiGen = useAiGenerationStore.getState();
+
+  const storeReset =
+    state.chatMessages.length === 0 &&
+    prevState.chatMessages.length > 0 &&
+    Object.keys(state.dailyWorkoutPlans).length === 0 &&
+    Object.keys(state.dailyMealTimelines).length === 0;
+  if (storeReset) {
+    aiGen.reset();
+    return;
+  }
+
+  if (aiGen.workout?.active) {
+    const targetDate = aiGen.workout.dateISO ?? getLocalTodayIso();
+    const nextPlan = state.dailyWorkoutPlans[targetDate];
+    const prevPlan = prevState.dailyWorkoutPlans[targetDate];
+    const planUpdated =
+      nextPlan !== undefined &&
+      (!prevPlan ||
+        isNewerRevision(
+          nextPlan.revision,
+          nextPlan.generatedAt,
+          prevPlan.revision,
+          prevPlan.generatedAt,
+        ));
+    const msgDone = aiGen.workout.pendingMessageId
+      ? hasChatMessageCompleted(
+          state.chatMessages,
+          aiGen.workout.pendingMessageId,
+        )
+      : false;
+    if (planUpdated || msgDone) {
+      aiGen.finishTask('workout');
+    }
+  }
+
+  if (aiGen.meal?.active) {
+    const targetDate = aiGen.meal.dateISO ?? getLocalTodayIso();
+    const nextTimeline = state.dailyMealTimelines[targetDate];
+    const prevTimeline = prevState.dailyMealTimelines[targetDate];
+    const timelineUpdated =
+      nextTimeline !== undefined &&
+      (!prevTimeline ||
+        isNewerRevision(
+          nextTimeline.revision,
+          nextTimeline.updatedAt,
+          prevTimeline.revision,
+          prevTimeline.updatedAt,
+        ));
+    const msgDone = aiGen.meal.pendingMessageId
+      ? hasChatMessageCompleted(state.chatMessages, aiGen.meal.pendingMessageId)
+      : false;
+    if (timelineUpdated || msgDone) {
+      aiGen.finishTask('meal');
+    }
+  }
+
+  if (aiGen.chat?.active && aiGen.chat.pendingMessageId) {
+    if (
+      hasChatMessageCompleted(state.chatMessages, aiGen.chat.pendingMessageId)
+    ) {
+      aiGen.finishTask('chat');
+    }
+  }
+});
+
+export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
+  const status = await hubLocalClient.getStatus(baseUrl);
+  useHubDetectionStore.getState().setCachedStatus(status);
+
+  const run = status.activeAiRun;
+  useAiGenerationStore.getState().syncFromHubActiveRun(run);
+
+  if (!run || run.status !== 'running') {
+    return;
+  }
+
+  const store = useWorkoutStore.getState();
+  if (run.trigger.startsWith('today_plans:')) {
+    const [, rawScope, rawDate] = run.trigger.split(':');
+    const dateISO = rawDate || getLocalTodayIso();
+    if (
+      (rawScope === 'workout' || rawScope === 'both') &&
+      activeGeneratePollTimers.workout === undefined
+    ) {
+      const prevWorkout = store.dailyWorkoutPlans[dateISO];
+      startHubGeneratePollingForScope({
+        baseUrl,
+        dateISO,
+        scope: 'workout',
+        prevRev: prevWorkout?.revision ?? 0,
+        prevTimestamp: prevWorkout?.generatedAt,
+      });
+    }
+    if (
+      (rawScope === 'meal' || rawScope === 'both') &&
+      activeGeneratePollTimers.meal === undefined
+    ) {
+      const prevMeal = store.dailyMealTimelines[dateISO];
+      startHubGeneratePollingForScope({
+        baseUrl,
+        dateISO,
+        scope: 'meal',
+        prevRev: prevMeal?.revision ?? 0,
+        prevTimestamp: prevMeal?.updatedAt,
+      });
+    }
+  } else if (run.trigger.startsWith('chat:') && activeChatPollTimer === null) {
+    const msgId = run.trigger.slice('chat:'.length).trim();
+    if (msgId) {
+      startHubReplyPolling(baseUrl, msgId);
+    }
+  }
 }
 
 export async function syncLocalHubChatAndV3State(
@@ -169,6 +349,16 @@ export async function syncLocalHubChatAndV3State(
           !repliedUserIds.has(msg.messageId),
       );
     if (pendingUserMsg) {
+      const parsedCreated = Date.parse(pendingUserMsg.createdAt);
+      const aiGen = useAiGenerationStore.getState();
+      if (!aiGen.chat?.active) {
+        aiGen.startTask('chat', DEFAULT_AI_TASK_MESSAGES.chat, {
+          startedAtMs: Number.isFinite(parsedCreated)
+            ? parsedCreated
+            : Date.now(),
+          pendingMessageId: pendingUserMsg.messageId,
+        });
+      }
       startHubReplyPolling(baseUrl, pendingUserMsg.messageId);
     }
   }
@@ -185,6 +375,10 @@ function startHubReplyPolling(baseUrl: string, userMessageId: string): void {
     attempts += 1;
     if (attempts > maxAttempts) {
       stopHubChatPolling();
+      const aiGen = useAiGenerationStore.getState();
+      aiGen.finishTasksByMessageId(userMessageId);
+      aiGen.finishTask('chat');
+      toast.error('AI 코치 응답 시간이 초과됐어요. 다시 시도해 주세요');
       return;
     }
 
@@ -211,12 +405,18 @@ function startHubReplyPolling(baseUrl: string, userMessageId: string): void {
 
         if (replyFound || targetStatus === 'completed') {
           stopHubChatPolling();
+          const aiGen = useAiGenerationStore.getState();
+          aiGen.finishTasksByMessageId(userMessageId);
+          aiGen.finishTask('chat');
           void syncLocalHubChatAndV3State(baseUrl).catch(() => {});
           return;
         }
 
         if (targetStatus === 'failed') {
           stopHubChatPolling();
+          const aiGen = useAiGenerationStore.getState();
+          aiGen.finishTasksByMessageId(userMessageId);
+          aiGen.finishTask('chat');
           toast.error('AI 코치 응답 생성에 실패했어요. 다시 보내기를 눌러 주세요');
         }
       })
@@ -226,68 +426,65 @@ function startHubReplyPolling(baseUrl: string, userMessageId: string): void {
   }, 2_000);
 }
 
-function startHubGeneratePolling(params: {
+function startHubGeneratePollingForScope(params: {
   baseUrl: string;
   dateISO: string;
-  scope: HubTodayPlanScope;
-  prevWorkoutRev: number;
-  prevWorkoutGeneratedAt: string | undefined;
-  prevMealRev: number;
-  prevMealUpdatedAt: string | undefined;
+  scope: GeneratePollScope;
+  prevRev: number;
+  prevTimestamp: string | undefined;
 }): void {
-  stopHubGeneratePolling();
-  const generation = activeGeneratePollGeneration;
+  stopHubGeneratePolling(params.scope);
+  const generation = activeGeneratePollGenerations[params.scope];
   let attempts = 0;
   const maxAttempts = 45; // up to 90s at 2s interval
 
-  activeGeneratePollTimer = setInterval(() => {
-    if (generation !== activeGeneratePollGeneration) return;
+  activeGeneratePollTimers[params.scope] = setInterval(() => {
+    if (generation !== activeGeneratePollGenerations[params.scope]) return;
     attempts += 1;
     if (attempts > maxAttempts) {
-      stopHubGeneratePolling();
+      stopHubGeneratePolling(params.scope);
+      useAiGenerationStore.getState().finishTask(params.scope);
+      toast.error(
+        params.scope === 'workout'
+          ? '오늘 운동 생성 시간이 초과됐어요. 다시 시도해 주세요'
+          : '식단 시간표 생성 시간이 초과됐어요. 다시 시도해 주세요',
+      );
       return;
     }
 
     void hubLocalClient
       .getV3State(params.baseUrl, 50)
       .then((v3State) => {
-        if (generation !== activeGeneratePollGeneration) return;
+        if (generation !== activeGeneratePollGenerations[params.scope]) return;
         const store = useWorkoutStore.getState();
-        const nextWorkout = v3State.dailyWorkoutPlans[params.dateISO];
+
+        if (params.scope === 'workout') {
+          const nextWorkout = v3State.dailyWorkoutPlans[params.dateISO];
+          const ready =
+            Boolean(nextWorkout) &&
+            (nextWorkout!.revision > params.prevRev ||
+              (params.prevTimestamp !== undefined &&
+                nextWorkout!.generatedAt > params.prevTimestamp));
+          if (nextWorkout && ready) {
+            store.upsertDailyWorkoutPlan(nextWorkout);
+            stopHubGeneratePolling('workout');
+            useAiGenerationStore.getState().finishTask('workout');
+            toast.success('오늘의 맞춤 운동이 준비됐어요');
+          }
+          return;
+        }
+
         const nextMeal = v3State.dailyMealTimelines[params.dateISO];
-
-        const workoutReady =
-          Boolean(nextWorkout) &&
-          (nextWorkout!.revision > params.prevWorkoutRev ||
-            (params.prevWorkoutGeneratedAt !== undefined &&
-              nextWorkout!.generatedAt > params.prevWorkoutGeneratedAt));
-        const mealReady =
+        const ready =
           Boolean(nextMeal) &&
-          (nextMeal!.revision > params.prevMealRev ||
-            (params.prevMealUpdatedAt !== undefined &&
-              nextMeal!.updatedAt > params.prevMealUpdatedAt));
-
-        if (nextWorkout && workoutReady) {
-          store.upsertDailyWorkoutPlan(nextWorkout);
-        }
-        if (nextMeal && mealReady) {
+          (nextMeal!.revision > params.prevRev ||
+            (params.prevTimestamp !== undefined &&
+              nextMeal!.updatedAt > params.prevTimestamp));
+        if (nextMeal && ready) {
           store.upsertDailyMealTimeline(nextMeal);
-        }
-
-        const done =
-          (params.scope === 'workout' && workoutReady) ||
-          (params.scope === 'meal' && mealReady) ||
-          (params.scope === 'both' && workoutReady && mealReady);
-
-        if (done) {
-          stopHubGeneratePolling();
-          toast.success(
-            params.scope === 'workout'
-              ? '오늘의 맞춤 운동이 준비됐어요'
-              : params.scope === 'meal'
-                ? '오늘의 식단 시간표가 준비됐어요'
-                : '오늘의 운동과 식단 시간표가 준비됐어요',
-          );
+          stopHubGeneratePolling('meal');
+          useAiGenerationStore.getState().finishTask('meal');
+          toast.success('오늘의 식단 시간표가 준비됐어요');
         }
       })
       .catch(() => {
@@ -311,6 +508,29 @@ export async function sendCoachChatMessage(
   const dateISO = params.dateISO ?? getLocalTodayIso();
   const { detected, baseUrl } = useHubDetectionStore.getState();
   const store = useWorkoutStore.getState();
+  const aiGen = useAiGenerationStore.getState();
+
+  const startedAtMs = Date.now();
+  const isMealAdjust = Boolean(params.contextHint?.startsWith('meal_adjust:'));
+  const chatProgressMessage = resolveChatProgressMessage(params.contextHint);
+
+  // Immediately activate loading state at 0ms before any fetch/network call
+  aiGen.startTask('chat', chatProgressMessage, {
+    startedAtMs,
+    dateISO,
+    contextHint: params.contextHint,
+  });
+  if (isMealAdjust) {
+    aiGen.startTask('meal', 'AI가 남은 식단을 재분배하고 있어요', {
+      startedAtMs,
+      dateISO,
+      contextHint: params.contextHint,
+    });
+  }
+
+  const linkedScopes: AiGenerationScope[] = isMealAdjust
+    ? ['chat', 'meal']
+    : ['chat'];
 
   if (detected && baseUrl) {
     // Do NOT insert a temporary client ID into Relay-synced store before Hub confirms authoritative messageId
@@ -329,12 +549,25 @@ export async function sendCoachChatMessage(
 
       if (response.assistantMessage) {
         store.appendChatMessage(response.assistantMessage);
+        for (const s of linkedScopes) {
+          useAiGenerationStore.getState().finishTask(s);
+        }
       } else if (savedServerMsg && savedServerMsg.status !== 'failed') {
+        useAiGenerationStore
+          .getState()
+          .attachPendingMessageId(linkedScopes, savedServerMsg.messageId);
         startHubReplyPolling(baseUrl, savedServerMsg.messageId);
+      } else {
+        for (const s of linkedScopes) {
+          useAiGenerationStore.getState().finishTask(s);
+        }
       }
 
       return savedServerMsg;
     } catch {
+      for (const s of linkedScopes) {
+        useAiGenerationStore.getState().finishTask(s);
+      }
       toast.error('로컬 허브에 메시지를 보내지 못했어요');
       return null;
     }
@@ -349,9 +582,16 @@ export async function sendCoachChatMessage(
   };
   const saved = store.appendChatMessage(pendingMessage);
   if (!saved) {
+    for (const s of linkedScopes) {
+      useAiGenerationStore.getState().finishTask(s);
+    }
     toast.error('민감한 토큰이나 허용되지 않는 형식이 포함되어 전송할 수 없어요');
     return null;
   }
+
+  useAiGenerationStore
+    .getState()
+    .attachPendingMessageId(linkedScopes, saved.messageId);
   return saved;
 }
 
@@ -366,6 +606,19 @@ export async function requestGenerateTodayPlans(
 ): Promise<GenerateTodayPlansResult> {
   const { detected, baseUrl } = useHubDetectionStore.getState();
   const store = useWorkoutStore.getState();
+  const aiGen = useAiGenerationStore.getState();
+
+  const targetScopes: GeneratePollScope[] =
+    scope === 'both' ? ['workout', 'meal'] : [scope];
+  const startedAtMs = Date.now();
+
+  // Immediately activate loading state at 0ms before any fetch/network call
+  for (const target of targetScopes) {
+    aiGen.startTask(target, DEFAULT_AI_TASK_MESSAGES[target], {
+      startedAtMs,
+      dateISO,
+    });
+  }
 
   if (detected && baseUrl) {
     const prevWorkout = store.dailyWorkoutPlans[dateISO];
@@ -380,27 +633,43 @@ export async function requestGenerateTodayPlans(
       });
       if (res.workoutPlan) {
         store.upsertDailyWorkoutPlan(res.workoutPlan);
+        useAiGenerationStore.getState().finishTask('workout');
       }
       if (res.mealTimeline) {
         store.upsertDailyMealTimeline(res.mealTimeline);
+        useAiGenerationStore.getState().finishTask('meal');
       }
 
-      const needsPolling =
-        (res.accepted === true || res.status === 'queued') &&
-        ((scope === 'workout' && !res.workoutPlan) ||
-          (scope === 'meal' && !res.mealTimeline) ||
-          (scope === 'both' && (!res.workoutPlan || !res.mealTimeline)));
+      const isAsyncAccepted = res.accepted === true || res.status === 'queued';
+      if (
+        (scope === 'workout' || scope === 'both') &&
+        !res.workoutPlan
+      ) {
+        if (isAsyncAccepted) {
+          startHubGeneratePollingForScope({
+            baseUrl,
+            dateISO,
+            scope: 'workout',
+            prevRev: prevWorkoutRev,
+            prevTimestamp: prevWorkout?.generatedAt,
+          });
+        } else {
+          useAiGenerationStore.getState().finishTask('workout');
+        }
+      }
 
-      if (needsPolling) {
-        startHubGeneratePolling({
-          baseUrl,
-          dateISO,
-          scope,
-          prevWorkoutRev,
-          prevWorkoutGeneratedAt: prevWorkout?.generatedAt,
-          prevMealRev,
-          prevMealUpdatedAt: prevMeal?.updatedAt,
-        });
+      if ((scope === 'meal' || scope === 'both') && !res.mealTimeline) {
+        if (isAsyncAccepted) {
+          startHubGeneratePollingForScope({
+            baseUrl,
+            dateISO,
+            scope: 'meal',
+            prevRev: prevMealRev,
+            prevTimestamp: prevMeal?.updatedAt,
+          });
+        } else {
+          useAiGenerationStore.getState().finishTask('meal');
+        }
       }
 
       toast.success(
@@ -429,8 +698,15 @@ export async function requestGenerateTodayPlans(
     contextHint: `generate_today:${scope}`,
   });
   if (sent) {
+    useAiGenerationStore
+      .getState()
+      .attachPendingMessageId(targetScopes, sent.messageId);
     toast.success('AI 코치에게 생성을 요청했어요');
     return { ok: true, mode: 'chat_fallback' };
+  }
+
+  for (const target of targetScopes) {
+    useAiGenerationStore.getState().finishTask(target);
   }
   return { ok: false, mode: 'failed' };
 }

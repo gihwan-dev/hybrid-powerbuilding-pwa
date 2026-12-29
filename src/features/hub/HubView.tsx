@@ -13,7 +13,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { showToast } from '../../components/ui';
+import { OverlayScrollArea, showToast } from '../../components/ui';
+import { useAiGenerationStore } from '../coach/ai-generation-store';
 import {
   ALLOWED_HUB_AI_PROVIDERS,
   HubLocalApiError,
@@ -258,14 +259,25 @@ export function HubView({ onOpenSettings }: HubViewProps) {
   }, []);
 
   const refreshHubData = useCallback(
-    async (options?: { syncConfigForm?: boolean }) => {
+    async (options?: { syncConfigForm?: boolean; forceStatusFetch?: boolean }) => {
       if (!baseUrl) return;
       setIsLoading(true);
       setHubError(null);
       try {
+        const detectionState = useHubDetectionStore.getState();
+        const hasFreshCachedStatus =
+          !options?.forceStatusFetch &&
+          detectionState.cachedStatus !== null &&
+          detectionState.cachedStatusAtMs !== null &&
+          Date.now() - detectionState.cachedStatusAtMs < 1_500;
+
+        const statusPromise = hasFreshCachedStatus
+          ? Promise.resolve(detectionState.cachedStatus!)
+          : hubLocalClient.getStatus(baseUrl);
+
         const [statusRes, aiCfgRes, runsRes, devicesOutcome] =
           await Promise.all([
-            hubLocalClient.getStatus(baseUrl),
+            statusPromise,
             hubLocalClient.getAiConfig(baseUrl),
             hubLocalClient.listAiRuns(baseUrl, 20),
             hubLocalClient
@@ -283,11 +295,10 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         if (!mountedRef.current) return;
 
         setStatus(statusRes);
-        setLiveStatus(
-          statusRes.relayState,
-          statusRes.lastSyncAt,
-          statusRes.aiConfig?.provider ?? null,
-        );
+        useHubDetectionStore.getState().setCachedStatus(statusRes);
+        useAiGenerationStore
+          .getState()
+          .syncFromHubActiveRun(statusRes.activeAiRun);
         setProviders(aiCfgRes.availableProviders);
         setAiRuns(runsRes.runs);
 
@@ -362,6 +373,9 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         .then(([nextStatus, nextRuns]) => {
           if (!mountedRef.current) return;
           setStatus(nextStatus);
+          useAiGenerationStore
+            .getState()
+            .syncFromHubActiveRun(nextStatus.activeAiRun);
           setLiveStatus(
             nextStatus.relayState,
             nextStatus.lastSyncAt,
@@ -385,7 +399,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
       showToast(
         `허브 동기화 완료 (수신 ${res.pulledCount}건, 전송 ${res.pushedCount}건)`,
       );
-      await refreshHubData();
+      await refreshHubData({ forceStatusFetch: true });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : '허브 동기화에 실패했어요.';
@@ -471,7 +485,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
       await hubLocalClient.revokeDevice(baseUrl, deviceId);
       setConfirmRevokeId(null);
       showToast('기기 연결을 해제했어요');
-      await refreshHubData();
+      await refreshHubData({ forceStatusFetch: true });
     } catch (error) {
       const message =
         error instanceof Error
@@ -552,7 +566,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         text: '개인 AI 코칭 실행을 시작했어요. 완료되면 이력에 자동 반영돼요.',
       });
       showToast('AI 코칭을 시작했어요');
-      await refreshHubData();
+      await refreshHubData({ forceStatusFetch: true });
     } catch (error) {
       const message =
         error instanceof HubLocalApiError && error.status === 409
@@ -569,8 +583,8 @@ export function HubView({ onOpenSettings }: HubViewProps) {
 
   if (!detected || !baseUrl) {
     return (
-      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-4xl lg:px-8 lg:py-8">
-        <header className="flex items-center justify-between gap-2">
+      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
+        <header className="flex shrink-0 items-center justify-between gap-2">
           <div>
             <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
               허브 관리
@@ -591,7 +605,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
 
         <section
           aria-label="데스크톱 허브 안내"
-          className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5 lg:p-8"
+          className="space-y-5 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] lg:flex lg:flex-1 lg:flex-col lg:justify-center lg:p-8"
         >
           <div className="inline-flex h-12 w-12 items-center justify-center rounded-[16px] bg-[#E8F3FF] text-[#1B64DA]">
             <Server className="h-6 w-6" aria-hidden="true" />
@@ -643,8 +657,8 @@ export function HubView({ onOpenSettings }: HubViewProps) {
   const totalEventsCount = status?.totalSyncEvents ?? status?.lastPulledSeq ?? 0;
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-5 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-6xl lg:px-8 lg:py-8">
-      <header className="flex flex-wrap items-center justify-between gap-3">
+    <main className="mx-auto w-full max-w-md space-y-5 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
             허브 관리
@@ -658,7 +672,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           <button
             type="button"
             disabled={isLoading}
-            onClick={() => void refreshHubData()}
+            onClick={() => void refreshHubData({ forceStatusFetch: true })}
             className="inline-flex min-h-12 cursor-pointer items-center gap-1.5 rounded-full bg-white px-4 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
           >
             <RefreshCw
@@ -682,17 +696,24 @@ export function HubView({ onOpenSettings }: HubViewProps) {
       {hubError ? (
         <p
           role="alert"
-          className="rounded-[16px] bg-[#FFEBEE] px-4 py-3 text-[13px] font-semibold text-[#C92A2A]"
+          className="shrink-0 rounded-[16px] bg-[#FFEBEE] px-4 py-3 text-[13px] font-semibold text-[#C92A2A]"
         >
           {hubError}
         </p>
       ) : null}
 
-      {/* 1. 허브 상태 히어로 카드 */}
-      <section
-        aria-label="허브 상태"
-        className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5"
-      >
+      <div className="space-y-5 lg:grid lg:min-h-0 lg:flex-1 lg:grid-cols-12 lg:gap-5 lg:space-y-0">
+        {/* Left column: Hub status + Pairing + Devices */}
+        <OverlayScrollArea
+          orientation="vertical"
+          className="lg:col-span-6 lg:h-full lg:min-h-0"
+          contentClassName="flex flex-col gap-4 lg:min-h-full"
+        >
+          {/* 1. 허브 상태 히어로 카드 */}
+          <section
+            aria-label="허브 상태"
+            className="shrink-0 space-y-5 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)]"
+          >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="inline-flex h-11 w-11 items-center justify-center rounded-[14px] bg-[#E8F3FF] text-[#1B64DA]">
@@ -768,12 +789,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         ) : null}
       </section>
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {/* 2. 모바일 기기 페어링 카드 */}
-        <section
-          aria-label="모바일 기기 페어링"
-          className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4"
-        >
+          {/* 2. 모바일 기기 페어링 카드 */}
+          <section
+            aria-label="모바일 기기 페어링"
+            className="shrink-0 space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)]"
+          >
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-[17px] font-bold text-[#191F28]">
@@ -884,11 +904,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           </button>
         </section>
 
-        {/* 3. 연결된 기기 목록 카드 */}
-        <section
-          aria-label="연결된 기기 목록"
-          className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4"
-        >
+          {/* 3. 연결된 기기 목록 카드 */}
+          <section
+            aria-label="연결된 기기 목록"
+            className="space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] lg:flex-1"
+          >
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-[17px] font-bold text-[#191F28]">
@@ -1001,13 +1021,16 @@ export function HubView({ onOpenSettings }: HubViewProps) {
               })}
             </ul>
           )}
-        </section>
+          </section>
+        </OverlayScrollArea>
 
-        {/* 4. 개인 AI 코치 실행기 카드 */}
-        <section
-          aria-label="개인 AI 코치 실행기"
-          className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-5"
-        >
+        {/* Right column: Personal AI Config + Recent AI Run History */}
+        <div className="space-y-4 lg:col-span-6 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-4 lg:space-y-0">
+          {/* 4. 개인 AI 코치 실행기 카드 */}
+          <section
+            aria-label="개인 AI 코치 실행기"
+            className="shrink-0 space-y-5 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)]"
+          >
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-[17px] font-bold text-[#191F28]">
@@ -1161,78 +1184,84 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           ) : null}
         </section>
 
-        {/* 5. 최근 AI 실행 이력 카드 */}
-        <section
-          aria-label="최근 AI 실행 이력"
-          className="rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-[17px] font-bold text-[#191F28]">
-                최근 AI 실행 이력
-              </h2>
-              <p className="mt-0.5 text-[13px] text-[#4E5968]">
-                실행 중인 작업은 완료될 때까지 자동으로 상태를 갱신해요
-              </p>
+          {/* 5. 최근 AI 실행 이력 카드 */}
+          <section
+            aria-label="최근 AI 실행 이력"
+            className="flex flex-col space-y-4 rounded-[24px] bg-white p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] lg:min-h-0 lg:flex-1"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div>
+                <h2 className="text-[17px] font-bold text-[#191F28]">
+                  최근 AI 실행 이력
+                </h2>
+                <p className="mt-0.5 text-[13px] text-[#4E5968]">
+                  실행 중인 작업은 완료될 때까지 자동으로 상태를 갱신해요
+                </p>
+              </div>
+              {hasRunningAiJob ? (
+                <span className="inline-flex shrink-0 items-center rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA]">
+                  실행 중
+                </span>
+              ) : null}
             </div>
-            {hasRunningAiJob ? (
-              <span className="inline-flex shrink-0 items-center rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA]">
-                실행 중
-              </span>
-            ) : null}
-          </div>
 
-          {aiRuns.length === 0 ? (
-            <p className="rounded-[14px] bg-[#F8FAFC] px-4 py-4 text-[13px] font-medium text-[#6B7684]">
-              아직 AI 코칭 실행 이력이 없어요. AI 코칭 지금 실행 버튼을 눌러 첫 리포트를 만들어 보세요.
-            </p>
-          ) : (
-            <ul className="space-y-2.5">
-              {aiRuns.map((run) => {
-                const statusMeta = AI_RUN_STATUS_META[run.status];
-                const providerLabel =
-                  PROVIDER_SHORT_LABEL[run.provider] ?? run.provider;
-                return (
-                  <li
-                    key={run.id}
-                    className="rounded-[16px] bg-[#F8FAFC] p-4 space-y-1.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-bold ${statusMeta.className}`}
-                        >
-                          {statusMeta.label}
-                        </span>
-                        <span className="text-[13px] font-bold text-[#191F28]">
-                          {providerLabel}
-                        </span>
-                        <span className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
-                          {formatRunDuration(run.startedAt, run.finishedAt)}
-                        </span>
-                      </div>
-                      <span className="text-[12px] font-medium text-[#6B7684] tabular-nums">
-                        {formatLocalTimestamp(run.startedAt)}
-                      </span>
-                    </div>
+            {aiRuns.length === 0 ? (
+              <p className="rounded-[14px] bg-[#F8FAFC] px-4 py-4 text-[13px] font-medium text-[#6B7684]">
+                아직 AI 코칭 실행 이력이 없어요. AI 코칭 지금 실행 버튼을 눌러 첫 리포트를 만들어 보세요.
+              </p>
+            ) : (
+              <OverlayScrollArea
+                orientation="vertical"
+                className="lg:min-h-0 lg:flex-1"
+              >
+                <ul className="space-y-2.5">
+                  {aiRuns.map((run) => {
+                    const statusMeta = AI_RUN_STATUS_META[run.status];
+                    const providerLabel =
+                      PROVIDER_SHORT_LABEL[run.provider] ?? run.provider;
+                    return (
+                      <li
+                        key={run.id}
+                        className="space-y-1.5 rounded-[16px] bg-[#F8FAFC] p-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-bold ${statusMeta.className}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                            <span className="text-[13px] font-bold text-[#191F28]">
+                              {providerLabel}
+                            </span>
+                            <span className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                              {formatRunDuration(run.startedAt, run.finishedAt)}
+                            </span>
+                          </div>
+                          <span className="text-[12px] font-medium text-[#6B7684] tabular-nums">
+                            {formatLocalTimestamp(run.startedAt)}
+                          </span>
+                        </div>
 
-                    {run.summary ? (
-                      <p className="text-[13px] leading-relaxed text-[#191F28]">
-                        {run.summary}
-                      </p>
-                    ) : null}
+                        {run.summary ? (
+                          <p className="text-[13px] leading-relaxed text-[#191F28]">
+                            {run.summary}
+                          </p>
+                        ) : null}
 
-                    {run.errorMessage ? (
-                      <p className="text-[12px] font-semibold leading-relaxed text-[#C92A2A]">
-                        {run.errorMessage}
-                      </p>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
+                        {run.errorMessage ? (
+                          <p className="text-[12px] font-semibold leading-relaxed text-[#C92A2A]">
+                            {run.errorMessage}
+                          </p>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </OverlayScrollArea>
+            )}
+          </section>
+        </div>
       </div>
     </main>
   );
