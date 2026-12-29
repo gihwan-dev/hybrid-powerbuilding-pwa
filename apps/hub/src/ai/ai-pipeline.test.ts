@@ -5,6 +5,7 @@ import {
   AiCoachReportSchema,
   AiPipelineOutputSchema,
   AiPlanSchema,
+  SecretPayloadError,
   type AiPipelineOutput,
   type StoredSyncEvent,
 } from '@liftlog/sync-protocol';
@@ -19,6 +20,7 @@ import {
 import {
   AiPipeline,
   buildCoachingPrompt,
+  buildRetryPrompt,
   extractJsonFromCliOutput,
 } from './pipeline';
 import {
@@ -1362,5 +1364,216 @@ process.exit(1);
     expect(fs.existsSync(schemaPath)).toBe(false);
 
     db.close();
+  });
+
+  it('masks secrets, strips forbidden punctuation, and caps length in retry prompts and agy envelope errors', async () => {
+    const midDot = '\u00b7';
+    const emDash = '\u2014';
+
+    // Direct buildRetryPrompt defensive masking, punctuation cleanup, and 350-char cap
+    const longNoisyError = `Bearer secretDirectToken12345 ${midDot} sk-directLeak1234567890 ${emDash} ${'x'.repeat(500)}`;
+    const directRetryPrompt = buildRetryPrompt('base prompt', longNoisyError, [
+      longNoisyError,
+    ]);
+    expect(directRetryPrompt).not.toContain('secretDirectToken12345');
+    expect(directRetryPrompt).not.toContain('sk-directLeak1234567890');
+    expect(directRetryPrompt.includes(midDot)).toBe(false);
+    expect(directRetryPrompt.includes(emDash)).toBe(false);
+    expect(directRetryPrompt).toContain('[REDACTED]');
+    const bulletLine = directRetryPrompt
+      .split('\n')
+      .find((line) => line.startsWith('- '));
+    expect(bulletLine).toBeDefined();
+    expect(bulletLine!.slice(2).length).toBeLessThanOrEqual(350);
+
+    // unwrapAgyJsonEnvelope error masking, punctuation cleanup, and 400-char cap
+    let caughtAgyErr: Error | null = null;
+    try {
+      extractJsonFromCliOutput(
+        JSON.stringify({
+          conversation_id: '',
+          status: 'ERROR',
+          response: '',
+          error: `Bearer agyErrToken99999 ${midDot} bad ${emDash} ${'e'.repeat(600)}`,
+        }),
+      );
+    } catch (err) {
+      caughtAgyErr = err as Error;
+    }
+    expect(caughtAgyErr).not.toBeNull();
+    expect(caughtAgyErr!.message).not.toContain('agyErrToken99999');
+    expect(caughtAgyErr!.message.includes(midDot)).toBe(false);
+    expect(caughtAgyErr!.message.includes(emDash)).toBe(false);
+    expect(caughtAgyErr!.message).toContain('[REDACTED]');
+    expect(caughtAgyErr!.message.length).toBeLessThanOrEqual(
+      'AI CLI returned status ERROR: '.length + 400,
+    );
+
+    // End-to-end AiPipeline retry scrubbing hub credentials, Bearer token, and forbidden punctuation
+    const validOutput = makeValidAiPayload();
+    const hubDeviceToken = 'hub_device_cred_99887766';
+    const hubBootstrapSecret = 'hub_bootstrap_cred_11223344';
+    const credentials = new MemoryCredentialsStore({
+      deviceToken: hubDeviceToken,
+      bootstrapSecret: hubBootstrapSecret,
+    });
+
+    // Case A: SchemaValidationError echoes hub credential via invalid enum value
+    const invalidEnumOutput = structuredClone(validOutput) as unknown as {
+      aiPlan: { sessionOverrides: Array<Record<string, unknown>> };
+    };
+    invalidEnumOutput.aiPlan.sessionOverrides[0]!.dayKey = `${hubDeviceToken}`;
+
+    const dbA = new HubDatabase({ dbPath: ':memory:' });
+    dbA.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    const capturedPromptsA: string[] = [];
+    const pipelineA = new AiPipeline({
+      db: dbA,
+      credentials,
+      cliRunner: async (inv) => {
+        capturedPromptsA.push(inv.stdinInput ?? '');
+        if (capturedPromptsA.length === 1) {
+          return {
+            stdout: JSON.stringify(invalidEnumOutput),
+            stderr: '',
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            durationMs: 5,
+          };
+        }
+        return {
+          stdout: JSON.stringify(validOutput),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 5,
+        };
+      },
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+
+    const resA = await pipelineA.run('manual');
+    expect(resA.ok).toBe(true);
+    expect(resA.attempts).toBe(2);
+    expect(capturedPromptsA[1]).not.toContain(hubDeviceToken);
+    expect(capturedPromptsA[1]).toContain('[REDACTED]');
+    expect(capturedPromptsA[1]!.includes(midDot)).toBe(false);
+    expect(capturedPromptsA[1]!.includes(emDash)).toBe(false);
+    dbA.close();
+
+    // Case B: Attempt 1 error contains hub bootstrap secret, Bearer token, and forbidden punctuation
+    const dbB = new HubDatabase({ dbPath: ':memory:' });
+    dbB.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    const capturedPromptsB: string[] = [];
+    const pipelineB = new AiPipeline({
+      db: dbB,
+      credentials,
+      cliRunner: async (inv) => {
+        capturedPromptsB.push(inv.stdinInput ?? '');
+        if (capturedPromptsB.length === 1) {
+          return {
+            stdout: '',
+            stderr: `Upstream error ${midDot} Bearer leakRetryToken54321 ${emDash} ${hubBootstrapSecret}`,
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            durationMs: 5,
+          };
+        }
+        return {
+          stdout: JSON.stringify(validOutput),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 5,
+        };
+      },
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+
+    const resB = await pipelineB.run('manual');
+    expect(resB.ok).toBe(true);
+    expect(resB.attempts).toBe(2);
+    expect(capturedPromptsB[1]).not.toContain('leakRetryToken54321');
+    expect(capturedPromptsB[1]).not.toContain(hubBootstrapSecret);
+    expect(capturedPromptsB[1]).toContain('[REDACTED]');
+    expect(capturedPromptsB[1]!.includes(midDot)).toBe(false);
+    expect(capturedPromptsB[1]!.includes(emDash)).toBe(false);
+    dbB.close();
+  });
+
+  it('rejects empty agy SUCCESS envelope with an explicit empty-response error instead of SecretPayloadError', async () => {
+    const emptySuccessEnvelope = JSON.stringify({
+      conversation_id: 'c1',
+      status: 'SUCCESS',
+      response: '',
+      structured_output: null,
+      usage: { input_tokens: 1000, output_tokens: 0, total_tokens: 1000 },
+    });
+
+    expect(() => extractJsonFromCliOutput(emptySuccessEnvelope)).toThrow(
+      /empty SUCCESS envelope/i,
+    );
+    try {
+      extractJsonFromCliOutput(emptySuccessEnvelope);
+    } catch (err) {
+      expect(err).not.toBeInstanceOf(SecretPayloadError);
+    }
+
+    // End-to-end through AiPipeline confirms run error is empty-envelope error, not SecretPayloadError
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    const pipeline = new AiPipeline({
+      db,
+      cliRunner: async () => ({
+        stdout: emptySuccessEnvelope,
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 5,
+      }),
+      now: () => new Date('2026-04-14T10:00:00.000Z'),
+    });
+
+    const res = await pipeline.run('manual');
+    expect(res.ok).toBe(false);
+    expect(res.run.errorMessage).toMatch(/empty SUCCESS envelope/i);
+    expect(res.run.errorMessage).not.toContain('forbidden secret material');
+    expect(res.run.errorMessage).not.toContain('input_tokens');
+    db.close();
+  });
+
+  it('prefers direct coaching JSON over leading non-agy status JSON logs', () => {
+    const valid = makeValidAiPayload();
+    const stdoutWithStatusLog = `{"status":"ok","response":"ready"}\n${JSON.stringify(valid)}`;
+    expect(extractJsonFromCliOutput(stdoutWithStatusLog)).toEqual(valid);
+
+    const fencedWithStatusLog = [
+      '```json',
+      '{"status":"ok","response":"ready"}',
+      '```',
+      '```json',
+      JSON.stringify(valid),
+      '```',
+    ].join('\n');
+    expect(extractJsonFromCliOutput(fencedWithStatusLog)).toEqual(valid);
   });
 });

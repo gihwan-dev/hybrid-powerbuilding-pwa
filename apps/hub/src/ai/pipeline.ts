@@ -16,7 +16,14 @@ import {
   type RunCliResult,
 } from './providers';
 import { applySafetyGate } from './safety-gate';
-import { deepSanitizeStrings, redactSecrets } from './sanitize';
+import {
+  deepSanitizeStrings,
+  redactSecrets,
+  sanitizeForbiddenPunctuation,
+} from './sanitize';
+
+const MAX_RETRY_ERROR_LENGTH = 350;
+const MAX_AGY_ERROR_DETAIL_LENGTH = 400;
 
 export class SchemaValidationError extends Error {
   readonly validationErrors: readonly string[];
@@ -25,6 +32,13 @@ export class SchemaValidationError extends Error {
     super(`Schema validation failed: ${validationErrors.join('; ')}`);
     this.name = 'SchemaValidationError';
     this.validationErrors = [...validationErrors];
+  }
+}
+
+class AgyEnvelopeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgyEnvelopeError';
   }
 }
 
@@ -112,26 +126,40 @@ function collectBalancedJsonObjects(text: string): Array<Record<string, unknown>
   return results;
 }
 
+function looksLikeAgyEnvelope(obj: Record<string, unknown>): boolean {
+  return (
+    'structured_output' in obj ||
+    (typeof obj.status === 'string' &&
+      ('response' in obj || 'conversation_id' in obj || 'error' in obj))
+  );
+}
+
+function sanitizeEnvelopeText(raw: string, maxLength: number): string {
+  return sanitizeForbiddenPunctuation(redactSecrets(raw))
+    .trim()
+    .slice(0, maxLength);
+}
+
 function unwrapAgyJsonEnvelope(
   obj: Record<string, unknown>,
   depth: number,
-): Record<string, unknown> | null {
-  if (depth > 1) return null;
-
-  const looksLikeAgyEnvelope =
-    'structured_output' in obj ||
-    (typeof obj.status === 'string' &&
-      ('response' in obj || 'conversation_id' in obj || 'error' in obj));
-  if (!looksLikeAgyEnvelope) {
-    return null;
+): Record<string, unknown> {
+  if (depth > 0) {
+    throw new AgyEnvelopeError(
+      'Nested AI CLI envelope did not contain a coaching JSON payload',
+    );
   }
 
   if (typeof obj.status === 'string' && obj.status !== 'SUCCESS') {
-    const errorDetail =
-      typeof obj.error === 'string' && obj.error.trim().length > 0
-        ? `: ${obj.error.trim()}`
-        : '';
-    throw new Error(`AI CLI returned status ${obj.status}${errorDetail}`);
+    const sanitizedStatus = sanitizeEnvelopeText(obj.status, 64) || 'UNKNOWN';
+    const rawDetail = typeof obj.error === 'string' ? obj.error.trim() : '';
+    const sanitizedDetail = rawDetail
+      ? sanitizeEnvelopeText(rawDetail, MAX_AGY_ERROR_DETAIL_LENGTH)
+      : '';
+    const errorDetail = sanitizedDetail ? `: ${sanitizedDetail}` : '';
+    throw new AgyEnvelopeError(
+      `AI CLI returned status ${sanitizedStatus}${errorDetail}`,
+    );
   }
 
   if (isPlainJsonObject(obj.structured_output)) {
@@ -139,16 +167,24 @@ function unwrapAgyJsonEnvelope(
   }
 
   if (typeof obj.response === 'string' && obj.response.trim().length > 0) {
-    const extracted = extractJsonFromCliOutputInternal(
-      obj.response,
-      depth + 1,
-    );
-    if (isPlainJsonObject(extracted)) {
-      return extracted;
+    try {
+      const extracted = extractJsonFromCliOutputInternal(
+        obj.response,
+        depth + 1,
+      );
+      if (isPlainJsonObject(extracted)) {
+        return extracted;
+      }
+    } catch {
+      throw new AgyEnvelopeError(
+        'AI CLI returned SUCCESS envelope without valid JSON payload in response',
+      );
     }
   }
 
-  return null;
+  throw new AgyEnvelopeError(
+    'AI CLI returned empty SUCCESS envelope without structured_output or response payload',
+  );
 }
 
 function extractJsonFromCliOutputInternal(
@@ -161,70 +197,103 @@ function extractJsonFromCliOutputInternal(
   }
 
   const candidates: Array<Record<string, unknown>> = [];
-
-  const inspectCandidate = (
-    parsed: Record<string, unknown>,
-  ): Record<string, unknown> | null => {
-    if (hasExpectedCoachingKeys(parsed)) {
-      return parsed;
-    }
-    const unwrapped = unwrapAgyJsonEnvelope(parsed, depth);
-    if (unwrapped) {
-      return unwrapped;
-    }
-    candidates.push(parsed);
-    return null;
-  };
+  let parsedAsSingleDirectObject = false;
 
   // 1. Direct JSON parse
   try {
     const direct = JSON.parse(trimmed) as unknown;
     if (isPlainJsonObject(direct)) {
-      const matched = inspectCandidate(direct);
-      if (matched) return matched;
+      if (hasExpectedCoachingKeys(direct)) {
+        return direct;
+      }
+      candidates.push(direct);
+      parsedAsSingleDirectObject = true;
     }
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.startsWith('AI CLI returned status ')
-    ) {
-      throw error;
-    }
+  } catch {
     // Fall through to fenced / balanced extraction
   }
 
-  // 2. Scan all fenced code blocks
-  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
-  for (const match of trimmed.matchAll(fenceRegex)) {
-    const inner = match[1]?.trim();
-    if (!inner) continue;
-    try {
-      const parsed = JSON.parse(inner) as unknown;
-      if (isPlainJsonObject(parsed)) {
-        const matched = inspectCandidate(parsed);
-        if (matched) return matched;
+  if (!parsedAsSingleDirectObject) {
+    // 2. Scan all fenced code blocks
+    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+    for (const match of trimmed.matchAll(fenceRegex)) {
+      const inner = match[1]?.trim();
+      if (!inner) continue;
+      try {
+        const parsed = JSON.parse(inner) as unknown;
+        if (isPlainJsonObject(parsed)) {
+          if (hasExpectedCoachingKeys(parsed)) {
+            return parsed;
+          }
+          candidates.push(parsed);
+        }
+      } catch {
+        for (const balanced of collectBalancedJsonObjects(inner)) {
+          if (hasExpectedCoachingKeys(balanced)) {
+            return balanced;
+          }
+          candidates.push(balanced);
+        }
       }
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message.startsWith('AI CLI returned status ')
-      ) {
-        throw error;
+    }
+
+    // 3. Scan all balanced top-level `{ ... }` snippets in raw stdout
+    for (const balanced of collectBalancedJsonObjects(trimmed)) {
+      if (hasExpectedCoachingKeys(balanced)) {
+        return balanced;
       }
-      for (const balanced of collectBalancedJsonObjects(inner)) {
-        const matched = inspectCandidate(balanced);
-        if (matched) return matched;
-      }
+      candidates.push(balanced);
     }
   }
 
-  // 3. Scan all balanced top-level `{ ... }` snippets in raw stdout
-  for (const balanced of collectBalancedJsonObjects(trimmed)) {
-    const matched = inspectCandidate(balanced);
-    if (matched) return matched;
-  }
+  // Evaluate agy envelopes only after checking all candidates for direct coaching payloads
+  if (depth === 0) {
+    const agyEnvelopes: Array<Record<string, unknown>> = [];
+    const nonEnvelopes: Array<Record<string, unknown>> = [];
 
-  if (candidates.length > 0) {
+    for (const candidate of candidates) {
+      if (looksLikeAgyEnvelope(candidate)) {
+        agyEnvelopes.push(candidate);
+      } else {
+        nonEnvelopes.push(candidate);
+      }
+    }
+
+    let firstUnwrapped: Record<string, unknown> | null = null;
+    let firstEnvelopeError: AgyEnvelopeError | null = null;
+
+    for (const envelope of agyEnvelopes) {
+      try {
+        const unwrapped = unwrapAgyJsonEnvelope(envelope, depth);
+        if (hasExpectedCoachingKeys(unwrapped)) {
+          return unwrapped;
+        }
+        if (!firstUnwrapped) {
+          firstUnwrapped = unwrapped;
+        }
+      } catch (error) {
+        if (error instanceof AgyEnvelopeError) {
+          if (!firstEnvelopeError) {
+            firstEnvelopeError = error;
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    if (firstUnwrapped) {
+      return firstUnwrapped;
+    }
+
+    if (firstEnvelopeError) {
+      throw firstEnvelopeError;
+    }
+
+    if (nonEnvelopes.length > 0) {
+      return nonEnvelopes[0];
+    }
+  } else if (candidates.length > 0) {
     return candidates[0];
   }
 
@@ -385,15 +454,26 @@ export function buildCoachingPrompt(
   ].join('\n');
 }
 
+function sanitizeRetryErrorLine(raw: string): string {
+  return sanitizeForbiddenPunctuation(redactSecrets(raw))
+    .trim()
+    .slice(0, MAX_RETRY_ERROR_LENGTH);
+}
+
 export function buildRetryPrompt(
   originalPrompt: string,
   validationError: string,
   validationErrors: readonly string[] = [],
 ): string {
+  const rawList =
+    validationErrors.length > 0 ? validationErrors : [validationError];
+  const sanitizedItems = rawList
+    .map((issue) => sanitizeRetryErrorLine(issue))
+    .filter((issue) => issue.length > 0);
   const errorLines =
-    validationErrors.length > 0
-      ? validationErrors.map((issue) => `- ${issue}`)
-      : [`- ${validationError}`];
+    sanitizedItems.length > 0
+      ? sanitizedItems.map((issue) => `- ${issue}`)
+      : ['- AI output validation failed'];
 
   return [
     originalPrompt,
@@ -459,6 +539,12 @@ export class AiPipeline {
       }
     }
     return redactSecrets(rawMessage, extraSecrets);
+  }
+
+  private formatRetryErrorMessage(rawMessage: string): string {
+    return sanitizeForbiddenPunctuation(this.maskError(rawMessage))
+      .trim()
+      .slice(0, MAX_RETRY_ERROR_LENGTH);
   }
 
   private safeFailRun(
@@ -527,7 +613,13 @@ export class AiPipeline {
         const prompt =
           attempt === 1
             ? basePrompt
-            : buildRetryPrompt(basePrompt, lastError, lastValidationErrors);
+            : buildRetryPrompt(
+                basePrompt,
+                this.formatRetryErrorMessage(lastError),
+                lastValidationErrors.map((issue) =>
+                  this.formatRetryErrorMessage(issue),
+                ),
+              );
 
         let invocation: CliInvocation | null = null;
         try {
