@@ -308,9 +308,12 @@ export default function App() {
     Boolean(activeWorkoutDraft) && isWorkoutOverlayOpen;
   const isOverlayActive =
     isWorkoutSessionVisible || Boolean(completedWorkoutResult);
-  const isBackgroundInert = isSettingsOpen || isOverlayActive;
+  const isBackgroundInert =
+    isSettingsOpen || isDesktopConsultOpen || isOverlayActive;
   const isRightSidebarInert =
-    isSettingsOpen || Boolean(completedWorkoutResult);
+    isSettingsOpen ||
+    isDesktopConsultOpen ||
+    Boolean(completedWorkoutResult);
   const handleSidebarResizeStart = useCallback(() => {
     chatSidebar.setIsResizing(true);
   }, [chatSidebar.setIsResizing]);
@@ -543,7 +546,7 @@ export default function App() {
             </aside>
 
             {/* 2. Center Main Column */}
-            <div className="flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
+            <div className="@container flex h-dvh min-w-0 flex-1 flex-col overflow-hidden">
               <OtaUpdateBanner />
               {renderResumeWorkoutBanner()}
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">

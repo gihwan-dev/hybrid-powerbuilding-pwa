@@ -251,6 +251,8 @@ describe('DOM layout harness contract (Desktop FullHeightPage & OverlayScrollAre
     mockViewportMediaQuery(true);
 
     const { container, unmount } = render(<App />);
+    const main = container.querySelector('main');
+    expect(main?.closest('.\\@container')).not.toBeNull();
     const handle = screen.getByRole('separator', {
       name: 'AI 코치 사이드바 너비 조절',
     });

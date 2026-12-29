@@ -55,7 +55,7 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
         <OverlayScrollArea
           orientation="vertical"
           className="lg:min-h-0 lg:flex-1"
-          contentClassName="grid grid-cols-1 gap-3 xl:grid-cols-2"
+          contentClassName="grid grid-cols-1 gap-3 @[640px]:grid-cols-2"
         >
           {sortedLogs.slice(0, 20).map((log) => {
             const totalSets = log.exercises.reduce(

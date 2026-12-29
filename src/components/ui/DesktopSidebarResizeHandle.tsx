@@ -48,7 +48,15 @@ export function DesktopSidebarResizeHandle({
 }: DesktopSidebarResizeHandleProps) {
   const handleRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<ActiveDragState | null>(null);
+  const lastMoveEventRef = useRef<Event | null>(null);
   const cleanupWindowListenersRef = useRef<(() => void) | null>(null);
+
+  const onResizePreviewRef = useRef(onResizePreview);
+  onResizePreviewRef.current = onResizePreview;
+  const onResizeEndRef = useRef(onResizeEnd);
+  onResizeEndRef.current = onResizeEnd;
+  const boundsRef = useRef({ minWidth, maxWidth });
+  boundsRef.current = { minWidth, maxWidth };
 
   const detachWindowListeners = useCallback(() => {
     cleanupWindowListenersRef.current?.();
@@ -56,17 +64,27 @@ export function DesktopSidebarResizeHandle({
   }, []);
 
   const applyPointerMove = useCallback(
-    (clientX: number, pointerId: number) => {
+    (nativeEvent: Event, clientX: number, pointerId: number) => {
+      if (lastMoveEventRef.current === nativeEvent) return;
+      lastMoveEventRef.current = nativeEvent;
+
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== pointerId) return;
+
+      const { minWidth: currentMin, maxWidth: currentMax } = boundsRef.current;
       const deltaX = drag.startX - clientX;
-      if (deltaX !== 0) {
-        drag.hasMoved = true;
+      const candidateWidth = Math.round(
+        Math.min(currentMax, Math.max(currentMin, drag.startWidth + deltaX)),
+      );
+      if (candidateWidth === drag.latestWidth) {
+        return;
       }
-      const clamped = onResizePreview(drag.startWidth + deltaX);
+
+      drag.hasMoved = true;
+      const clamped = onResizePreviewRef.current(candidateWidth);
       drag.latestWidth = clamped;
     },
-    [onResizePreview],
+    [],
   );
 
   const finishDrag = useCallback(
@@ -79,6 +97,7 @@ export function DesktopSidebarResizeHandle({
       const didMove = drag.hasMoved;
       const activePointerId = drag.pointerId;
       dragRef.current = null;
+      lastMoveEventRef.current = null;
       detachWindowListeners();
 
       const el = handleRef.current;
@@ -92,22 +111,23 @@ export function DesktopSidebarResizeHandle({
         }
       }
 
-      onResizeEnd(finalWidth, didMove);
+      onResizeEndRef.current(finalWidth, didMove);
     },
-    [detachWindowListeners, onResizeEnd],
+    [detachWindowListeners],
   );
 
   useEffect(() => {
     return () => {
       detachWindowListeners();
+      lastMoveEventRef.current = null;
       if (dragRef.current) {
         const finalWidth = dragRef.current.latestWidth;
         const didMove = dragRef.current.hasMoved;
         dragRef.current = null;
-        onResizeEnd(finalWidth, didMove);
+        onResizeEndRef.current(finalWidth, didMove);
       }
     };
-  }, [detachWindowListeners, onResizeEnd]);
+  }, [detachWindowListeners]);
 
   useEffect(() => {
     if (disabled && dragRef.current) {
@@ -117,10 +137,12 @@ export function DesktopSidebarResizeHandle({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled) return;
+    if (dragRef.current || event.isPrimary === false) return;
     if (event.button !== 0) return;
 
     event.preventDefault();
     detachWindowListeners();
+    lastMoveEventRef.current = null;
 
     const pointerId = event.pointerId;
     dragRef.current = {
@@ -140,7 +162,7 @@ export function DesktopSidebarResizeHandle({
     onResizeStart();
 
     const onWindowPointerMove = (moveEvent: PointerEvent) => {
-      applyPointerMove(moveEvent.clientX, moveEvent.pointerId);
+      applyPointerMove(moveEvent, moveEvent.clientX, moveEvent.pointerId);
     };
     const onWindowPointerUp = (upEvent: PointerEvent) => {
       finishDrag(upEvent.pointerId);
@@ -161,7 +183,7 @@ export function DesktopSidebarResizeHandle({
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    applyPointerMove(event.clientX, event.pointerId);
+    applyPointerMove(event.nativeEvent, event.clientX, event.pointerId);
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {

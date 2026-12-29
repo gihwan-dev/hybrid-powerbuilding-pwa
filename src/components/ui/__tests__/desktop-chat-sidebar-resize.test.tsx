@@ -10,6 +10,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
+import { DesktopSidebarResizeHandle } from '../DesktopSidebarResizeHandle';
 import {
   DESKTOP_CHAT_SIDEBAR_CSS_VAR,
   DESKTOP_CHAT_SIDEBAR_DEFAULT_WIDTH,
@@ -21,6 +22,7 @@ import {
   clampDesktopChatSidebarWidth,
   getMaxDesktopChatSidebarWidth,
   readPersistedDesktopChatSidebarWidth,
+  useDesktopChatSidebarWidth,
 } from '../../../hooks/useDesktopChatSidebarWidth';
 import { useHubDetectionStore } from '../../../services/hub-local-client';
 import { useWorkoutStore } from '../../../store/workout-store';
@@ -57,8 +59,18 @@ function mockDesktopMatchMedia(isDesktop: boolean) {
 
 function dispatchPointerEvent(
   target: Element | Node | Window | Document,
-  type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
-  init: { clientX: number; pointerId?: number; button?: number },
+  type:
+    | 'pointerdown'
+    | 'pointermove'
+    | 'pointerup'
+    | 'pointercancel'
+    | 'lostpointercapture',
+  init: {
+    clientX: number;
+    pointerId?: number;
+    button?: number;
+    isPrimary?: boolean;
+  },
 ) {
   const event = new MouseEvent(type, {
     bubbles: true,
@@ -70,6 +82,12 @@ function dispatchPointerEvent(
     configurable: true,
     value: init.pointerId ?? 1,
   });
+  if (init.isPrimary !== undefined) {
+    Object.defineProperty(event, 'isPrimary', {
+      configurable: true,
+      value: init.isPrimary,
+    });
+  }
   fireEvent(target, event);
 }
 
@@ -424,11 +442,11 @@ describe('Desktop resizable AI chat sidebar', () => {
     ).toHaveStyle({ width: '444px' });
   });
 
-  it('does not render resize handle or set desktop sidebar CSS variable on mobile (< 1024px)', () => {
+  it('does not render resize handle, attach resize listener, or set desktop sidebar CSS variable on mobile (< 1024px)', () => {
     setViewportSize(375, 812);
     mockDesktopMatchMedia(false);
 
-    render(<App />);
+    const appRender = render(<App />);
 
     expect(
       screen.queryByRole('separator', { name: 'AI 코치 사이드바 너비 조절' }),
@@ -441,5 +459,272 @@ describe('Desktop resizable AI chat sidebar', () => {
         DESKTOP_CHAT_SIDEBAR_CSS_VAR,
       ),
     ).toBe('');
+    appRender.unmount();
+
+    // Directly verify hook skips window resize listener when enabled=false
+    const addListenerSpy = vi.spyOn(window, 'addEventListener');
+    const removeListenerSpy = vi.spyOn(window, 'removeEventListener');
+
+    function HookProbe({ enabled }: { enabled: boolean }) {
+      const state = useDesktopChatSidebarWidth({ enabled });
+      return <div data-testid="probe-width">{state.width}</div>;
+    }
+
+    const probe = render(<HookProbe enabled={false} />);
+    expect(
+      addListenerSpy.mock.calls.filter(([name]) => name === 'resize'),
+    ).toHaveLength(0);
+
+    probe.rerender(<HookProbe enabled={true} />);
+    expect(
+      addListenerSpy.mock.calls.filter(([name]) => name === 'resize'),
+    ).toHaveLength(1);
+
+    probe.rerender(<HookProbe enabled={false} />);
+    expect(
+      removeListenerSpy.mock.calls.filter(([name]) => name === 'resize'),
+    ).toHaveLength(1);
+    probe.unmount();
+  });
+
+  it('ignores non-primary mouse buttons and secondary/concurrent pointers during active drag', () => {
+    render(<App />);
+    const handle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+    const sidebar = screen.getByRole('complementary', {
+      name: '우측 AI 코치 채팅 패널',
+    });
+
+    // Right click (button: 2) must be ignored
+    dispatchPointerEvent(handle, 'pointerdown', {
+      clientX: 1060,
+      pointerId: 1,
+      button: 2,
+    });
+    expect(handle).not.toHaveAttribute('data-resizing');
+    expect(document.body.style.cursor).toBe('');
+
+    // Non-primary touch/pen pointer (isPrimary: false) must be ignored
+    dispatchPointerEvent(handle, 'pointerdown', {
+      clientX: 1060,
+      pointerId: 2,
+      isPrimary: false,
+    });
+    expect(handle).not.toHaveAttribute('data-resizing');
+
+    // Start primary pointer drag (pointerId: 10)
+    dispatchPointerEvent(handle, 'pointerdown', {
+      clientX: 1060,
+      pointerId: 10,
+      isPrimary: true,
+    });
+    expect(handle).toHaveAttribute('data-resizing', 'true');
+
+    // Second concurrent pointerdown (pointerId: 11) must be ignored and must not reset drag
+    dispatchPointerEvent(handle, 'pointerdown', {
+      clientX: 900,
+      pointerId: 11,
+      isPrimary: true,
+    });
+    dispatchPointerEvent(window, 'pointermove', {
+      clientX: 800,
+      pointerId: 11,
+    });
+    expect(sidebar).toHaveStyle({ width: '380px' });
+
+    // Primary pointer move still works and persists on pointerup
+    dispatchPointerEvent(window, 'pointermove', {
+      clientX: 960,
+      pointerId: 10,
+    });
+    expect(sidebar).toHaveStyle({ width: '480px' });
+
+    // Pointerup from unrelated pointerId 11 must not terminate pointer 10 drag
+    dispatchPointerEvent(window, 'pointerup', {
+      clientX: 800,
+      pointerId: 11,
+    });
+    expect(handle).toHaveAttribute('data-resizing', 'true');
+
+    // Primary pointerup completes drag and persists 480px
+    dispatchPointerEvent(window, 'pointerup', {
+      clientX: 960,
+      pointerId: 10,
+    });
+    expect(handle).not.toHaveAttribute('data-resizing');
+    expect(
+      window.localStorage.getItem(DESKTOP_CHAT_SIDEBAR_STORAGE_KEY),
+    ).toBe('480');
+  });
+
+  it('cleans up drag state and persists width on pointercancel and lostpointercapture', () => {
+    render(<App />);
+    const handle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+    const sidebar = screen.getByRole('complementary', {
+      name: '우측 AI 코치 채팅 패널',
+    });
+
+    // 1. pointercancel
+    dispatchPointerEvent(handle, 'pointerdown', { clientX: 1060, pointerId: 3 });
+    dispatchPointerEvent(window, 'pointermove', { clientX: 1000, pointerId: 3 });
+    expect(sidebar).toHaveStyle({ width: '440px' });
+    dispatchPointerEvent(window, 'pointercancel', { clientX: 1000, pointerId: 3 });
+    expect(handle).not.toHaveAttribute('data-resizing');
+    expect(document.body.style.cursor).toBe('');
+    expect(document.body.style.userSelect).toBe('');
+    expect(
+      window.localStorage.getItem(DESKTOP_CHAT_SIDEBAR_STORAGE_KEY),
+    ).toBe('440');
+
+    // 2. lostpointercapture
+    dispatchPointerEvent(handle, 'pointerdown', { clientX: 1000, pointerId: 4 });
+    dispatchPointerEvent(handle, 'pointermove', { clientX: 950, pointerId: 4 });
+    expect(sidebar).toHaveStyle({ width: '490px' });
+    dispatchPointerEvent(handle, 'lostpointercapture', {
+      clientX: 950,
+      pointerId: 4,
+    });
+    expect(handle).not.toHaveAttribute('data-resizing');
+    expect(
+      window.localStorage.getItem(DESKTOP_CHAT_SIDEBAR_STORAGE_KEY),
+    ).toBe('490');
+  });
+
+  it('cleans up body styles and listeners on unmount during drag, avoids premature cleanup on inline callback changes, and deduplicates bubbling pointermove', () => {
+    const onResizeStart = vi.fn();
+    const onResizePreview = vi.fn((next: number) => next);
+    const onResizeEnd1 = vi.fn();
+    const onResizeEnd2 = vi.fn();
+
+    const { rerender, unmount } = render(
+      <DesktopSidebarResizeHandle
+        width={380}
+        minWidth={300}
+        maxWidth={680}
+        isResizing={false}
+        onResizeStart={onResizeStart}
+        onResizePreview={onResizePreview}
+        onResizeEnd={onResizeEnd1}
+        onAdjustBy={vi.fn()}
+        onReset={vi.fn()}
+      />,
+    );
+
+    const handle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+
+    dispatchPointerEvent(handle, 'pointerdown', { clientX: 1060, pointerId: 5 });
+    expect(onResizeStart).toHaveBeenCalledTimes(1);
+
+    // Re-render with a fresh inline onResizeEnd callback while dragging must NOT end drag
+    rerender(
+      <DesktopSidebarResizeHandle
+        width={380}
+        minWidth={300}
+        maxWidth={680}
+        isResizing={true}
+        onResizeStart={onResizeStart}
+        onResizePreview={onResizePreview}
+        onResizeEnd={onResizeEnd2}
+        onAdjustBy={vi.fn()}
+        onReset={vi.fn()}
+      />,
+    );
+    expect(onResizeEnd1).not.toHaveBeenCalled();
+    expect(onResizeEnd2).not.toHaveBeenCalled();
+
+    // Bubbling pointermove on handle must invoke onResizePreview only ONCE (no duplicate window call)
+    dispatchPointerEvent(handle, 'pointermove', { clientX: 1010, pointerId: 5 });
+    expect(onResizePreview).toHaveBeenCalledTimes(1);
+    expect(onResizePreview).toHaveBeenCalledWith(430);
+
+    // Unmount mid-drag cleans up via latest ref callback
+    unmount();
+    expect(onResizeEnd2).toHaveBeenCalledTimes(1);
+    expect(onResizeEnd2).toHaveBeenCalledWith(430, true);
+
+    // Full App unmount mid-drag restores document.body cursor and userSelect
+    const appRender = render(<App />);
+    const appHandle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+    dispatchPointerEvent(appHandle, 'pointerdown', {
+      clientX: 1060,
+      pointerId: 9,
+    });
+    expect(document.body.style.cursor).toBe('col-resize');
+    expect(document.body.style.userSelect).toBe('none');
+    appRender.unmount();
+    expect(document.body.style.cursor).toBe('');
+    expect(document.body.style.userSelect).toBe('');
+  });
+
+  it('preserves saved preferredWidth when dragging further left at the viewport clamp ceiling', () => {
+    window.localStorage.setItem(DESKTOP_CHAT_SIDEBAR_STORAGE_KEY, '620');
+    setViewportSize(1024, 768);
+
+    render(<App />);
+
+    const handle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+    const sidebar = screen.getByRole('complementary', {
+      name: '우측 AI 코치 채팅 패널',
+    });
+
+    // Clamped to 384px at 1024px viewport while 620px remains preferred
+    expect(sidebar).toHaveStyle({ width: '384px' });
+    expect(handle).toHaveAttribute('aria-valuemax', '384');
+
+    // Attempt to drag further left past the 384px ceiling
+    dispatchPointerEvent(handle, 'pointerdown', { clientX: 640, pointerId: 12 });
+    dispatchPointerEvent(window, 'pointermove', { clientX: 520, pointerId: 12 });
+    dispatchPointerEvent(window, 'pointerup', { clientX: 520, pointerId: 12 });
+
+    // LocalStorage preference must NOT be overwritten with 384px
+    expect(
+      window.localStorage.getItem(DESKTOP_CHAT_SIDEBAR_STORAGE_KEY),
+    ).toBe('620');
+
+    // Expanding viewport back to 1440px restores 620px intact
+    act(() => {
+      setViewportSize(1440, 900);
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(sidebar).toHaveStyle({ width: '620px' });
+  });
+
+  it('disables sidebar and resize handle when CycleConsultView opens and stacks BottomSheet z-[60] above workout overlay and handle', () => {
+    useWorkoutStore.getState().upsertDailyWorkoutPlan(SAMPLE_WORKOUT_PLAN);
+    render(<App />);
+
+    // Open workout overlay -> handle wrapper uses z-[51] above z-50 workout overlay
+    fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
+    const handle = screen.getByTestId('desktop-chat-sidebar-resize-handle');
+    const handleWrapper = handle.parentElement!;
+    expect(handleWrapper.className).toContain('z-[51]');
+
+    // Open CycleConsultView from right ChatPanel -> sidebar & handle become inert/disabled and BottomSheet renders at z-[60]
+    const sidebar = screen.getByRole('complementary', {
+      name: '우측 AI 코치 채팅 패널',
+    });
+    fireEvent.click(within(sidebar).getByRole('button', { name: '사이클 상담' }));
+
+    expect(sidebar).toHaveAttribute('aria-hidden', 'true');
+    expect(handleWrapper).toHaveAttribute('aria-hidden', 'true');
+    expect(handleWrapper.className).toContain('z-30');
+    expect(handle).toHaveAttribute('tabindex', '-1');
+
+    // Keyboard resize ignored while disabled
+    fireEvent.keyDown(handle, { key: 'ArrowLeft', shiftKey: true });
+    expect(sidebar).toHaveStyle({ width: '380px' });
+
+    // BottomSheet dialog content and overlay use z-[60] (above z-50 workout & z-[51] handle)
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.className).toContain('z-[60]');
   });
 });

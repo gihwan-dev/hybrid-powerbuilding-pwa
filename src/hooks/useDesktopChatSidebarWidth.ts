@@ -124,7 +124,7 @@ export function useDesktopChatSidebarWidth({
   const width = clampDesktopChatSidebarWidth(preferredWidth, viewportWidth);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
+    if (typeof window === 'undefined' || !enabled) return undefined;
 
     const handleResize = () => {
       setViewportWidth(getDesktopViewportWidth());
@@ -196,6 +196,9 @@ export function useDesktopChatSidebarWidth({
         width + deltaPx,
         currentViewport,
       );
+      if (clamped === width) {
+        return width;
+      }
       setPreferredWidth(clamped);
       writePersistedDesktopChatSidebarWidth(clamped);
       return clamped;
