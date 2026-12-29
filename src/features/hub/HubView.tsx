@@ -811,28 +811,28 @@ export function HubView({ onOpenSettings }: HubViewProps) {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div className="rounded-[16px] bg-[#F8FAFC] p-4">
+        <div className="grid grid-cols-2 gap-3">
+          <div className="min-w-0 rounded-[16px] bg-[#F8FAFC] p-4">
             <p className="text-[12px] font-semibold text-[#6B7684]">
               로컬 SQLite 이벤트
             </p>
-            <p className="mt-1.5 text-[28px] font-bold leading-none tracking-tight text-[#191F28] tabular-nums">
+            <p className="mt-1.5 whitespace-nowrap text-[24px] font-bold leading-none tracking-tight text-[#191F28] tabular-nums">
               {totalEventsCount.toLocaleString()}건
             </p>
           </div>
-          <div className="rounded-[16px] bg-[#F8FAFC] p-4">
+          <div className="min-w-0 rounded-[16px] bg-[#F8FAFC] p-4">
             <p className="text-[12px] font-semibold text-[#6B7684]">
               대기 중인 전송
             </p>
-            <p className="mt-1.5 text-[28px] font-bold leading-none tracking-tight text-[#191F28] tabular-nums">
+            <p className="mt-1.5 whitespace-nowrap text-[24px] font-bold leading-none tracking-tight text-[#191F28] tabular-nums">
               {(status?.pendingOutboundCount ?? 0).toLocaleString()}건
             </p>
           </div>
-          <div className="rounded-[16px] bg-[#F8FAFC] p-4">
+          <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-[16px] bg-[#F8FAFC] px-4 py-3">
             <p className="text-[12px] font-semibold text-[#6B7684]">
               마지막 동기화
             </p>
-            <p className="mt-2 text-[15px] font-bold text-[#191F28] tabular-nums">
+            <p className="whitespace-nowrap text-[14px] font-bold text-[#191F28] tabular-nums">
               {formatLocalTimestamp(status?.lastSyncAt ?? null)}
             </p>
           </div>
@@ -1245,7 +1245,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3">
                 <div className="space-y-1">
                   <label
                     htmlFor="hub-morning-time"
@@ -1281,7 +1281,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
                           disabled={!morningAutoEnabledDraft}
                           aria-pressed={active}
                           onClick={() => setMorningScopeDraft(opt.value)}
-                          className={`min-h-9 cursor-pointer whitespace-nowrap rounded-[9px] px-2 text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                          className={`min-h-9 min-w-0 cursor-pointer whitespace-nowrap rounded-[9px] px-1.5 text-[12px] font-bold transition-colors disabled:opacity-50 ${
                             active
                               ? 'bg-[#E8F3FF] text-[#0064FF]'
                               : 'text-[#6B7684] hover:text-[#191F28]'
