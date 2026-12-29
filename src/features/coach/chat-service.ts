@@ -2,6 +2,7 @@ import type {
   A2UINode,
   A2UISurface,
   ChatMessage,
+  ChatSessionSummary,
   DynamicFormSchemaDef,
 } from '@liftlog/sync-protocol';
 import { toast } from 'sonner';
@@ -60,6 +61,46 @@ const fallbackScopeTimers: Partial<
   Record<AiGenerationScope, ReturnType<typeof setTimeout>>
 > = {};
 const fallbackMessageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * Tracks local memory deletion timestamps so an in-flight `GET /api/v3/state`
+ * snapshot cannot resurrect a memory that the user just deleted locally.
+ */
+const locallyDeletedMemoryTimestamps = new Map<string, string>();
+
+function isIsoTimestampAtLeast(a: string, b: string): boolean {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs >= bMs;
+  }
+  return a >= b;
+}
+
+function isIsoTimestampStrictlyNewer(a: string, b: string): boolean {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs > bMs;
+  }
+  return a > b;
+}
+
+export function markCoachMemoryLocallyDeleted(
+  memoryId: string,
+  deletedAtIso: string = new Date().toISOString(),
+): void {
+  if (!memoryId.trim()) return;
+  locallyDeletedMemoryTimestamps.set(memoryId, deletedAtIso);
+}
+
+export function clearCoachMemoryLocalDeletion(memoryId: string): void {
+  locallyDeletedMemoryTimestamps.delete(memoryId);
+}
+
+export function resetCoachMemoryDeletionCache(): void {
+  locallyDeletedMemoryTimestamps.clear();
+}
 
 let activeHubRunPollId: string | null = null;
 
@@ -601,7 +642,10 @@ export async function syncLocalHubChatAndV3State(
     const localProfile = useWorkoutStore.getState().dietProfile;
     if (
       !localProfile ||
-      v3State.dietProfile.updatedAt > localProfile.updatedAt
+      isIsoTimestampStrictlyNewer(
+        v3State.dietProfile.updatedAt,
+        localProfile.updatedAt,
+      )
     ) {
       store.setDietProfile(v3State.dietProfile);
     }
@@ -644,8 +688,86 @@ export async function syncLocalHubChatAndV3State(
             item.dateISO === record.dateISO &&
             item.recordedAt === record.recordedAt,
         );
-    if (!matched || record.recordedAt > matched.recordedAt) {
+    if (
+      !matched ||
+      isIsoTimestampStrictlyNewer(record.recordedAt, matched.recordedAt)
+    ) {
       store.saveDynamicRecord(record);
+    }
+  }
+  // Remove memories deleted via Relay tombstones (deleted=1) on Hub
+  for (const deletedEntry of v3State.deletedCoachMemories ?? []) {
+    const localMem = useWorkoutStore
+      .getState()
+      .coachMemories.find((item) => item.memoryId === deletedEntry.memoryId);
+    if (
+      localMem &&
+      isIsoTimestampAtLeast(deletedEntry.deletedAt, localMem.updatedAt)
+    ) {
+      store.removeCoachMemory(deletedEntry.memoryId);
+    }
+    const localDelTs = locallyDeletedMemoryTimestamps.get(
+      deletedEntry.memoryId,
+    );
+    if (localDelTs && isIsoTimestampAtLeast(deletedEntry.deletedAt, localDelTs)) {
+      locallyDeletedMemoryTimestamps.delete(deletedEntry.memoryId);
+    }
+  }
+
+  // Remove memories that were archived on the Hub (unless client has a strictly newer edit)
+  for (const archived of v3State.archivedCoachMemories ?? []) {
+    const localMem = useWorkoutStore
+      .getState()
+      .coachMemories.find((item) => item.memoryId === archived.memoryId);
+    if (
+      localMem &&
+      isIsoTimestampAtLeast(archived.updatedAt, localMem.updatedAt)
+    ) {
+      store.removeCoachMemory(archived.memoryId);
+    }
+    const localDelTs = locallyDeletedMemoryTimestamps.get(archived.memoryId);
+    if (localDelTs && isIsoTimestampAtLeast(archived.updatedAt, localDelTs)) {
+      locallyDeletedMemoryTimestamps.delete(archived.memoryId);
+    }
+  }
+
+  for (const memory of v3State.coachMemories ?? []) {
+    const localDelTs = locallyDeletedMemoryTimestamps.get(memory.memoryId);
+    if (localDelTs && !isIsoTimestampStrictlyNewer(memory.updatedAt, localDelTs)) {
+      continue;
+    }
+    if (memory.archived) {
+      const localMem = useWorkoutStore
+        .getState()
+        .coachMemories.find((item) => item.memoryId === memory.memoryId);
+      if (
+        localMem &&
+        isIsoTimestampAtLeast(memory.updatedAt, localMem.updatedAt)
+      ) {
+        store.removeCoachMemory(memory.memoryId);
+      }
+      continue;
+    }
+    const localMem = useWorkoutStore
+      .getState()
+      .coachMemories.find((item) => item.memoryId === memory.memoryId);
+    if (
+      !localMem ||
+      isIsoTimestampStrictlyNewer(memory.updatedAt, localMem.updatedAt)
+    ) {
+      store.upsertCoachMemory(memory);
+    }
+  }
+  if (v3State.chatSessionSummary) {
+    const localSummary = useWorkoutStore.getState().chatSessionSummary;
+    if (
+      !localSummary ||
+      isIsoTimestampStrictlyNewer(
+        v3State.chatSessionSummary.updatedAt,
+        localSummary.updatedAt,
+      )
+    ) {
+      store.setChatSessionSummary(v3State.chatSessionSummary);
     }
   }
 
@@ -1010,6 +1132,124 @@ export async function sendCoachChatMessage(
   }
 
   return saved;
+}
+
+export interface CompactCoachChatResult {
+  ok: boolean;
+  compacted: boolean;
+  compactedMessageCount: number;
+  summary: ChatSessionSummary | null;
+}
+
+/**
+ * Triggers manual conversation compaction via Mac Hub (`POST /api/chat/compact`),
+ * or falls back to deterministic local compaction when running offline/Relay-only.
+ */
+export async function requestCompactCoachChat(): Promise<CompactCoachChatResult> {
+  const { detected, baseUrl } = useHubDetectionStore.getState();
+  const store = useWorkoutStore.getState();
+
+  if (detected && baseUrl) {
+    try {
+      const res = await hubLocalClient.compactChat(baseUrl, {
+        force: true,
+        async: false,
+      });
+      await syncLocalHubChatAndV3State(baseUrl).catch(() => {});
+      if (res.summary) {
+        store.setChatSessionSummary(res.summary);
+      }
+      if (res.compacted) {
+        toast.success(
+          `이전 대화 ${res.compactedMessageCount ?? 0}건을 정리해 요약과 메모리에 반영했어요`,
+        );
+      } else {
+        toast('정리할 이전 대화가 아직 충분하지 않아요');
+      }
+      return {
+        ok: true,
+        compacted: Boolean(res.compacted),
+        compactedMessageCount: res.compactedMessageCount ?? 0,
+        summary: res.summary ?? store.chatSessionSummary,
+      };
+    } catch {
+      toast.error('로컬 허브 대화 정리에 실패했어요. 잠시 후 다시 시도해 주세요');
+      return {
+        ok: false,
+        compacted: false,
+        compactedMessageCount: 0,
+        summary: store.chatSessionSummary,
+      };
+    }
+  }
+
+  // Deterministic client-side compaction fallback when Mac Hub is not directly reachable
+  const messages = store.chatMessages;
+  const existing = store.chatSessionSummary;
+  const startIdx = existing
+    ? Math.max(
+        0,
+        messages.findIndex(
+          (m) => m.messageId === existing.coveredUntilMessageId,
+        ) + 1,
+      )
+    : 0;
+  const uncompressed = messages.slice(startIdx);
+  const preserveCount = Math.min(6, uncompressed.length);
+  let toCompact = uncompressed.slice(
+    0,
+    Math.max(0, uncompressed.length - preserveCount),
+  );
+  if (toCompact.length === 0 && uncompressed.length >= 2) {
+    toCompact = uncompressed.slice(0, uncompressed.length - 1);
+  }
+  if (toCompact.length === 0) {
+    toast('정리할 이전 대화가 아직 충분하지 않아요');
+    return {
+      ok: true,
+      compacted: false,
+      compactedMessageCount: 0,
+      summary: existing,
+    };
+  }
+
+  const lines = toCompact.slice(-8).map((m) => {
+    const label = m.role === 'user' ? '사용자' : '코치';
+    return `[${label}] ${m.text.replace(/\s+/g, ' ').trim().slice(0, 110)}`;
+  });
+  const combined = [
+    existing?.summaryText?.trim() ? existing.summaryText.trim().slice(0, 500) : '',
+    `정리된 대화 핵심:\n${lines.join('\n')}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 1600);
+
+  const lastCompacted = toCompact[toCompact.length - 1]!;
+  const coveredIdx = messages.findIndex(
+    (m) => m.messageId === lastCompacted.messageId,
+  );
+  const nowIso = new Date().toISOString();
+  const nextSummary: ChatSessionSummary = {
+    summaryId: 'current',
+    summaryText: combined,
+    coveredUntilMessageId: lastCompacted.messageId,
+    coveredMessageCount:
+      coveredIdx >= 0
+        ? coveredIdx + 1
+        : (existing?.coveredMessageCount ?? 0) + toCompact.length,
+    compactedAt: nowIso,
+    updatedAt: nowIso,
+    compactionCount: (existing?.compactionCount ?? 0) + 1,
+  };
+  const saved = store.setChatSessionSummary(nextSummary);
+  toast.success(`이전 대화 ${toCompact.length}건을 요약해 정리했어요`);
+  return {
+    ok: Boolean(saved),
+    compacted: Boolean(saved),
+    compactedMessageCount: toCompact.length,
+    summary: saved,
+  };
 }
 
 export interface GenerateTodayPlansResult {

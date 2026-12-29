@@ -11,7 +11,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
-import { clearGitHubSyncConfig } from '../../../services/github-sync-storage';
 import { useHubDetectionStore } from '../../../services/hub-local-client';
 import { relaySyncManager } from '../../../services/relay-sync-manager';
 import { useWorkoutStore } from '../../../store/workout-store';
@@ -37,7 +36,6 @@ describe('Liftlog v3 AI CoachView & ChatPanel UI', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date(2026, 11, 29, 14, 0, 0));
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
@@ -46,7 +44,6 @@ describe('Liftlog v3 AI CoachView & ChatPanel UI', () => {
   afterEach(() => {
     cleanup();
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     vi.useRealTimers();

@@ -15,7 +15,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toast } from 'sonner';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
-import { clearGitHubSyncConfig } from '../../../services/github-sync-storage';
 import {
   hubLocalClient,
   useHubDetectionStore,
@@ -115,7 +114,6 @@ describe('Immediate AI generation loading UI and progress state', () => {
     stopAllHubPolling();
     useAiGenerationStore.getState().reset();
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
@@ -126,7 +124,6 @@ describe('Immediate AI generation loading UI and progress state', () => {
     stopAllHubPolling();
     useAiGenerationStore.getState().reset();
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     vi.useRealTimers();

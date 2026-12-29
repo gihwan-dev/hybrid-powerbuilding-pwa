@@ -8,8 +8,10 @@ import {
   A2UI_MAX_DEPTH,
   A2UI_MAX_NODES,
   A2UI_SURFACE_IDS,
+  COACH_MEMORY_CATEGORIES,
   CYCLE_PHASE_ORDER,
   ChatProposalSchema,
+  CoachMemoryCategorySchema,
   DYNAMIC_FIELD_SAFETY_TAGS,
   DYNAMIC_FIELD_TYPES,
   DYNAMIC_FORM_FIELD_KEY_REGEX,
@@ -20,6 +22,7 @@ import {
   TIME_HHMM_REGEX,
   findPrototypePollutionPaths,
   findSecretIssuesInPayload,
+  isForbiddenPrototypeKey,
 } from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
@@ -30,6 +33,25 @@ import {
 
 export const HUB_CHAT_MAX_REPLY_LENGTH = 2000;
 export const HUB_CHAT_MAX_PROPOSALS = 4;
+export const HUB_CHAT_MAX_MEMORY_UPDATES = 5;
+export const HUB_CHAT_MAX_SUMMARY_LENGTH = 1600;
+
+export const ChatMemoryUpdateSchema = z
+  .object({
+    op: z.enum(['upsert', 'remove']),
+    memoryId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key')
+      .optional(),
+    category: CoachMemoryCategorySchema,
+    content: z.string().trim().min(1).max(240),
+  })
+  .strict();
+
+export type ChatMemoryUpdate = z.infer<typeof ChatMemoryUpdateSchema>;
 
 export const HubChatAiOutputSchema = z
   .object({
@@ -43,6 +65,15 @@ export const HubChatAiOutputSchema = z
       .max(HUB_CHAT_MAX_PROPOSALS)
       .optional()
       .default([]),
+    memoryUpdates: z
+      .array(ChatMemoryUpdateSchema)
+      .max(HUB_CHAT_MAX_MEMORY_UPDATES)
+      .optional(),
+    sessionSummaryUpdate: z
+      .string()
+      .trim()
+      .max(HUB_CHAT_MAX_SUMMARY_LENGTH)
+      .optional(),
   })
   .strict()
   .superRefine((output, ctx) => {
@@ -64,6 +95,47 @@ export const HubChatAiOutputSchema = z
   });
 
 export type HubChatAiOutput = z.infer<typeof HubChatAiOutputSchema>;
+
+export const ChatCompactionAiOutputSchema = z
+  .object({
+    summaryText: z
+      .string()
+      .trim()
+      .min(1, 'summaryText must not be empty')
+      .max(HUB_CHAT_MAX_SUMMARY_LENGTH),
+    memoryUpdates: z
+      .array(ChatMemoryUpdateSchema)
+      .max(HUB_CHAT_MAX_MEMORY_UPDATES)
+      .optional(),
+  })
+  .strict()
+  .superRefine((output, ctx) => {
+    const protoPaths = findPrototypePollutionPaths(
+      output,
+      'chat_compaction_output',
+    );
+    for (const protoPath of protoPaths) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Forbidden prototype pollution key at ${protoPath}`,
+      });
+    }
+
+    const secretIssues = findSecretIssuesInPayload(
+      output,
+      'chat_compaction_output',
+    );
+    for (const issue of secretIssues) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `${issue.path}: ${issue.reason}`,
+      });
+    }
+  });
+
+export type ChatCompactionAiOutput = z.infer<
+  typeof ChatCompactionAiOutputSchema
+>;
 
 const ISO_DATE_JSON_SCHEMA: JsonSchemaObject = {
   type: 'string',
@@ -455,6 +527,18 @@ const A2UI_SURFACE_PROPOSAL_JSON_SCHEMA: JsonSchemaObject = {
   },
 };
 
+const CHAT_MEMORY_UPDATE_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['op', 'category', 'content'],
+  properties: {
+    op: { type: 'string', enum: ['upsert', 'remove'] },
+    memoryId: { type: 'string', minLength: 1, maxLength: 128 },
+    category: { type: 'string', enum: [...COACH_MEMORY_CATEGORIES] },
+    content: { type: 'string', minLength: 1, maxLength: 240 },
+  },
+};
+
 /**
  * JSON Schema matching `HubChatAiOutputSchema` for enforcing structured chat
  * responses and v3 proposal cards on AI CLI providers such as `agy --json-schema`.
@@ -483,12 +567,76 @@ export const HUB_CHAT_AI_OUTPUT_JSON_SCHEMA: JsonSchemaObject = {
         ],
       },
     },
+    memoryUpdates: {
+      type: 'array',
+      maxItems: HUB_CHAT_MAX_MEMORY_UPDATES,
+      items: CHAT_MEMORY_UPDATE_JSON_SCHEMA,
+    },
+    sessionSummaryUpdate: {
+      type: 'string',
+      maxLength: HUB_CHAT_MAX_SUMMARY_LENGTH,
+    },
   },
 };
 
 export const HUB_CHAT_AI_OUTPUT_JSON_SCHEMA_STRING = JSON.stringify(
   HUB_CHAT_AI_OUTPUT_JSON_SCHEMA,
 );
+
+export const CHAT_COMPACTION_OUTPUT_JSON_SCHEMA: JsonSchemaObject = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summaryText'],
+  properties: {
+    summaryText: {
+      type: 'string',
+      minLength: 1,
+      maxLength: HUB_CHAT_MAX_SUMMARY_LENGTH,
+    },
+    memoryUpdates: {
+      type: 'array',
+      maxItems: HUB_CHAT_MAX_MEMORY_UPDATES,
+      items: CHAT_MEMORY_UPDATE_JSON_SCHEMA,
+    },
+  },
+};
+
+export const CHAT_COMPACTION_OUTPUT_JSON_SCHEMA_STRING = JSON.stringify(
+  CHAT_COMPACTION_OUTPUT_JSON_SCHEMA,
+);
+
+export function writeChatCompactionOutputJsonSchemaFile(
+  baseDir: string = os.tmpdir(),
+): TempJsonSchemaFile {
+  fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  const filePath = path.join(
+    baseDir,
+    `liftlog-chat-compaction-schema-${crypto.randomUUID()}.json`,
+  );
+  fs.writeFileSync(filePath, CHAT_COMPACTION_OUTPUT_JSON_SCHEMA_STRING, {
+    encoding: 'utf8',
+    mode: 0o600,
+    flag: 'wx',
+  });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Best-effort
+  }
+
+  let cleaned = false;
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  return { filePath, cleanup };
+}
 
 /**
  * Writes `HUB_CHAT_AI_OUTPUT_JSON_SCHEMA` to a unique 0o600 temporary JSON file

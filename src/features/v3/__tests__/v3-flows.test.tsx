@@ -18,7 +18,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
-import { clearGitHubSyncConfig } from '../../../services/github-sync-storage';
 import { useHubDetectionStore } from '../../../services/hub-local-client';
 import { relaySyncManager } from '../../../services/relay-sync-manager';
 import { useWorkoutStore } from '../../../store/workout-store';
@@ -217,7 +216,6 @@ describe('Liftlog v3 Phase 3 core end-to-end UI flows', () => {
     vi.setSystemTime(new Date(2026, 11, 29, 10, 0, 0));
     mockViewportDesktop(false);
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
@@ -227,7 +225,6 @@ describe('Liftlog v3 Phase 3 core end-to-end UI flows', () => {
     cleanup();
     mockViewportDesktop(false);
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     vi.useRealTimers();

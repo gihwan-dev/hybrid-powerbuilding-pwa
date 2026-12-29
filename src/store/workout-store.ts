@@ -2,6 +2,8 @@ import {
   A2UISurfaceIdSchema,
   A2UISurfaceSchema,
   ChatMessageSchema,
+  ChatSessionSummarySchema,
+  CoachMemoryItemSchema,
   DailyMealTimelineSchema,
   DailyWorkoutPlanSchema,
   DietProfileSchema,
@@ -12,6 +14,8 @@ import {
   type A2UISurface,
   type A2UISurfaceId,
   type ChatMessage,
+  type ChatSessionSummary,
+  type CoachMemoryItem,
   type DailyMealTimeline,
   type DailyWorkoutPlan,
   type DietProfile,
@@ -474,6 +478,8 @@ function buildDefaultDemoPersistedState(
     cycleHistory: [],
     dismissedCycleProposalIds: [],
     chatMessages: [],
+    coachMemories: [],
+    chatSessionSummary: null,
     dailyWorkoutPlans: {},
     dailyMealTimelines: {},
     dietProfile: null,
@@ -518,6 +524,8 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     cycleHistory: [],
     dismissedCycleProposalIds: [],
     chatMessages: [],
+    coachMemories: [],
+    chatSessionSummary: null,
     dailyWorkoutPlans: {},
     dailyMealTimelines: {},
     dietProfile: null,
@@ -586,6 +594,8 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     cycleHistory: state.cycleHistory,
     dismissedCycleProposalIds: state.dismissedCycleProposalIds,
     chatMessages: state.chatMessages,
+    coachMemories: state.coachMemories,
+    chatSessionSummary: state.chatSessionSummary,
     dailyWorkoutPlans: state.dailyWorkoutPlans,
     dailyMealTimelines: state.dailyMealTimelines,
     dietProfile: state.dietProfile,
@@ -1313,6 +1323,12 @@ export interface WorkoutStoreActions {
   removeDailyMealTimeline: (dateISO: string) => void;
   setDietProfile: (profile: DietProfile | null) => DietProfile | null;
   appendChatMessage: (message: ChatMessage) => ChatMessage | null;
+  upsertCoachMemory: (memory: CoachMemoryItem) => CoachMemoryItem | null;
+  removeCoachMemory: (memoryId: string) => void;
+  togglePinCoachMemory: (memoryId: string) => void;
+  setChatSessionSummary: (
+    summary: ChatSessionSummary | null,
+  ) => ChatSessionSummary | null;
   saveDynamicWorkoutLog: (
     input: SaveDynamicWorkoutLogInput,
   ) => LastCompletedSummary | null;
@@ -3283,6 +3299,89 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           };
         });
         return cloneDeep(storedMessage);
+      },
+
+      upsertCoachMemory: (memory) => {
+        const parsed = CoachMemoryItemSchema.safeParse(memory);
+        if (!parsed.success) return null;
+        if (findSecretIssuesInPayload(parsed.data, 'coach_memory').length > 0) {
+          return null;
+        }
+        const storedMemory = cloneDeep(parsed.data);
+        commitPersisted((state) => {
+          const exists = state.coachMemories.some(
+            (item) => item.memoryId === storedMemory.memoryId,
+          );
+          const nextMemories = exists
+            ? state.coachMemories.map((item) =>
+                item.memoryId === storedMemory.memoryId ? storedMemory : item,
+              )
+            : [storedMemory, ...state.coachMemories];
+          return {
+            coachMemories: nextMemories,
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+        return cloneDeep(storedMemory);
+      },
+
+      removeCoachMemory: (memoryId) => {
+        if (!memoryId.trim()) return;
+        commitPersisted((state) => {
+          const exists = state.coachMemories.some(
+            (item) => item.memoryId === memoryId,
+          );
+          if (!exists) return null;
+          return {
+            coachMemories: state.coachMemories.filter(
+              (item) => item.memoryId !== memoryId,
+            ),
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      togglePinCoachMemory: (memoryId) => {
+        if (!memoryId.trim()) return;
+        const nowIso = new Date().toISOString();
+        commitPersisted((state) => {
+          const target = state.coachMemories.find(
+            (item) => item.memoryId === memoryId,
+          );
+          if (!target) return null;
+          return {
+            coachMemories: state.coachMemories.map((item) =>
+              item.memoryId === memoryId
+                ? { ...item, pinned: !item.pinned, updatedAt: nowIso }
+                : item,
+            ),
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
+      setChatSessionSummary: (summary) => {
+        if (summary === null) {
+          commitPersisted((state) => ({
+            chatSessionSummary: null,
+            syncMeta: markProfileDirty(state.syncMeta),
+          }));
+          return null;
+        }
+        const parsed = ChatSessionSummarySchema.safeParse(summary);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'chat_session_summary')
+            .length > 0
+        ) {
+          return null;
+        }
+        const storedSummary = cloneDeep(parsed.data);
+        commitPersisted((state) => ({
+          chatSessionSummary: storedSummary,
+          syncMeta: markProfileDirty(state.syncMeta),
+        }));
+        return cloneDeep(storedSummary);
       },
 
       saveDynamicWorkoutLog: (input) => {

@@ -5,14 +5,19 @@ import {
   A2UI_MAX_DEPTH,
   A2UI_MAX_NODES,
   A2UI_SURFACE_IDS,
+  AiActivityStepSchema,
   ChatMessageSchema,
   DailyMealTimelineSchema,
   DailyWorkoutPlanSchema,
   IsoDateSchema,
   assertNoSecretKeysInPayload,
   findPrototypePollutionPaths,
+  type AiActivityStep,
+  type AiActivityStepKind,
   type ChatMessage,
   type ChatProposal,
+  type ChatSessionSummary,
+  type CoachMemoryItem,
   type DailyMealTimeline,
   type DailyWorkoutPlan,
 } from '@liftlog/sync-protocol';
@@ -26,6 +31,14 @@ import {
   writeHubChatAiOutputJsonSchemaFile,
   type HubChatAiOutput,
 } from './chat-output-json-schema';
+import {
+  COMPACTION_PRESERVE_RECENT_COUNT,
+  applyMemoryUpdatesToDb,
+  evaluateCompactionNeed,
+  getUncompressedMessages,
+  runChatCompaction,
+  type ChatCompactionResult,
+} from './compaction';
 import { SchemaValidationError } from './pipeline';
 import {
   buildProviderInvocation,
@@ -50,9 +63,71 @@ import {
 
 const MAX_RETRY_ERROR_LENGTH = 350;
 const MAX_AGY_ERROR_DETAIL_LENGTH = 400;
-const MAX_CHAT_HISTORY_TURNS = 12;
+const MAX_CHAT_HISTORY_TURNS = 16;
+const MAX_ACTIVITY_STEPS = 24;
+const MAX_ACTIVITY_DETAIL_LENGTH = 240;
 
 export type TodayPlanScope = 'workout' | 'meal' | 'both';
+
+export interface ActiveChatActivitySnapshot {
+  runId: string;
+  userMessageId: string | null;
+  status: 'running' | 'done' | 'error';
+  startedAt: string;
+  finishedAt: string | null;
+  steps: AiActivityStep[];
+}
+
+export interface RecentDietDaySummary {
+  dateISO: string;
+  source: 'timeline' | 'diet_log';
+  targetCalories: number | null;
+  actualCalories: number;
+  targetCarbsG: number | null;
+  actualCarbsG: number;
+  targetProteinG: number | null;
+  actualProteinG: number;
+  targetFatG: number | null;
+  actualFatG: number;
+  caloriesAdherencePct: number | null;
+  proteinAdherencePct: number | null;
+  completedSlots: number;
+  skippedSlots: number;
+  adjustedSlots: number;
+  manualAdjustCount: number;
+  aiAdjustCount: number;
+}
+
+export interface RecentDietHistoryContext {
+  windowDays: number;
+  referenceDateISO: string;
+  loggedDayCount: number;
+  averageCaloriesAdherencePct: number | null;
+  averageProteinAdherencePct: number | null;
+  dailySummaries: RecentDietDaySummary[];
+  slotPatterns: {
+    completed: number;
+    skipped: number;
+    adjusted: number;
+    manual: number;
+    ai: number;
+  };
+  frequentFoods: Array<{ name: string; count: number }>;
+  frequentlySkippedOrAdjustedSlots: Array<{
+    slotLabel: string;
+    skippedCount: number;
+    adjustedCount: number;
+  }>;
+  weightTrend: {
+    measurementCount: number;
+    startDateISO: string | null;
+    startWeightKg: number | null;
+    latestDateISO: string | null;
+    latestWeightKg: number | null;
+    deltaKg: number | null;
+    summary: string;
+  };
+}
 
 class ChatAgyEnvelopeError extends Error {
   constructor(message: string) {
@@ -367,10 +442,332 @@ function filterRecent14dByDateIso(
   });
 }
 
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function computePct(actual: number, target: number | null): number | null {
+  if (target === null || target <= 0) return null;
+  return Math.round((actual / target) * 100);
+}
+
+/**
+ * Aggregates recent 14-day meal history from both v3 `daily_meal_timeline`
+ * snapshots and legacy `diet_log` snapshots alongside 14-day weight trend.
+ */
+export function buildRecentDietHistoryContext(
+  db: HubDatabase,
+  todayISO: string,
+  days: number = 14,
+): RecentDietHistoryContext {
+  const windowDays = Math.max(1, Math.min(Math.floor(days), 30));
+  const refDays = parseIsoDateToUtcDays(todayISO);
+  const inWindow = (dateISO: string): boolean => {
+    if (refDays === null) return true;
+    const d = parseIsoDateToUtcDays(dateISO);
+    if (d === null) return false;
+    const age = refDays - d;
+    return age >= 0 && age <= windowDays - 1;
+  };
+
+  const timelineSnapshots = db.listDailyMealTimelines(60);
+  const overview = db.getOverviewSnapshot({ recentLimit: 60 });
+
+  const dailyByDate = new Map<string, RecentDietDaySummary>();
+  const foodCounts = new Map<string, number>();
+  const slotIssues = new Map<
+    string,
+    { slotLabel: string; skippedCount: number; adjustedCount: number }
+  >();
+  const slotPatterns = {
+    completed: 0,
+    skipped: 0,
+    adjusted: 0,
+    manual: 0,
+    ai: 0,
+  };
+
+  const bumpFood = (rawName: string): void => {
+    const clean = sanitizeForbiddenPunctuation(redactSecrets(rawName)).trim();
+    if (!clean) return;
+    foodCounts.set(clean, (foodCounts.get(clean) ?? 0) + 1);
+  };
+
+  const bumpSlotIssue = (
+    slotKey: string,
+    kind: 'skipped' | 'adjusted',
+  ): void => {
+    const cleanKey = sanitizeForbiddenPunctuation(redactSecrets(slotKey)).trim();
+    if (!cleanKey) return;
+    const existing = slotIssues.get(cleanKey) ?? {
+      slotLabel: cleanKey,
+      skippedCount: 0,
+      adjustedCount: 0,
+    };
+    if (kind === 'skipped') existing.skippedCount += 1;
+    else existing.adjustedCount += 1;
+    slotIssues.set(cleanKey, existing);
+  };
+
+  // 1. v3 daily_meal_timeline snapshots (primary source)
+  for (const rawTimeline of timelineSnapshots) {
+    const parsed = DailyMealTimelineSchema.safeParse(rawTimeline);
+    if (!parsed.success) continue;
+    const tl = parsed.data;
+    if (!inWindow(tl.dateISO)) continue;
+
+    let actualCalories = 0;
+    let actualCarbsG = 0;
+    let actualProteinG = 0;
+    let actualFatG = 0;
+    let completedSlots = 0;
+    let skippedSlots = 0;
+    let adjustedSlots = 0;
+    let manualAdjustCount = 0;
+    let aiAdjustCount = 0;
+
+    for (const slot of tl.slots) {
+      if (slot.status === 'completed') {
+        completedSlots += 1;
+      } else if (slot.status === 'skipped') {
+        skippedSlots += 1;
+        bumpSlotIssue(`${slot.timeHHMM} ${slot.label}`, 'skipped');
+      } else if (slot.status === 'adjusted') {
+        adjustedSlots += 1;
+        bumpSlotIssue(`${slot.timeHHMM} ${slot.label}`, 'adjusted');
+      }
+
+      if (slot.adjustedBy === 'manual') {
+        manualAdjustCount += 1;
+      } else if (slot.adjustedBy === 'ai') {
+        aiAdjustCount += 1;
+      }
+
+      if (slot.status === 'completed' || slot.status === 'adjusted') {
+        for (const item of slot.items) {
+          actualCalories += item.calories;
+          actualCarbsG += item.carbsG;
+          actualProteinG += item.proteinG;
+          actualFatG += item.fatG;
+          bumpFood(item.name);
+        }
+      }
+    }
+
+    const hasLoggedAction =
+      completedSlots > 0 || adjustedSlots > 0 || skippedSlots > 0;
+    if (!hasLoggedAction) {
+      continue;
+    }
+
+    slotPatterns.completed += completedSlots;
+    slotPatterns.skipped += skippedSlots;
+    slotPatterns.adjusted += adjustedSlots;
+    slotPatterns.manual += manualAdjustCount;
+    slotPatterns.ai += aiAdjustCount;
+
+    dailyByDate.set(tl.dateISO, {
+      dateISO: tl.dateISO,
+      source: 'timeline',
+      targetCalories: Math.round(tl.targetCalories),
+      actualCalories: Math.round(actualCalories),
+      targetCarbsG: Math.round(tl.targetCarbsG),
+      actualCarbsG: Math.round(actualCarbsG),
+      targetProteinG: Math.round(tl.targetProteinG),
+      actualProteinG: Math.round(actualProteinG),
+      targetFatG: Math.round(tl.targetFatG),
+      actualFatG: Math.round(actualFatG),
+      caloriesAdherencePct: computePct(actualCalories, tl.targetCalories),
+      proteinAdherencePct: computePct(actualProteinG, tl.targetProteinG),
+      completedSlots,
+      skippedSlots,
+      adjustedSlots,
+      manualAdjustCount,
+      aiAdjustCount,
+    });
+  }
+
+  // 2. Legacy diet_log snapshots (for days without a v3 timeline)
+  for (const rawLog of overview.dietLogs) {
+    const dateISO = typeof rawLog.dateISO === 'string' ? rawLog.dateISO : '';
+    if (!dateISO || !inWindow(dateISO) || dailyByDate.has(dateISO)) continue;
+    const mealsObj =
+      rawLog.meals && typeof rawLog.meals === 'object'
+        ? (rawLog.meals as Record<string, unknown>)
+        : {};
+
+    let actualCalories = 0;
+    let actualCarbsG = 0;
+    let actualProteinG = 0;
+    let actualFatG = 0;
+    let completedSlots = 0;
+    let skippedSlots = 0;
+    let manualAdjustCount = 0;
+
+    for (const [mealKey, mealVal] of Object.entries(mealsObj)) {
+      if (!mealVal || typeof mealVal !== 'object') continue;
+      const mealRec = mealVal as Record<string, unknown>;
+      const done = mealRec.done === true;
+      if (done) {
+        completedSlots += 1;
+        slotPatterns.completed += 1;
+      } else {
+        skippedSlots += 1;
+        slotPatterns.skipped += 1;
+        bumpSlotIssue(mealKey, 'skipped');
+      }
+
+      const custom = mealRec.custom;
+      if (custom && typeof custom === 'object') {
+        const c = custom as Record<string, unknown>;
+        manualAdjustCount += 1;
+        slotPatterns.manual += 1;
+        if (done) {
+          if (typeof c.kcal === 'number' && Number.isFinite(c.kcal)) {
+            actualCalories += c.kcal;
+          }
+          if (typeof c.carbG === 'number' && Number.isFinite(c.carbG)) {
+            actualCarbsG += c.carbG;
+          }
+          if (typeof c.proteinG === 'number' && Number.isFinite(c.proteinG)) {
+            actualProteinG += c.proteinG;
+          }
+          if (typeof c.fatG === 'number' && Number.isFinite(c.fatG)) {
+            actualFatG += c.fatG;
+          }
+          if (typeof c.name === 'string') {
+            bumpFood(c.name);
+          }
+        }
+      }
+    }
+
+    if (completedSlots > 0 || skippedSlots > 0) {
+      dailyByDate.set(dateISO, {
+        dateISO,
+        source: 'diet_log',
+        targetCalories: null,
+        actualCalories: Math.round(actualCalories),
+        targetCarbsG: null,
+        actualCarbsG: Math.round(actualCarbsG),
+        targetProteinG: null,
+        actualProteinG: Math.round(actualProteinG),
+        targetFatG: null,
+        actualFatG: Math.round(actualFatG),
+        caloriesAdherencePct: null,
+        proteinAdherencePct: null,
+        completedSlots,
+        skippedSlots,
+        adjustedSlots: 0,
+        manualAdjustCount,
+        aiAdjustCount: 0,
+      });
+    }
+  }
+
+  const dailySummaries = Array.from(dailyByDate.values()).sort((a, b) =>
+    a.dateISO.localeCompare(b.dateISO),
+  );
+
+  const calAdherences = dailySummaries
+    .map((d) => d.caloriesAdherencePct)
+    .filter((v): v is number => v !== null);
+  const proAdherences = dailySummaries
+    .map((d) => d.proteinAdherencePct)
+    .filter((v): v is number => v !== null);
+
+  const averageCaloriesAdherencePct =
+    calAdherences.length > 0
+      ? Math.round(
+          calAdherences.reduce((sum, v) => sum + v, 0) / calAdherences.length,
+        )
+      : null;
+  const averageProteinAdherencePct =
+    proAdherences.length > 0
+      ? Math.round(
+          proAdherences.reduce((sum, v) => sum + v, 0) / proAdherences.length,
+        )
+      : null;
+
+  const frequentFoods = Array.from(foodCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 10)
+    .map(([name, count]) => ({ name, count }));
+
+  const frequentlySkippedOrAdjustedSlots = Array.from(slotIssues.values())
+    .sort(
+      (a, b) =>
+        b.skippedCount +
+        b.adjustedCount -
+        (a.skippedCount + a.adjustedCount),
+    )
+    .slice(0, 6);
+
+  // 3. Weight trend over the same window
+  const weightPoints: Array<{ dateISO: string; weightKg: number }> = [];
+  for (const checkIn of overview.bodyCheckIns) {
+    const dateISO = typeof checkIn.dateISO === 'string' ? checkIn.dateISO : '';
+    if (!dateISO || !inWindow(dateISO)) continue;
+    const body =
+      checkIn.bodyCheckIn && typeof checkIn.bodyCheckIn === 'object'
+        ? (checkIn.bodyCheckIn as Record<string, unknown>)
+        : null;
+    const weight = body?.weightKg;
+    if (typeof weight === 'number' && Number.isFinite(weight) && weight > 0) {
+      weightPoints.push({ dateISO, weightKg: weight });
+    }
+  }
+  weightPoints.sort((a, b) => a.dateISO.localeCompare(b.dateISO));
+
+  const firstWeight = weightPoints[0] ?? null;
+  const latestWeight = weightPoints[weightPoints.length - 1] ?? null;
+  const deltaKg =
+    firstWeight && latestWeight && weightPoints.length >= 2
+      ? round1(latestWeight.weightKg - firstWeight.weightKg)
+      : null;
+
+  let weightSummary = '최근 14일 체중 기록이 아직 부족해요.';
+  if (firstWeight && latestWeight) {
+    if (deltaKg === null) {
+      weightSummary = `최근 14일 체중 ${latestWeight.weightKg.toFixed(1)}kg (1회 측정)`;
+    } else if (deltaKg > 0) {
+      weightSummary = `${firstWeight.dateISO} ${firstWeight.weightKg.toFixed(1)}kg에서 ${latestWeight.dateISO} ${latestWeight.weightKg.toFixed(1)}kg로 +${deltaKg.toFixed(1)}kg 변화`;
+    } else if (deltaKg < 0) {
+      weightSummary = `${firstWeight.dateISO} ${firstWeight.weightKg.toFixed(1)}kg에서 ${latestWeight.dateISO} ${latestWeight.weightKg.toFixed(1)}kg로 ${deltaKg.toFixed(1)}kg 감소`;
+    } else {
+      weightSummary = `${firstWeight.dateISO}부터 ${latestWeight.dateISO}까지 ${latestWeight.weightKg.toFixed(1)}kg 유지`;
+    }
+  }
+
+  return {
+    windowDays,
+    referenceDateISO: todayISO,
+    loggedDayCount: dailySummaries.length,
+    averageCaloriesAdherencePct,
+    averageProteinAdherencePct,
+    dailySummaries,
+    slotPatterns,
+    frequentFoods,
+    frequentlySkippedOrAdjustedSlots,
+    weightTrend: {
+      measurementCount: weightPoints.length,
+      startDateISO: firstWeight?.dateISO ?? null,
+      startWeightKg: firstWeight?.weightKg ?? null,
+      latestDateISO: latestWeight?.dateISO ?? null,
+      latestWeightKg: latestWeight?.weightKg ?? null,
+      deltaKg,
+      summary: weightSummary,
+    },
+  };
+}
+
 export interface ChatContextBundle {
   referenceDateISO: string;
   generatedAt: string;
+  coachMemories: CoachMemoryItem[];
+  chatSessionSummary: ChatSessionSummary | null;
   recentChatMessages: Array<Record<string, unknown>>;
+  recentDietHistory14d: RecentDietHistoryContext;
   activeCycle: Record<string, unknown> | null;
   profile: Record<string, unknown> | null;
   recentBodyCheckIns14d: Array<Record<string, unknown>>;
@@ -416,10 +813,58 @@ export function buildChatContextBundle(
     },
   );
 
+  const coachMemories = db.listCoachMemories({
+    includeArchived: false,
+    limit: 50,
+  });
+  const chatSessionSummary = db.getChatSessionSummary();
+  const recentDietHistory14d = buildRecentDietHistoryContext(
+    db,
+    referenceDateISO,
+    14,
+  );
+
+  const allParsedMessages: ChatMessage[] = [];
+  for (const rawMsg of db.listChatMessages(200)) {
+    const res = ChatMessageSchema.safeParse(rawMsg);
+    if (res.success) {
+      allParsedMessages.push(res.data);
+    }
+  }
+
+  let activeWindowMessages: ChatMessage[];
+  if (chatSessionSummary) {
+    const uncompressed = getUncompressedMessages(
+      allParsedMessages,
+      chatSessionSummary,
+    );
+    activeWindowMessages =
+      uncompressed.length >= COMPACTION_PRESERVE_RECENT_COUNT
+        ? uncompressed.slice(-MAX_CHAT_HISTORY_TURNS)
+        : allParsedMessages.slice(-COMPACTION_PRESERVE_RECENT_COUNT);
+  } else {
+    activeWindowMessages = allParsedMessages.slice(-MAX_CHAT_HISTORY_TURNS);
+  }
+
   return {
     referenceDateISO,
     generatedAt: nowIso,
-    recentChatMessages: db.listChatMessages(MAX_CHAT_HISTORY_TURNS),
+    coachMemories,
+    chatSessionSummary,
+    recentChatMessages: activeWindowMessages.map(
+      (msg) =>
+        ({
+          messageId: msg.messageId,
+          role: msg.role,
+          text: msg.text,
+          createdAt: msg.createdAt,
+          ...(msg.status ? { status: msg.status } : {}),
+          ...(msg.inReplyToMessageId
+            ? { inReplyToMessageId: msg.inReplyToMessageId }
+            : {}),
+        }) as Record<string, unknown>,
+    ),
+    recentDietHistory14d,
     activeCycle: overview.activeCycle,
     profile: overview.profile,
     recentBodyCheckIns14d,
@@ -441,7 +886,7 @@ export function buildChatContextBundle(
 export function buildChatPrompt(context: ChatContextBundle): string {
   return [
     '당신은 하이브리드 파워빌딩, 식단, 화면 커스터마이징(A2UI)을 함께 지원하는 개인 AI 코치입니다.',
-    '아래 사용자 컨텍스트와 대화 기록을 읽고, 정확히 하나의 JSON 객체 { "replyText": "...", "proposals": [...] } 만 출력하세요.',
+    '아래 사용자 컨텍스트(영구 코치 메모리, 이전 대화 요약, 최근 14일 식단 이력과 체중 추세, 최근 대화 기록)를 읽고, 정확히 하나의 JSON 객체 { "replyText": "...", "proposals": [...], "memoryUpdates": [...] } 만 출력하세요.',
     '핵심 규칙:',
     '1. 마크다운 코드펜스나 앞뒤 설명 없이 순수 JSON 객체만 출력하세요.',
     `2. replyText는 자연스러운 한국어 해요체로 작성하고 최대 ${HUB_CHAT_MAX_REPLY_LENGTH}자 이내로 유지하세요.`,
@@ -455,8 +900,10 @@ export function buildChatPrompt(context: ChatContextBundle): string {
     `   - a2ui_surface: 허용된 18종 컴포넌트(${A2UI_COMPONENT_TYPES.join(', ')})와 허용된 액션(${A2UI_ACTION_TYPES.join(', ')}), 허용된 surfaceId(${A2UI_SURFACE_IDS.join(', ')})만 사용해 최대 깊이 ${A2UI_MAX_DEPTH}, 최대 노드 ${A2UI_MAX_NODES}개로 구성한 화면 패치`,
     '5. 모호한 식단 요청이 오면 diet_profile과 meal_timeline 제안을 함께 구성해 주세요.',
     '6. 특정 부위 통증이나 맞춤 추적 요청이 오면 dynamic_form_schema와 연결된 a2ui_surface 제안을 함께 구성해 주세요.',
-    '7. 최근 14일 관절 통증 위험 신호(NRS 6 이상 또는 2주 지속 NRS 3 이상)가 있으면 고중량이나 중량 증량 제안을 넣지 말고 관절 보호 안내를 포함하세요.',
-    '8. 토큰, 비밀키, 비밀번호, 프로토타입 키(__proto__, constructor, prototype)를 절대 출력하지 마세요.',
+    '7. 최근 14일 식단 이력(recentDietHistory14d)의 준수율, 자주 먹은 음식, 자주 건너뛴 시간대, 체중 추세와 코치 메모리(coachMemories)를 적극 반영해 현실적인 제안을 만드세요.',
+    '8. 대화 중 선호/기피 음식, 식사 습관, 관절 제약, 일정 패턴, 훈련 메모, 목표 맥락 등 장기 기억이 새로 확인되거나 바뀌면 memoryUpdates(최대 5건)에 { op: "upsert" | "remove", memoryId?, category, content } 형식으로 기록하세요.',
+    '9. 최근 14일 관절 통증 위험 신호(NRS 6 이상 또는 2주 지속 NRS 3 이상)가 있으면 고중량이나 중량 증량 제안을 넣지 말고 관절 보호 안내를 포함하세요.',
+    '10. 토큰, 비밀키, 비밀번호, 프로토타입 키(__proto__, constructor, prototype)를 절대 출력하지 마세요.',
     '',
     '컨텍스트 JSON:',
     JSON.stringify(context, null, 2),
@@ -564,6 +1011,7 @@ export class AiChatPipeline {
   private readonly now: () => Date;
 
   private activeAbortController: AbortController | null = null;
+  private activeChatActivity: ActiveChatActivitySnapshot | null = null;
 
   constructor(options: AiChatPipelineOptions) {
     this.db = options.db;
@@ -579,6 +1027,14 @@ export class AiChatPipeline {
     this.activeAbortController?.abort();
   }
 
+  getActiveChatActivity(): ActiveChatActivitySnapshot | null {
+    if (!this.activeChatActivity) return null;
+    return {
+      ...this.activeChatActivity,
+      steps: this.activeChatActivity.steps.map((step) => ({ ...step })),
+    };
+  }
+
   private maskError(rawMessage: string): string {
     const extraSecrets: Array<string | null> = [];
     if (this.credentials) {
@@ -590,6 +1046,164 @@ export class AiChatPipeline {
       }
     }
     return redactSecrets(rawMessage, extraSecrets);
+  }
+
+  private sanitizeActivityText(raw: string, maxLen: number): string {
+    return sanitizeForbiddenPunctuation(
+      this.maskError(raw).replace(/github_pat_/gi, '[REDACTED]'),
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxLen);
+  }
+
+  private startActivitySession(
+    runId: string,
+    userMessageId: string | null,
+    startedAt: string,
+  ): void {
+    this.activeChatActivity = {
+      runId,
+      userMessageId,
+      status: 'running',
+      startedAt,
+      finishedAt: null,
+      steps: [],
+    };
+  }
+
+  private addActivityStep(
+    kind: AiActivityStepKind,
+    label: string,
+    detail?: string,
+  ): string {
+    const stepId = `step_${kind}_${crypto.randomUUID().slice(0, 8)}`;
+    if (
+      !this.activeChatActivity ||
+      this.activeChatActivity.steps.length >= MAX_ACTIVITY_STEPS
+    ) {
+      return stepId;
+    }
+    const cleanLabel =
+      this.sanitizeActivityText(label, 120) || 'AI 작업 단계 진행';
+    const cleanDetail = detail
+      ? this.sanitizeActivityText(detail, MAX_ACTIVITY_DETAIL_LENGTH)
+      : undefined;
+    const step: AiActivityStep = AiActivityStepSchema.parse({
+      stepId,
+      kind,
+      label: cleanLabel,
+      ...(cleanDetail ? { detail: cleanDetail } : {}),
+      status: 'running',
+      startedAt: this.now().toISOString(),
+    });
+    this.activeChatActivity.steps.push(step);
+    return stepId;
+  }
+
+  private finishActivityStep(
+    stepId: string,
+    status: 'done' | 'error',
+    detail?: string,
+  ): void {
+    if (!this.activeChatActivity) return;
+    const target = this.activeChatActivity.steps.find(
+      (s) => s.stepId === stepId,
+    );
+    if (!target) return;
+    const finishedAt = this.now().toISOString();
+    const startedMs = Date.parse(target.startedAt);
+    const finishedMs = Date.parse(finishedAt);
+    const durationMs =
+      Number.isFinite(startedMs) && Number.isFinite(finishedMs)
+        ? Math.max(0, finishedMs - startedMs)
+        : 0;
+    const cleanDetail = detail
+      ? this.sanitizeActivityText(detail, MAX_ACTIVITY_DETAIL_LENGTH)
+      : target.detail;
+    target.status = status;
+    target.finishedAt = finishedAt;
+    target.durationMs = Math.min(3_600_000, durationMs);
+    if (cleanDetail) {
+      target.detail = cleanDetail;
+    }
+  }
+
+  private finishActivitySession(status: 'done' | 'error'): AiActivityStep[] {
+    if (!this.activeChatActivity) return [];
+    const finishedAt = this.now().toISOString();
+    for (const step of this.activeChatActivity.steps) {
+      if (step.status === 'running') {
+        this.finishActivityStep(step.stepId, status);
+      }
+    }
+    this.activeChatActivity.status = status;
+    this.activeChatActivity.finishedAt = finishedAt;
+    return this.activeChatActivity.steps.map((step) => ({ ...step }));
+  }
+
+  private handleCliStreamLine(line: string, source: 'stdout' | 'stderr'): void {
+    if (!this.activeChatActivity) return;
+    if (this.activeChatActivity.steps.length >= MAX_ACTIVITY_STEPS - 4) return;
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        const rawType = typeof parsed.type === 'string' ? parsed.type : '';
+        if (rawType === 'thinking' || rawType === 'reasoning') {
+          const text =
+            typeof parsed.text === 'string'
+              ? parsed.text
+              : typeof parsed.content === 'string'
+                ? parsed.content
+                : '';
+          if (text.trim()) {
+            const stepId = this.addActivityStep(
+              'thinking',
+              'AI 추론 진행',
+              text,
+            );
+            this.finishActivityStep(stepId, 'done', text);
+          }
+          return;
+        }
+        if (rawType === 'tool_call' || rawType === 'tool_use') {
+          const toolName =
+            typeof parsed.name === 'string'
+              ? parsed.name
+              : typeof parsed.tool === 'string'
+                ? parsed.tool
+                : '도구';
+          const detail =
+            typeof parsed.summary === 'string'
+              ? parsed.summary
+              : `${toolName} 호출`;
+          const stepId = this.addActivityStep(
+            'tool_call',
+            `도구 실행 (${this.sanitizeActivityText(toolName, 40)})`,
+            detail,
+          );
+          this.finishActivityStep(stepId, 'done', detail);
+          return;
+        }
+      } catch {
+        // Non-JSON line
+      }
+    }
+
+    if (source === 'stderr' && trimmed.length >= 4) {
+      const clean = this.sanitizeActivityText(trimmed, 180);
+      if (clean) {
+        const runningThinking = [...this.activeChatActivity.steps]
+          .reverse()
+          .find((s) => s.kind === 'thinking' && s.status === 'running');
+        if (runningThinking) {
+          runningThinking.detail = clean;
+        }
+      }
+    }
   }
 
   private formatRetryErrorMessage(rawMessage: string): string {
@@ -631,6 +1245,7 @@ export class AiChatPipeline {
     basePrompt: string;
     runController: AbortController;
     requiredProposalKinds?: readonly ChatProposal['kind'][];
+    trackActivity?: boolean;
   }): Promise<{
     output: HubChatAiOutput | null;
     attempts: number;
@@ -641,6 +1256,15 @@ export class AiChatPipeline {
     let lastError = 'Unknown AI chat pipeline error';
     let lastValidationErrors: readonly string[] = [];
     let attempts = 0;
+
+    const providerLabel =
+      config.provider === 'agy'
+        ? 'Antigravity AI'
+        : config.provider === 'gemini'
+          ? 'Gemini AI'
+          : config.provider === 'codex'
+            ? 'Codex AI'
+            : '개인 CLI AI';
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       if (params.runController.signal.aborted) {
@@ -661,6 +1285,15 @@ export class AiChatPipeline {
 
       let invocation: CliInvocation | null = null;
       let chatSchemaCleanup: (() => void) | null = null;
+      const thinkingStepId = params.trackActivity
+        ? this.addActivityStep(
+            'thinking',
+            attempt === 1
+              ? `${providerLabel} 추론 중`
+              : `${providerLabel} 재시도 추론 중`,
+            config.model ? `모델 ${config.model}` : '기본 모델로 응답 구성 중',
+          )
+        : null;
 
       try {
         try {
@@ -687,6 +1320,9 @@ export class AiChatPipeline {
               ? error.message
               : 'Failed to resolve AI CLI provider';
           lastValidationErrors = [];
+          if (thinkingStepId) {
+            this.finishActivityStep(thinkingStepId, 'error', lastError);
+          }
           break;
         }
 
@@ -703,6 +1339,18 @@ export class AiChatPipeline {
           cliResult = await this.cliRunner(invocation, {
             ...this.cliOptions,
             signal: mergedSignal,
+            onStdoutLine: (line) => {
+              this.cliOptions?.onStdoutLine?.(line);
+              if (params.trackActivity) {
+                this.handleCliStreamLine(line, 'stdout');
+              }
+            },
+            onStderrLine: (line) => {
+              this.cliOptions?.onStderrLine?.(line);
+              if (params.trackActivity) {
+                this.handleCliStreamLine(line, 'stderr');
+              }
+            },
           });
         } catch (error) {
           lastError =
@@ -710,16 +1358,25 @@ export class AiChatPipeline {
               ? error.message
               : 'Failed to spawn AI CLI process';
           lastValidationErrors = [];
+          if (thinkingStepId) {
+            this.finishActivityStep(thinkingStepId, 'error', lastError);
+          }
           continue;
         }
 
         if (cliResult.aborted || params.runController.signal.aborted) {
           lastError = 'AI CLI aborted due to hub shutdown';
+          if (thinkingStepId) {
+            this.finishActivityStep(thinkingStepId, 'error', lastError);
+          }
           break;
         }
 
         if (cliResult.timedOut) {
           lastError = `AI CLI timed out after ${cliResult.durationMs}ms`;
+          if (thinkingStepId) {
+            this.finishActivityStep(thinkingStepId, 'error', lastError);
+          }
           break;
         }
 
@@ -730,14 +1387,35 @@ export class AiChatPipeline {
           );
           lastError = `AI CLI exited with code ${cliResult.exitCode}${stderrSnippet ? `: ${stderrSnippet}` : ''}`;
           lastValidationErrors = [];
+          if (thinkingStepId) {
+            this.finishActivityStep(thinkingStepId, 'error', lastError);
+          }
           continue;
         }
 
+        if (thinkingStepId) {
+          this.finishActivityStep(
+            thinkingStepId,
+            'done',
+            `응답 수신 완료 (${Math.max(1, Math.round(cliResult.durationMs / 100) / 10)}초)`,
+          );
+        }
+
+        const validationStepId = params.trackActivity
+          ? this.addActivityStep('validation', '스키마 및 안전 검증')
+          : null;
         try {
           validatedOutput = validateAndParseChatOutput(
             cliResult.stdout,
             params.requiredProposalKinds,
           );
+          if (validationStepId) {
+            this.finishActivityStep(
+              validationStepId,
+              'done',
+              `제안 카드 ${validatedOutput.proposals.length}건 검증 완료`,
+            );
+          }
           break;
         } catch (error) {
           lastError =
@@ -748,6 +1426,13 @@ export class AiChatPipeline {
             error instanceof SchemaValidationError
               ? error.validationErrors
               : [];
+          if (validationStepId) {
+            const safeStepError =
+              error instanceof Error && error.name === 'SecretPayloadError'
+                ? '민감 정보 포함 응답을 차단하고 재시도해요'
+                : lastError;
+            this.finishActivityStep(validationStepId, 'error', safeStepError);
+          }
         }
       } finally {
         invocation?.cleanup?.();
@@ -792,6 +1477,12 @@ export class AiChatPipeline {
     const sanitized = deepSanitizeStrings({
       replyText: gatedReplyText,
       proposals: gatedProposals,
+      ...(output.memoryUpdates && output.memoryUpdates.length > 0
+        ? { memoryUpdates: output.memoryUpdates }
+        : {}),
+      ...(output.sessionSummaryUpdate
+        ? { sessionSummaryUpdate: output.sessionSummaryUpdate }
+        : {}),
     });
     assertNoSecretKeysInPayload(sanitized, 'chat_ai_output_final');
     const finalOutput = HubChatAiOutputSchema.parse(sanitized);
@@ -837,6 +1528,97 @@ export class AiChatPipeline {
       this.db.getHubDeviceId(),
       nowIso,
     );
+  }
+
+  async compactConversation(options?: {
+    force?: boolean;
+    signal?: AbortSignal;
+  }): Promise<ChatCompactionResult> {
+    const compactController = new AbortController();
+    const prevController = this.activeAbortController;
+    const isStandaloneRun = prevController === null;
+    if (isStandaloneRun) {
+      this.activeAbortController = compactController;
+    }
+
+    const onExternalAbort = (): void => {
+      compactController.abort();
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        compactController.abort();
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+
+    try {
+      return await runChatCompaction({
+        db: this.db,
+        relayBridge: this.relayBridge,
+        cliRunner: this.cliRunner,
+        cliOptions: this.cliOptions,
+        pathOptions: this.pathOptions,
+        force: options?.force ?? false,
+        now: this.now,
+        signal: compactController.signal,
+      });
+    } finally {
+      options?.signal?.removeEventListener('abort', onExternalAbort);
+      if (isStandaloneRun && this.activeAbortController === compactController) {
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  private maybeRunAutoCompaction(
+    runController: AbortController,
+    trackActivity: boolean,
+  ): Promise<ChatCompactionResult | null> {
+    const rawMsgs = this.db.listChatMessages(500);
+    const parsedMsgs: ChatMessage[] = [];
+    for (const raw of rawMsgs) {
+      const res = ChatMessageSchema.safeParse(raw);
+      if (res.success) parsedMsgs.push(res.data);
+    }
+    const existingSummary = this.db.getChatSessionSummary();
+    const need = evaluateCompactionNeed(parsedMsgs, existingSummary, {
+      force: false,
+    });
+    if (!need.shouldCompact) {
+      return Promise.resolve(null);
+    }
+
+    const stepId = trackActivity
+      ? this.addActivityStep(
+          'compaction',
+          '대화 컨텍스트 자동 컴팩션',
+          `미압축 ${need.uncompressedCount}건 중 ${need.messagesToCompact.length}건 요약 및 메모리 추출`,
+        )
+      : null;
+
+    return this.compactConversation({
+      force: false,
+      signal: runController.signal,
+    })
+      .then((res) => {
+        if (stepId) {
+          this.finishActivityStep(
+            stepId,
+            'done',
+            `이전 대화 ${res.compactedMessageCount}건 정리 완료 (최근 ${res.preservedMessageCount}건 유지)`,
+          );
+        }
+        return res;
+      })
+      .catch(() => {
+        if (stepId) {
+          this.finishActivityStep(stepId, 'error', '자동 컴팩션 건너뜀');
+        }
+        return null;
+      });
   }
 
   /**
@@ -906,9 +1688,17 @@ export class AiChatPipeline {
 
     const runController = new AbortController();
     this.activeAbortController = runController;
+    this.startActivitySession(runId, userMessageId, startedAt);
     let attempts = 0;
 
     try {
+      // Auto-compact before prompt construction if uncompressed backlog exceeds threshold
+      await this.maybeRunAutoCompaction(runController, true);
+
+      const contextStepId = this.addActivityStep(
+        'context',
+        '최근 14일 식단 이력 및 체중 추세 조회',
+      );
       const context = buildChatContextBundle(
         this.db,
         referenceDateISO,
@@ -918,15 +1708,32 @@ export class AiChatPipeline {
           contextHint: options?.contextHint,
         },
       );
+      this.finishActivityStep(
+        contextStepId,
+        'done',
+        `식단 ${context.recentDietHistory14d.loggedDayCount}일치, 코치 메모리 ${context.coachMemories.length}건, 운동 ${context.recentWorkouts.length}건 반영`,
+      );
+
+      const safetyStepId = this.addActivityStep(
+        'safety_gate',
+        '14일 관절 안전 게이트 점검',
+      );
+      const safetyDetail = context.jointPainRisk14d.triggered
+        ? `관절 위험 신호 감지 (${context.jointPainRisk14d.reasons.slice(0, 2).join(', ')})`
+        : '관절 위험 신호 없음';
+      this.finishActivityStep(safetyStepId, 'done', safetyDetail);
+
       const basePrompt = buildChatPrompt(context);
 
       const execResult = await this.executePromptWithRetry({
         basePrompt,
         runController,
+        trackActivity: true,
       });
       attempts = execResult.attempts;
 
       if (!execResult.output) {
+        this.finishActivitySession('error');
         const { run: failedRun, maskedError } = this.safeFailRun(
           runId,
           initialRun,
@@ -962,6 +1769,29 @@ export class AiChatPipeline {
 
       const finishedAt = this.now().toISOString();
       const hubDeviceId = this.db.getHubDeviceId();
+
+      if (finalOutput.memoryUpdates && finalOutput.memoryUpdates.length > 0) {
+        const memStepId = this.addActivityStep(
+          'memory',
+          '코치 메모리 업데이트',
+        );
+        const memRes = applyMemoryUpdatesToDb(
+          this.db,
+          finalOutput.memoryUpdates,
+          finishedAt,
+        );
+        this.finishActivityStep(
+          memStepId,
+          'done',
+          `장기 기억 ${memRes.appliedCount}건 반영`,
+        );
+      }
+
+      const saveStepId = this.addActivityStep('sync', '응답 저장 완료');
+      this.finishActivityStep(saveStepId, 'done', '어시스턴트 응답을 로컬 DB에 저장했어요');
+      const persistedActivitySteps = (
+        this.activeChatActivity?.steps ?? []
+      ).map((step) => ({ ...step }));
       const assistantMessageId = `msg_ai_${crypto.randomUUID()}`;
 
       const assistantMessage: ChatMessage = ChatMessageSchema.parse({
@@ -973,6 +1803,9 @@ export class AiChatPipeline {
         inReplyToMessageId: userMessageId,
         ...(finalOutput.proposals.length > 0
           ? { proposals: finalOutput.proposals }
+          : {}),
+        ...(persistedActivitySteps.length > 0
+          ? { activitySteps: persistedActivitySteps.slice(0, MAX_ACTIVITY_STEPS) }
           : {}),
       });
 
@@ -1003,7 +1836,15 @@ export class AiChatPipeline {
         summary: finalOutput.replyText.slice(0, 140),
       })!;
 
+      const relayStepId = this.addActivityStep('sync', 'Relay 동기화 반영');
       await this.syncRelayIfActive(runController);
+      this.finishActivityStep(relayStepId, 'done', '동기화 완료');
+      this.finishActivitySession('done');
+
+      // Check post-turn compaction threshold (e.g., 16th message just completed)
+      if (!runController.signal.aborted) {
+        await this.maybeRunAutoCompaction(runController, false);
+      }
 
       return {
         ok: true,
@@ -1015,6 +1856,7 @@ export class AiChatPipeline {
         assistantMessage,
       };
     } catch (error) {
+      this.finishActivitySession('error');
       const rawMessage =
         error instanceof Error
           ? error.message
@@ -1024,6 +1866,18 @@ export class AiChatPipeline {
         initialRun,
         rawMessage,
       );
+      if (!runController.signal.aborted) {
+        try {
+          this.markUserMessageStatus(
+            userMessage,
+            'failed',
+            this.now().toISOString(),
+          );
+          await this.syncRelayIfActive(runController);
+        } catch {
+          // Keep failure handling resilient during shutdown or DB errors
+        }
+      }
       return {
         ok: false,
         run: failedRun,
@@ -1117,6 +1971,10 @@ export class AiChatPipeline {
       const finalOutput = gated.output;
       const finishedAt = this.now().toISOString();
       const hubDeviceId = this.db.getHubDeviceId();
+
+      if (finalOutput.memoryUpdates && finalOutput.memoryUpdates.length > 0) {
+        applyMemoryUpdatesToDb(this.db, finalOutput.memoryUpdates, finishedAt);
+      }
 
       let savedWorkoutPlan: DailyWorkoutPlan | undefined;
       let savedMealTimeline: DailyMealTimeline | undefined;

@@ -1,7 +1,10 @@
 import type {
   A2UISurface,
+  AiActivityStep,
   ChatMessage,
   ChatProposal,
+  ChatSessionSummary,
+  CoachMemoryItem,
   DailyMealTimeline,
   DailyWorkoutPlan,
   DietProfile,
@@ -34,12 +37,26 @@ export interface HubProviderAvailability {
   isDefault: boolean;
 }
 
+export type HubMorningAutoScope = 'meal' | 'workout' | 'both';
+
 export interface HubAiConfig {
   provider: HubAiProvider;
   model: string | null;
   customCommand: string[] | null;
   autoAiEnabled: boolean;
   debounceMs: number;
+  morningAutoEnabled?: boolean;
+  morningTimeHHMM?: string;
+  morningScope?: HubMorningAutoScope;
+}
+
+export interface HubActiveChatActivity {
+  runId: string;
+  userMessageId: string | null;
+  status: 'running' | 'done' | 'error';
+  startedAt: string;
+  finishedAt: string | null;
+  steps: AiActivityStep[];
 }
 
 export interface HubAiRunRecord {
@@ -66,9 +83,11 @@ export interface HubStatusResponse {
   lastPulledSeq: number;
   hubDeviceId: string;
   aiConfig: HubAiConfig;
+  lastMorningAutoDateISO?: string | null;
   availableProviders: HubProviderAvailability[];
   activeAiRun: HubAiRunRecord | null;
   lastAiRun: HubAiRunRecord | null;
+  activeChatActivity?: HubActiveChatActivity | null;
   pendingOutboundCount: number;
   totalSyncEvents?: number;
 }
@@ -108,7 +127,24 @@ export interface HubDeviceRevokeResponse {
 
 export interface HubAiConfigResponse {
   config: HubAiConfig;
+  lastMorningAutoDateISO?: string | null;
   availableProviders: HubProviderAvailability[];
+}
+
+export interface HubChatActivityResponse {
+  activity: HubActiveChatActivity | null;
+}
+
+export interface HubChatCompactResponse {
+  accepted?: boolean;
+  ok?: boolean;
+  status?: 'queued';
+  compacted?: boolean;
+  usedFallback?: boolean;
+  compactedMessageCount?: number;
+  preservedMessageCount?: number;
+  appliedMemoryUpdates?: number;
+  summary?: ChatSessionSummary | null;
 }
 
 export interface HubAiRunsResponse {
@@ -171,6 +207,10 @@ export interface HubV3StateResponse {
   a2uiSurfaces: Record<string, A2UISurface>;
   dynamicFormSchemas: Record<string, DynamicFormSchemaDef>;
   recentDynamicRecords: DynamicRecord[];
+  coachMemories?: CoachMemoryItem[];
+  archivedCoachMemories?: CoachMemoryItem[];
+  deletedCoachMemories?: Array<{ memoryId: string; deletedAt: string }>;
+  chatSessionSummary?: ChatSessionSummary | null;
   lastPulledSeq: number;
 }
 
@@ -506,6 +546,33 @@ export function createHubLocalClient(
       );
     },
 
+    async getChatActivity(baseUrl: string): Promise<HubChatActivityResponse> {
+      return fetchHubJson<HubChatActivityResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/chat/activity`,
+        { method: 'GET' },
+      );
+    },
+
+    async compactChat(
+      baseUrl: string,
+      options?: { force?: boolean; async?: boolean },
+    ): Promise<HubChatCompactResponse> {
+      return fetchHubJson<HubChatCompactResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/chat/compact`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            force: options?.force ?? true,
+            async: options?.async ?? false,
+          }),
+        },
+        options?.async ? DEFAULT_HUB_TIMEOUT_MS : SYNC_HUB_AI_TIMEOUT_MS,
+      );
+    },
+
     async sendChatMessage(
       baseUrl: string,
       params: HubChatSendRequest,
@@ -548,6 +615,40 @@ export function createHubLocalClient(
         fetchImpl,
         `${baseUrl.replace(/\/+$/, '')}/api/v3/state?limit=${Math.max(1, Math.min(limit, 200))}`,
         { method: 'GET' },
+      );
+    },
+
+    async upsertCoachMemory(
+      baseUrl: string,
+      memory: CoachMemoryItem,
+    ): Promise<{ ok: boolean; memory: CoachMemoryItem }> {
+      return fetchHubJson<{ ok: boolean; memory: CoachMemoryItem }>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/memories/upsert`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(memory),
+        },
+      );
+    },
+
+    async deleteCoachMemory(
+      baseUrl: string,
+      memoryId: string,
+      updatedAt?: string,
+    ): Promise<{ ok: boolean; memoryId: string; archivedAt: string }> {
+      return fetchHubJson<{ ok: boolean; memoryId: string; archivedAt: string }>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/memories/delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            memoryId,
+            ...(updatedAt ? { updatedAt } : {}),
+          }),
+        },
       );
     },
   };

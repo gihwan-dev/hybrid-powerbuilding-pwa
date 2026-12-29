@@ -1,12 +1,14 @@
 import type { StoredSyncEvent, SyncEntityType } from '@liftlog/sync-protocol';
 import type { AiRunRecord, HubDatabase } from '../db';
 import type {
+  ActiveChatActivitySnapshot,
   AiChatPipeline,
   AiChatRunResult,
   ChatTurnOptions,
   GenerateTodayPlansResult,
   TodayPlanScope,
 } from './chat-pipeline';
+import type { ChatCompactionResult } from './compaction';
 import type { AiPipeline, AiPipelineRunResult } from './pipeline';
 
 export const AUTO_AI_TRIGGER_ENTITY_TYPES: ReadonlySet<SyncEntityType> =
@@ -55,7 +57,19 @@ interface QueuedTodayPlansTask {
   }>;
 }
 
-type SerializedInteractiveTask = QueuedChatTask | QueuedTodayPlansTask;
+interface QueuedCompactTask {
+  kind: 'compact';
+  force: boolean;
+  waiters: Array<{
+    resolve: (result: ChatCompactionResult) => void;
+    reject: (error: Error) => void;
+  }>;
+}
+
+type SerializedInteractiveTask =
+  | QueuedChatTask
+  | QueuedTodayPlansTask
+  | QueuedCompactTask;
 
 /**
  * Debounced single-concurrency queue for automatic coaching runs, manual runs,
@@ -102,6 +116,10 @@ export class AiRunQueue {
 
   hasChatPipeline(): boolean {
     return this.chatPipeline !== null;
+  }
+
+  getActiveChatActivity(): ActiveChatActivitySnapshot | null {
+    return this.chatPipeline?.getActiveChatActivity() ?? null;
   }
 
   onIncomingEvents(events: readonly StoredSyncEvent[]): void {
@@ -315,8 +333,10 @@ export class AiRunQueue {
   }
 
   enqueueGenerateTodayPlans(
-    dateISO?: string,
-    scope: TodayPlanScope = 'both',
+    paramsOrDateISO?:
+      | string
+      | { dateISO?: string; scope?: TodayPlanScope },
+    scopeArg?: TodayPlanScope,
   ): Promise<GenerateTodayPlansResult> {
     if (this.stopped) {
       return Promise.reject(new Error('AI queue is stopped'));
@@ -324,6 +344,15 @@ export class AiRunQueue {
     if (!this.chatPipeline) {
       return Promise.reject(new Error('Chat AI pipeline is not configured'));
     }
+
+    const dateISO =
+      typeof paramsOrDateISO === 'string'
+        ? paramsOrDateISO
+        : paramsOrDateISO?.dateISO;
+    const scope: TodayPlanScope =
+      typeof paramsOrDateISO === 'object' && paramsOrDateISO !== null
+        ? (paramsOrDateISO.scope ?? scopeArg ?? 'both')
+        : (scopeArg ?? 'both');
 
     return new Promise<GenerateTodayPlansResult>((resolve, reject) => {
       this.interactiveTasks.push({
@@ -343,12 +372,33 @@ export class AiRunQueue {
     return this.enqueueGenerateTodayPlans(dateISO, scope);
   }
 
+  enqueueCompactChat(options?: {
+    force?: boolean;
+  }): Promise<ChatCompactionResult> {
+    if (this.stopped) {
+      return Promise.reject(new Error('AI queue is stopped'));
+    }
+    if (!this.chatPipeline) {
+      return Promise.reject(new Error('Chat AI pipeline is not configured'));
+    }
+
+    return new Promise<ChatCompactionResult>((resolve, reject) => {
+      this.interactiveTasks.push({
+        kind: 'compact',
+        force: options?.force ?? true,
+        waiters: [{ resolve, reject }],
+      });
+      void this.drainNextJob().catch(() => {});
+    });
+  }
+
   private async drainNextJob(): Promise<void> {
     if (this.stopped || this.activePromise !== null) return;
 
     // Prioritize interactive chat and today-plan tasks ahead of background coaching runs
     const readyInteractiveIdx = this.interactiveTasks.findIndex(
-      (task) => task.kind === 'today_plans' || task.ready,
+      (task) =>
+        task.kind === 'today_plans' || task.kind === 'compact' || task.ready,
     );
 
     if (readyInteractiveIdx >= 0) {
@@ -417,6 +467,35 @@ export class AiRunQueue {
         .finally(() => {
           this.activeChatMessageId = null;
           this.activeChatTask = null;
+          this.activePromise = null;
+        });
+
+      this.activePromise = runPromise;
+      try {
+        await runPromise;
+      } catch {
+        // Error already forwarded to waiters
+      }
+      return;
+    }
+
+    if (task.kind === 'compact') {
+      const runPromise = this.chatPipeline
+        .compactConversation({ force: task.force })
+        .then((result) => {
+          for (const waiter of task.waiters) {
+            waiter.resolve(result);
+          }
+          return result;
+        })
+        .catch((error: unknown) => {
+          const err = error instanceof Error ? error : new Error(String(error));
+          for (const waiter of task.waiters) {
+            waiter.reject(err);
+          }
+          throw err;
+        })
+        .finally(() => {
           this.activePromise = null;
         });
 

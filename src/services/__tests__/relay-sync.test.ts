@@ -1978,4 +1978,247 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
     ]);
     expect(SYNC_HUB_AI_TIMEOUT_MS).toBe(185_000);
   });
+
+  it('synchronizes coach_memory and chat_session_summary bidirectionally between client store and Relay', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().resetToLiveCleanState();
+
+    const pushedEvents: SyncEventInput[] = [];
+    const serverEvents: StoredSyncEvent[] = [
+      {
+        serverSeq: 1,
+        eventId: 'evt_srv_mem_1',
+        deviceId: 'hub-primary',
+        entityType: 'coach_memory',
+        entityKey: 'mem_hub_1',
+        payload: {
+          memoryId: 'mem_hub_1',
+          category: 'injury_constraint',
+          content: '오른쪽 어깨 전면 통증 주의, 딥스 대신 케이블 프레스 선호',
+          source: 'ai',
+          pinned: true,
+          updatedAt: '2026-12-29T08:00:00.000Z',
+        },
+        deleted: false,
+        clientUpdatedAt: '2026-12-29T08:00:00.000Z',
+        receivedAt: '2026-12-29T08:00:01.000Z',
+      },
+      {
+        serverSeq: 2,
+        eventId: 'evt_srv_summary_1',
+        deviceId: 'hub-primary',
+        entityType: 'chat_session_summary',
+        entityKey: 'current',
+        payload: {
+          summaryId: 'current',
+          summaryText: '감량 식단 2150kcal와 주 4회 상하체 분할을 유지하고 있어요.',
+          coveredUntilMessageId: 'msg_10',
+          coveredMessageCount: 10,
+          compactedAt: '2026-12-29T08:05:00.000Z',
+          updatedAt: '2026-12-29T08:05:00.000Z',
+          compactionCount: 1,
+        },
+        deleted: false,
+        clientUpdatedAt: '2026-12-29T08:05:00.000Z',
+        receivedAt: '2026-12-29T08:05:01.000Z',
+      },
+    ];
+
+    let nextSeq = 3;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_mem_sync_secret_1234567890',
+            latestSeq: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        const list = serverEvents.filter((e) => e.serverSeq > after);
+        return new Response(
+          JSON.stringify({ events: list, latestSeq: nextSeq - 1, hasMore: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/push') {
+        const body = JSON.parse(String(init?.body)) as {
+          events: SyncEventInput[];
+        };
+        pushedEvents.push(...body.events);
+        const acks = body.events.map((ev) => ({
+          eventId: ev.eventId,
+          serverSeq: nextSeq++,
+          duplicate: false,
+        }));
+        return new Response(
+          JSON.stringify({
+            acceptedCount: acks.length,
+            duplicateCount: 0,
+            latestSeq: nextSeq - 1,
+            events: acks,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      nowMs: () => Date.parse('2026-12-29T09:00:00.000Z'),
+      onUiPatch: () => {},
+    });
+
+    const pairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'AB23CD',
+    });
+    expect(pairRes.ok).toBe(true);
+
+    // Pulled from Hub -> applied to local store
+    expect(store.getState().coachMemories).toHaveLength(1);
+    expect(store.getState().coachMemories[0]?.memoryId).toBe('mem_hub_1');
+    expect(store.getState().chatSessionSummary?.coveredMessageCount).toBe(10);
+
+    // Client creates a new coach_memory and updates summary -> pushed to Relay
+    pushedEvents.length = 0;
+    store.getState().upsertCoachMemory({
+      memoryId: 'mem_client_1',
+      category: 'diet_habit',
+      content: '저녁 식사 후 산책 20분 습관 유지',
+      source: 'user',
+      pinned: false,
+      updatedAt: '2026-12-29T09:00:00.000Z',
+    });
+    store.getState().setChatSessionSummary({
+      summaryId: 'current',
+      summaryText: '감량 식단과 저녁 산책 습관까지 포함해 요약했어요.',
+      coveredUntilMessageId: 'msg_20',
+      coveredMessageCount: 20,
+      compactedAt: '2026-12-29T09:00:00.000Z',
+      updatedAt: '2026-12-29T09:00:00.000Z',
+      compactionCount: 2,
+    });
+
+    const syncRes = await manager.syncNow();
+    expect(syncRes.ok).toBe(true);
+    expect(
+      pushedEvents.some(
+        (ev) =>
+          ev.entityType === 'coach_memory' && ev.entityKey === 'mem_client_1',
+      ),
+    ).toBe(true);
+    expect(
+      pushedEvents.some(
+        (ev) =>
+          ev.entityType === 'chat_session_summary' &&
+          ev.entityKey === 'current',
+      ),
+    ).toBe(true);
+
+    manager.disconnect();
+  });
+
+  it('M-3: clears demo coachMemories and chatSessionSummary before applying real server events', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().loadDemoData();
+    store.getState().upsertCoachMemory({
+      memoryId: 'mem_demo_only',
+      category: 'preference',
+      content: '체험 모드 전용 메모리',
+      source: 'user',
+      pinned: false,
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    });
+    store.getState().setChatSessionSummary({
+      summaryId: 'current',
+      summaryText: '체험 모드 전용 요약',
+      coveredUntilMessageId: 'msg_demo_1',
+      coveredMessageCount: 4,
+      compactedAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-28T00:00:00.000Z',
+      compactionCount: 1,
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_demo_clear_mem_1234567890',
+            latestSeq: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        return new Response(
+          JSON.stringify({
+            events:
+              after === 0
+                ? [
+                    {
+                      serverSeq: 1,
+                      eventId: 'evt_srv_real_f45',
+                      deviceId: 'hub-primary',
+                      entityType: 'f45_session',
+                      entityKey: 'f45_real_1',
+                      payload: {
+                        id: 'f45_real_1',
+                        dateISO: '2026-12-28',
+                        dayKey: 'mon',
+                        classTitle: '실전 하이브리드',
+                        rpe: 7,
+                        lowerBodyImpact: 'low',
+                      },
+                      deleted: false,
+                      clientUpdatedAt: '2026-12-28T09:00:00.000Z',
+                      receivedAt: '2026-12-28T09:00:01.000Z',
+                    },
+                  ]
+                : [],
+            latestSeq: 1,
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      onUiPatch: () => {},
+    });
+
+    const pairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'KL23MN',
+    });
+    expect(pairRes.ok).toBe(true);
+    expect(store.getState().isDemoMode).toBe(false);
+    expect(store.getState().coachMemories).toEqual([]);
+    expect(store.getState().chatSessionSummary).toBeNull();
+
+    manager.disconnect();
+  });
 });

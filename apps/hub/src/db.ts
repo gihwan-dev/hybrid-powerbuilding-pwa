@@ -3,10 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  ChatSessionSummarySchema,
+  CoachMemoryItemSchema,
+  IsoDateSchema,
   SyncEventInputSchema,
+  TIME_HHMM_REGEX,
   assertNoSecretKeysInPayload,
   findSecretIssuesInPayload,
   SecretPayloadError,
+  type ChatSessionSummary,
+  type CoachMemoryItem,
   type StoredSyncEvent,
   type SyncEntityType,
   type SyncEventInput,
@@ -65,12 +71,31 @@ export const DEFAULT_AI_PROVIDER: AiProvider = 'agy';
 export const DEFAULT_DEBOUNCE_MS = 15_000;
 export const DEFAULT_HUB_DEVICE_ID = 'hub-primary';
 
+export const MORNING_AUTO_SCOPES = ['meal', 'workout', 'both'] as const;
+export type MorningAutoScope = (typeof MORNING_AUTO_SCOPES)[number];
+export const MorningAutoScopeSchema = z.enum(MORNING_AUTO_SCOPES);
+
+export const DEFAULT_MORNING_AUTO_ENABLED = true;
+export const DEFAULT_MORNING_TIME_HHMM = '06:30';
+export const DEFAULT_MORNING_SCOPE: MorningAutoScope = 'both';
+
+export function validateMorningTimeHHMM(raw: string): string {
+  const trimmed = raw.trim();
+  if (!TIME_HHMM_REGEX.test(trimmed)) {
+    throw new Error('morningTimeHHMM must match 24-hour HH:MM format (00:00-23:59)');
+  }
+  return trimmed;
+}
+
 export interface HubAiConfig {
   provider: AiProvider;
   model: string | null;
   customCommand: string[] | null;
   autoAiEnabled: boolean;
   debounceMs: number;
+  morningAutoEnabled: boolean;
+  morningTimeHHMM: string;
+  morningScope: MorningAutoScope;
 }
 
 export type AiRunStatus = 'running' | 'succeeded' | 'failed';
@@ -134,6 +159,10 @@ export interface HubV3StateSnapshot {
   a2uiSurfaces: Record<string, Record<string, unknown>>;
   dynamicFormSchemas: Record<string, Record<string, unknown>>;
   recentDynamicRecords: Array<Record<string, unknown>>;
+  coachMemories: CoachMemoryItem[];
+  archivedCoachMemories: CoachMemoryItem[];
+  deletedCoachMemories: Array<{ memoryId: string; deletedAt: string }>;
+  chatSessionSummary: ChatSessionSummary | null;
   lastPulledSeq: number;
 }
 
@@ -396,6 +425,17 @@ export class HubDatabase {
     this.setMeta('last_sync_at', iso);
   }
 
+  getLastMorningAutoDateISO(): string | null {
+    const raw = this.getMeta('last_morning_auto_date')?.trim() ?? '';
+    const parsed = IsoDateSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  }
+
+  setLastMorningAutoDateISO(dateISO: string): void {
+    const valid = IsoDateSchema.parse(dateISO.trim());
+    this.setMeta('last_morning_auto_date', valid);
+  }
+
   getAiConfig(): HubAiConfig {
     const rawProvider = this.getMeta('ai_provider');
     const parsedProvider = AiProviderSchema.safeParse(rawProvider);
@@ -441,12 +481,32 @@ export class HubDatabase {
         ? Math.floor(parsedDebounce)
         : DEFAULT_DEBOUNCE_MS;
 
+    const rawMorningEnabled = this.getMeta('morning_auto_enabled');
+    const morningAutoEnabled =
+      rawMorningEnabled === null
+        ? DEFAULT_MORNING_AUTO_ENABLED
+        : rawMorningEnabled !== 'false';
+
+    const rawMorningTime = this.getMeta('morning_time_hhmm')?.trim() ?? '';
+    const morningTimeHHMM = TIME_HHMM_REGEX.test(rawMorningTime)
+      ? rawMorningTime
+      : DEFAULT_MORNING_TIME_HHMM;
+
+    const rawMorningScope = this.getMeta('morning_scope');
+    const parsedMorningScope = MorningAutoScopeSchema.safeParse(rawMorningScope);
+    const morningScope: MorningAutoScope = parsedMorningScope.success
+      ? parsedMorningScope.data
+      : DEFAULT_MORNING_SCOPE;
+
     return {
       provider,
       model,
       customCommand,
       autoAiEnabled,
       debounceMs,
+      morningAutoEnabled,
+      morningTimeHHMM,
+      morningScope,
     };
   }
 
@@ -476,6 +536,18 @@ export class HubDatabase {
       update.debounceMs !== undefined
         ? Math.max(0, Math.floor(update.debounceMs))
         : current.debounceMs;
+    const nextMorningAutoEnabled =
+      update.morningAutoEnabled !== undefined
+        ? Boolean(update.morningAutoEnabled)
+        : current.morningAutoEnabled;
+    const nextMorningTimeHHMM =
+      update.morningTimeHHMM !== undefined
+        ? validateMorningTimeHHMM(update.morningTimeHHMM)
+        : current.morningTimeHHMM;
+    const nextMorningScope =
+      update.morningScope !== undefined
+        ? MorningAutoScopeSchema.parse(update.morningScope)
+        : current.morningScope;
 
     if (
       nextProvider === 'custom' &&
@@ -501,6 +573,9 @@ export class HubDatabase {
       }
       this.setMeta('auto_ai_enabled', String(nextAutoAiEnabled));
       this.setMeta('debounce_ms', String(nextDebounceMs));
+      this.setMeta('morning_auto_enabled', String(nextMorningAutoEnabled));
+      this.setMeta('morning_time_hhmm', nextMorningTimeHHMM);
+      this.setMeta('morning_scope', nextMorningScope);
     });
 
     return this.getAiConfig();
@@ -1080,8 +1155,84 @@ export class HubDatabase {
       .map((row) => row.payload!);
   }
 
+  listCoachMemories(options?: {
+    includeArchived?: boolean;
+    limit?: number;
+  }): CoachMemoryItem[] {
+    const includeArchived = options?.includeArchived ?? false;
+    const limit = Math.max(1, Math.min(Math.floor(options?.limit ?? 100), 200));
+    const rows = this.listSnapshots('coach_memory', {
+      includeDeleted: false,
+      limit: 300,
+    });
+
+    const parsed: CoachMemoryItem[] = [];
+    for (const row of rows) {
+      if (!row.payload) continue;
+      const result = CoachMemoryItemSchema.safeParse(row.payload);
+      if (!result.success) continue;
+      if (!includeArchived && result.data.archived) continue;
+      parsed.push(result.data);
+    }
+
+    return parsed
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .slice(0, limit);
+  }
+
+  getChatSessionSummary(): ChatSessionSummary | null {
+    const snap = this.getSnapshot('chat_session_summary', 'current');
+    if (!snap || snap.deleted || !snap.payload) return null;
+    const parsed = ChatSessionSummarySchema.safeParse(snap.payload);
+    return parsed.success ? parsed.data : null;
+  }
+
+  listDailyMealTimelines(limit: number = 60): Array<Record<string, unknown>> {
+    return this.listRecentPayloads('daily_meal_timeline', limit);
+  }
+
   getV3StateSnapshot(options?: { recentLimit?: number }): HubV3StateSnapshot {
     const recentLimit = options?.recentLimit ?? 50;
+    const allMemoryRows = this.listSnapshots('coach_memory', {
+      includeDeleted: true,
+      limit: 300,
+    });
+    const activeMemories: CoachMemoryItem[] = [];
+    const archivedMemories: CoachMemoryItem[] = [];
+    const deletedCoachMemories: Array<{ memoryId: string; deletedAt: string }> =
+      [];
+
+    for (const row of allMemoryRows) {
+      if (row.deleted) {
+        deletedCoachMemories.push({
+          memoryId: row.entityKey,
+          deletedAt: row.updatedAt,
+        });
+        continue;
+      }
+      if (!row.payload) continue;
+      const parsed = CoachMemoryItemSchema.safeParse(row.payload);
+      if (!parsed.success) continue;
+      if (parsed.data.archived) {
+        archivedMemories.push(parsed.data);
+      } else {
+        activeMemories.push(parsed.data);
+      }
+    }
+
+    const sortMemories = (a: CoachMemoryItem, b: CoachMemoryItem) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    };
+
+    const coachMemories = activeMemories.sort(sortMemories).slice(0, 100);
+    const archivedCoachMemories = archivedMemories
+      .sort(sortMemories)
+      .slice(0, 100);
+
     return {
       dailyWorkoutPlans: this.mapSnapshotsByKey('daily_workout_plan', 60),
       dailyMealTimelines: this.mapSnapshotsByKey('daily_meal_timeline', 60),
@@ -1089,6 +1240,10 @@ export class HubDatabase {
       a2uiSurfaces: this.mapSnapshotsByKey('a2ui_surface', 50),
       dynamicFormSchemas: this.mapSnapshotsByKey('dynamic_form_schema', 100),
       recentDynamicRecords: this.listRecentDynamicRecords(recentLimit),
+      coachMemories,
+      archivedCoachMemories,
+      deletedCoachMemories: deletedCoachMemories.slice(0, 200),
+      chatSessionSummary: this.getChatSessionSummary(),
       lastPulledSeq: this.getLastPulledSeq(),
     };
   }

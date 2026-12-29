@@ -2,11 +2,17 @@ import {
   normalizePairingCode,
   type SyncEventInput,
 } from '@liftlog/sync-protocol';
-import { getOrCreateDeviceId } from './github-sync-storage';
 
 export const RELAY_SYNC_CONFIG_KEY = 'liftlog-relay-sync-config-v1';
 export const RELAY_SYNC_META_KEY = 'liftlog-relay-sync-meta-v1';
 export const RELAY_PENDING_EVENTS_KEY = 'liftlog-relay-pending-events-v1';
+export const DEVICE_ID_STORAGE_KEY = 'liftlog_device_id_v1';
+
+const DEVICE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{3,31}$/;
+const LEGACY_GITHUB_SYNC_KEY_PREFIXES = [
+  'liftlog_github_sync_config',
+  'liftlog-github-sync-config',
+] as const;
 
 export interface RelaySyncConfig {
   relayUrl: string;
@@ -62,6 +68,82 @@ function resolveStorage(customStorage?: Storage | null): Storage | null {
     return null;
   }
   return null;
+}
+
+function generateRandomDeviceId(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = new Uint8Array(12);
+  if (
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.getRandomValues === 'function'
+  ) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+
+  let suffix = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    const byte = bytes[i] ?? 0;
+    suffix += alphabet[byte % alphabet.length];
+  }
+  return `dev_${suffix}`;
+}
+
+export function getOrCreateDeviceId(customStorage?: Storage | null): string {
+  const storage = resolveStorage(customStorage);
+  if (storage) {
+    try {
+      const existing = storage.getItem(DEVICE_ID_STORAGE_KEY)?.trim();
+      if (existing && DEVICE_ID_PATTERN.test(existing)) {
+        return existing;
+      }
+    } catch {
+      // Fall through to generation
+    }
+  }
+
+  const created = generateRandomDeviceId();
+  if (storage) {
+    try {
+      storage.setItem(DEVICE_ID_STORAGE_KEY, created);
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  return created;
+}
+
+/**
+ * Safely removes legacy GitHub PAT config entries from localStorage without
+ * touching any user workout, diet, or Relay data.
+ */
+export function cleanupLegacyGitHubSyncStorage(
+  customStorage?: Storage | null,
+): void {
+  const storage = resolveStorage(customStorage);
+  if (!storage) return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (
+        key &&
+        LEGACY_GITHUB_SYNC_KEY_PREFIXES.some((prefix) =>
+          key.startsWith(prefix),
+        )
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      storage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage enumeration errors
+  }
 }
 
 export type RelayUrlValidation =

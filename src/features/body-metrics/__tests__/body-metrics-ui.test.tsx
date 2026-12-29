@@ -11,7 +11,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
-import { clearGitHubSyncConfig } from '../../../services/github-sync-storage';
 import { useWorkoutStore } from '../../../store/workout-store';
 
 const FORBIDDEN_BRAND_REGEX = new RegExp(
@@ -40,14 +39,12 @@ describe('Liftlog v3 BodyCheckInSheet and Dashboard body metrics UI', () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date(2026, 11, 29, 10, 0, 0));
-    clearGitHubSyncConfig();
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
   });
 
   afterEach(() => {
     cleanup();
-    clearGitHubSyncConfig();
     useToastStore.getState().dismiss();
     vi.useRealTimers();
     vi.restoreAllMocks();
