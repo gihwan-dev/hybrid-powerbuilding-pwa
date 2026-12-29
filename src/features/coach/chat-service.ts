@@ -61,6 +61,23 @@ const fallbackScopeTimers: Partial<
 > = {};
 const fallbackMessageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+let activeHubRunPollId: string | null = null;
+
+const scopeCancellationGeneration: Record<AiGenerationScope, number> = {
+  workout: 0,
+  meal: 0,
+  chat: 0,
+};
+
+function bumpCancellationGeneration(scope?: AiGenerationScope): void {
+  const scopes: AiGenerationScope[] = scope
+    ? [scope]
+    : ['workout', 'meal', 'chat'];
+  for (const key of scopes) {
+    scopeCancellationGeneration[key] += 1;
+  }
+}
+
 function clearFallbackMessageTimeout(messageId?: string): void {
   if (messageId) {
     const timer = fallbackMessageTimers.get(messageId);
@@ -177,6 +194,7 @@ export function stopHubChatPolling(): void {
 
 export function stopHubRunPolling(): void {
   activeHubRunPollGeneration += 1;
+  activeHubRunPollId = null;
   if (activeHubRunPollTimer !== null) {
     clearInterval(activeHubRunPollTimer);
     activeHubRunPollTimer = null;
@@ -196,6 +214,7 @@ export function stopHubGeneratePolling(scope?: GeneratePollScope): void {
 }
 
 export function stopAllHubPolling(): void {
+  bumpCancellationGeneration();
   stopHubChatPolling();
   stopHubRunPolling();
   stopHubGeneratePolling();
@@ -207,6 +226,7 @@ export function cancelAiGenerationTask(
   scope: AiGenerationScope,
   fallbackMessageId?: string,
 ): void {
+  bumpCancellationGeneration(scope);
   const current = useAiGenerationStore.getState()[scope];
   clearFallbackTimeout(scope);
   if (scope === 'workout' || scope === 'meal') {
@@ -217,6 +237,12 @@ export function cancelAiGenerationTask(
   }
   const msgId = current?.pendingMessageId ?? fallbackMessageId;
   if (msgId) {
+    const aiState = useAiGenerationStore.getState();
+    for (const key of ['workout', 'meal', 'chat'] as const) {
+      if (aiState[key]?.pendingMessageId === msgId && key !== scope) {
+        bumpCancellationGeneration(key);
+      }
+    }
     clearFallbackMessageTimeout(msgId);
     markChatMessageFailed(msgId);
     useAiGenerationStore.getState().finishTasksByMessageId(msgId);
@@ -411,7 +437,11 @@ useWorkoutStore.subscribe((state, prevState) => {
 });
 
 function startHubActiveRunPolling(baseUrl: string, runId: string): void {
+  if (activeHubRunPollTimer !== null && activeHubRunPollId === runId) {
+    return;
+  }
   stopHubRunPolling();
+  activeHubRunPollId = runId;
   const generation = activeHubRunPollGeneration;
   let attempts = 0;
 
@@ -457,11 +487,11 @@ function startHubActiveRunPolling(baseUrl: string, runId: string): void {
   }, AI_POLL_INTERVAL_MS);
 }
 
-export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
-  const status = await hubLocalClient.getStatus(baseUrl);
-  useHubDetectionStore.getState().setCachedStatus(status);
-
-  const run = status.activeAiRun;
+export function ensureHubActiveRunPolling(
+  baseUrl: string,
+  run: HubAiRunRecord | null,
+  prevLastAiRunId: string | null = null,
+): void {
   useAiGenerationStore.getState().syncFromHubActiveRun(run);
 
   if (!run || run.status !== 'running') {
@@ -473,7 +503,6 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
   const effectiveStartedAtMs = Number.isFinite(runStartedAtMs)
     ? runStartedAtMs
     : Date.now();
-  const prevLastAiRunId = status.lastAiRun?.id ?? null;
 
   if (run.trigger.startsWith('today_plans:')) {
     const [, rawScope, rawDate] = run.trigger.split(':');
@@ -513,9 +542,19 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
     if (msgId) {
       startHubReplyPolling(baseUrl, msgId);
     }
-  } else if (activeHubRunPollTimer === null) {
+  } else {
     startHubActiveRunPolling(baseUrl, run.id);
   }
+}
+
+export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
+  const status = await hubLocalClient.getStatus(baseUrl);
+  useHubDetectionStore.getState().setCachedStatus(status);
+  ensureHubActiveRunPolling(
+    baseUrl,
+    status.activeAiRun,
+    status.lastAiRun?.id ?? null,
+  );
 }
 
 export async function syncLocalHubChatAndV3State(
@@ -874,6 +913,13 @@ export async function sendCoachChatMessage(
   const linkedScopes: AiGenerationScope[] = isMealAdjust
     ? ['chat', 'meal']
     : ['chat'];
+  const capturedGenerations: Record<AiGenerationScope, number> = {
+    workout: scopeCancellationGeneration.workout,
+    meal: scopeCancellationGeneration.meal,
+    chat: scopeCancellationGeneration.chat,
+  };
+  const isScopeCancelled = (scope: AiGenerationScope): boolean =>
+    scopeCancellationGeneration[scope] !== capturedGenerations[scope];
 
   if (detected && baseUrl) {
     // Do NOT insert a temporary client ID into Relay-synced store before Hub confirms authoritative messageId
@@ -885,6 +931,13 @@ export async function sendCoachChatMessage(
         async: true,
       });
 
+      if (isScopeCancelled('chat')) {
+        return null;
+      }
+
+      const activeLinkedScopes = linkedScopes.filter(
+        (s) => !isScopeCancelled(s),
+      );
       const serverMsg = response.message;
       const savedServerMsg = serverMsg
         ? store.appendChatMessage(serverMsg)
@@ -892,24 +945,29 @@ export async function sendCoachChatMessage(
 
       if (response.assistantMessage) {
         store.appendChatMessage(response.assistantMessage);
-        for (const s of linkedScopes) {
+        for (const s of activeLinkedScopes) {
           useAiGenerationStore.getState().finishTask(s);
         }
       } else if (savedServerMsg && savedServerMsg.status !== 'failed') {
         useAiGenerationStore
           .getState()
-          .attachPendingMessageId(linkedScopes, savedServerMsg.messageId);
+          .attachPendingMessageId(activeLinkedScopes, savedServerMsg.messageId);
         startHubReplyPolling(baseUrl, savedServerMsg.messageId);
       } else {
-        for (const s of linkedScopes) {
+        for (const s of activeLinkedScopes) {
           useAiGenerationStore.getState().finishTask(s);
         }
       }
 
       return savedServerMsg;
     } catch {
+      if (isScopeCancelled('chat')) {
+        return null;
+      }
       for (const s of linkedScopes) {
-        useAiGenerationStore.getState().finishTask(s);
+        if (!isScopeCancelled(s)) {
+          useAiGenerationStore.getState().finishTask(s);
+        }
       }
       toast.error('로컬 허브에 메시지를 보내지 못했어요');
       return null;
@@ -972,6 +1030,15 @@ export async function requestGenerateTodayPlans(
   const targetScopes: GeneratePollScope[] =
     scope === 'both' ? ['workout', 'meal'] : [scope];
   const startedAtMs = Date.now();
+  const capturedGenerations: Record<GeneratePollScope, number> = {
+    workout: scopeCancellationGeneration.workout,
+    meal: scopeCancellationGeneration.meal,
+  };
+  const getActiveTargets = (): GeneratePollScope[] =>
+    targetScopes.filter(
+      (target) =>
+        scopeCancellationGeneration[target] === capturedGenerations[target],
+    );
 
   // Immediately activate loading state at 0ms before any fetch/network call
   for (const target of targetScopes) {
@@ -1001,8 +1068,13 @@ export async function requestGenerateTodayPlans(
         useAiGenerationStore.getState().finishTask('meal');
       }
 
+      const activeTargets = getActiveTargets();
+      if (activeTargets.length === 0) {
+        return { ok: false, mode: 'failed' };
+      }
+
       const isAsyncAccepted = res.accepted === true || res.status === 'queued';
-      if ((scope === 'workout' || scope === 'both') && !res.workoutPlan) {
+      if (activeTargets.includes('workout') && !res.workoutPlan) {
         if (isAsyncAccepted) {
           startHubGeneratePollingForScope({
             baseUrl,
@@ -1018,7 +1090,7 @@ export async function requestGenerateTodayPlans(
         }
       }
 
-      if ((scope === 'meal' || scope === 'both') && !res.mealTimeline) {
+      if (activeTargets.includes('meal') && !res.mealTimeline) {
         if (isAsyncAccepted) {
           startHubGeneratePollingForScope({
             baseUrl,
@@ -1043,8 +1115,16 @@ export async function requestGenerateTodayPlans(
       );
       return { ok: true, mode: 'local_hub' };
     } catch {
+      if (getActiveTargets().length === 0) {
+        return { ok: false, mode: 'failed' };
+      }
       toast.error('허브 생성 요청에 실패했어요. AI 코치 채팅으로 요청할게요');
     }
+  }
+
+  const remainingTargetsBeforeFallback = getActiveTargets();
+  if (remainingTargetsBeforeFallback.length === 0) {
+    return { ok: false, mode: 'failed' };
   }
 
   const prompt =
@@ -1059,21 +1139,25 @@ export async function requestGenerateTodayPlans(
     dateISO,
     contextHint: `generate_today:${scope}`,
   });
+  const activeTargetsAfterFallback = getActiveTargets();
+  if (activeTargetsAfterFallback.length === 0) {
+    return { ok: false, mode: 'failed' };
+  }
   if (sent) {
     useAiGenerationStore
       .getState()
-      .attachPendingMessageId(targetScopes, sent.messageId);
+      .attachPendingMessageId(activeTargetsAfterFallback, sent.messageId);
 
     const alreadyCompleted = hasChatMessageCompleted(
       useWorkoutStore.getState().chatMessages,
       sent.messageId,
     );
     if (alreadyCompleted) {
-      for (const target of targetScopes) {
+      for (const target of activeTargetsAfterFallback) {
         useAiGenerationStore.getState().finishTask(target);
       }
     } else if (!(detected && baseUrl)) {
-      for (const target of targetScopes) {
+      for (const target of activeTargetsAfterFallback) {
         scheduleFallbackTimeout(target, sent.messageId);
       }
     }
@@ -1082,7 +1166,7 @@ export async function requestGenerateTodayPlans(
     return { ok: true, mode: 'chat_fallback' };
   }
 
-  for (const target of targetScopes) {
+  for (const target of activeTargetsAfterFallback) {
     useAiGenerationStore.getState().finishTask(target);
   }
   return { ok: false, mode: 'failed' };

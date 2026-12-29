@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { OverlayScrollArea, showToast } from '../../components/ui';
-import { useAiGenerationStore } from '../coach/ai-generation-store';
+import { ensureHubActiveRunPolling } from '../coach/chat-service';
 import {
   ALLOWED_HUB_AI_PROVIDERS,
   HubLocalApiError,
@@ -296,9 +296,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
 
         setStatus(statusRes);
         useHubDetectionStore.getState().setCachedStatus(statusRes);
-        useAiGenerationStore
-          .getState()
-          .syncFromHubActiveRun(statusRes.activeAiRun);
+        ensureHubActiveRunPolling(
+          baseUrl,
+          statusRes.activeAiRun,
+          statusRes.lastAiRun?.id ?? null,
+        );
         setProviders(aiCfgRes.availableProviders);
         setAiRuns(runsRes.runs);
 
@@ -373,9 +375,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         .then(([nextStatus, nextRuns]) => {
           if (!mountedRef.current) return;
           setStatus(nextStatus);
-          useAiGenerationStore
-            .getState()
-            .syncFromHubActiveRun(nextStatus.activeAiRun);
+          ensureHubActiveRunPolling(
+            baseUrl,
+            nextStatus.activeAiRun,
+            nextStatus.lastAiRun?.id ?? null,
+          );
           setLiveStatus(
             nextStatus.relayState,
             nextStatus.lastSyncAt,
@@ -557,10 +561,13 @@ export function HubView({ onOpenSettings }: HubViewProps) {
     setIsTriggeringAi(true);
     setAiFeedback(null);
     try {
-      await hubLocalClient.triggerAiRun(baseUrl, {
+      const triggered = await hubLocalClient.triggerAiRun(baseUrl, {
         async: true,
         trigger: 'manual',
       });
+      if (triggered.activeAiRun) {
+        ensureHubActiveRunPolling(baseUrl, triggered.activeAiRun);
+      }
       setAiFeedback({
         tone: 'success',
         text: '개인 AI 코칭 실행을 시작했어요. 완료되면 이력에 자동 반영돼요.',

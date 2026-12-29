@@ -336,7 +336,7 @@ export function TodayView({
         <OverlayScrollArea
           orientation="vertical"
           className="lg:min-h-0 lg:flex-1"
-          contentClassName="flex flex-col gap-4 lg:min-h-full lg:gap-5"
+          contentClassName="flex flex-col gap-4 lg:min-h-full lg:gap-5 xl:h-full"
         >
           <A2UISurfaceSlot
             surfaceId="today_top"
@@ -427,7 +427,7 @@ export function TodayView({
                   {todayWorkoutPlan.exercises.length > 0 ? (
                     <OverlayScrollArea
                       orientation="vertical"
-                      className="xl:min-h-[140px] xl:flex-1"
+                      className="xl:min-h-0 xl:flex-1"
                     >
                       <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
                         {todayWorkoutPlan.exercises.map((ex) => (
@@ -739,7 +739,7 @@ export function TodayView({
 
                 <OverlayScrollArea
                   orientation="vertical"
-                  className="xl:min-h-[140px] xl:flex-1"
+                  className="xl:min-h-0 xl:flex-1"
                   contentClassName="space-y-2.5"
                 >
                   {sortedSlots.map((slot) => {

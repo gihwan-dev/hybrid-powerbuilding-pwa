@@ -56,6 +56,7 @@ export function ChatPanel({
     null,
   );
   const [pendingHubText, setPendingHubText] = useState<string | null>(null);
+  const threadViewportRef = useRef<HTMLDivElement | null>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
   const todayISO = getLocalTodayIso();
 
@@ -100,6 +101,14 @@ export function ChatPanel({
   }, [hubDetected, hubBaseUrl]);
 
   useEffect(() => {
+    const viewport = threadViewportRef.current;
+    if (viewport && typeof viewport.scrollTo === 'function') {
+      viewport.scrollTo({
+        top: viewport.scrollHeight,
+        behavior: 'smooth',
+      });
+      return;
+    }
     if (typeof threadEndRef.current?.scrollIntoView === 'function') {
       threadEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
@@ -232,9 +241,10 @@ export function ChatPanel({
 
       <OverlayScrollArea
         orientation="vertical"
+        viewportRef={threadViewportRef}
         className="min-h-0 flex-1"
         contentClassName={`space-y-4 ${
-          isSidebar ? 'px-5 py-4' : 'px-4 pt-2 pb-44'
+          isSidebar ? 'px-5 py-4' : 'px-4 py-3'
         }`}
       >
         <A2UISurfaceSlot
@@ -369,7 +379,7 @@ export function ChatPanel({
         className={
           isSidebar
             ? 'shrink-0 space-y-2.5 border-t border-[#E5E8EB] bg-white p-4'
-            : 'fixed inset-x-0 bottom-[calc(4.25rem+env(safe-area-inset-bottom,0px))] z-20 mx-auto w-full max-w-md space-y-2 bg-[#F2F4F6]/95 px-4 pt-2 pb-2.5 backdrop-blur-sm'
+            : 'shrink-0 space-y-2 border-t border-[#E5E8EB]/80 bg-[#F2F4F6]/95 px-4 pt-2 pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))] backdrop-blur-sm'
         }
       >
         <OverlayScrollArea

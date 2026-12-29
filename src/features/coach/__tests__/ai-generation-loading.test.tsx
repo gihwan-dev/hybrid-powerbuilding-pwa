@@ -27,6 +27,7 @@ import {
   AI_POLL_INTERVAL_MS,
   AI_POLL_MAX_ATTEMPTS,
   ChatPanel,
+  cancelAiGenerationTask,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
   stopAllHubPolling,
@@ -1064,5 +1065,266 @@ describe('Immediate AI generation loading UI and progress state', () => {
       await Promise.resolve();
     });
     expect(v3Spy).not.toHaveBeenCalled();
+  });
+
+  it('R3-H1: HubView manual AI run continues app-level status polling after tab switch and clears ChatPanel loading on completion', async () => {
+    mockMatchMedia(true);
+    const manualRun = {
+      id: 'run_hub_manual_tabswitch',
+      trigger: 'manual',
+      provider: 'agy' as const,
+      status: 'running' as const,
+      startedAt: '2026-12-29T10:00:00.000Z',
+      finishedAt: null,
+      basedOnSeq: 1,
+      producedPlanRevision: null,
+      producedCoachRevision: null,
+      errorMessage: null,
+      summary: null,
+    };
+
+    let runActive = false;
+    vi.spyOn(hubLocalClient, 'detectLocalHub').mockResolvedValue({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    vi.spyOn(hubLocalClient, 'getStatus').mockImplementation(async () => ({
+      relayUrl: 'https://relay.example.workers.dev',
+      relayConnected: true,
+      relayState: 'connected',
+      relayAuthError: null,
+      lastSyncAt: '2026-12-29T10:00:00.000Z',
+      lastSyncError: null,
+      lastPulledSeq: 1,
+      hubDeviceId: 'hub-1',
+      aiConfig: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+      activeAiRun: runActive ? manualRun : null,
+      lastAiRun: runActive
+        ? null
+        : { ...manualRun, status: 'succeeded', finishedAt: '2026-12-29T10:00:04.000Z' },
+      pendingOutboundCount: 0,
+    }));
+    vi.spyOn(hubLocalClient, 'getAiConfig').mockResolvedValue({
+      config: {
+        provider: 'agy',
+        model: null,
+        customCommand: null,
+        autoAiEnabled: true,
+        debounceMs: 15000,
+      },
+      availableProviders: [],
+    });
+    vi.spyOn(hubLocalClient, 'listAiRuns').mockResolvedValue({ runs: [] });
+    vi.spyOn(hubLocalClient, 'listDevices').mockResolvedValue({ devices: [] });
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+    vi.spyOn(hubLocalClient, 'triggerAiRun').mockImplementation(async () => {
+      runActive = true;
+      return { accepted: true, ok: true, activeAiRun: manualRun };
+    });
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const sidebar = screen.getByRole('complementary', {
+      name: '데스크톱 사이드바',
+    });
+    const nav = within(sidebar).getByRole('navigation', { name: '주요 메뉴' });
+    fireEvent.click(within(nav).getByRole('button', { name: '허브 관리' }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Trigger manual AI coaching run from HubView
+    fireEvent.click(
+      screen.getByRole('button', { name: 'AI 코칭 지금 실행' }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useAiGenerationStore.getState().chat?.active).toBe(true);
+
+    // Immediately switch back to Today tab (unmounts HubView!)
+    fireEvent.click(within(nav).getByRole('button', { name: '오늘 타임라인' }));
+
+    // Hub finishes run -> app-level status poller MUST clear chat loading
+    runActive = false;
+    await act(async () => {
+      vi.advanceTimersByTime(AI_POLL_INTERVAL_MS);
+      await Promise.resolve();
+    });
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+  });
+
+  it('R3-M1 & R3-M2: mobile ChatPanel uses non-fixed flex footer with viewport.scrollTo, and desktop TodayView uses xl:h-full', async () => {
+    // 1. Mobile ChatPanel footer is shrink-0 (not fixed) and auto-scrolls viewport via scrollTo
+    const { container: chatContainer, unmount } = render(
+      <ChatPanel variant="page" />,
+    );
+    const viewport = chatContainer.querySelector(
+      '.overlay-scroll-viewport',
+    ) as HTMLDivElement;
+    expect(viewport).toBeInTheDocument();
+
+    const scrollToSpy = vi.fn();
+    Object.defineProperty(viewport, 'scrollTo', {
+      configurable: true,
+      value: scrollToSpy,
+    });
+    Object.defineProperty(viewport, 'scrollHeight', {
+      configurable: true,
+      value: 920,
+    });
+
+    const inputForm = screen.getByLabelText('AI 코치 메시지 입력').closest('form')!;
+    const footerWrapper = inputForm.parentElement!;
+    expect(footerWrapper.className).toContain('shrink-0');
+    expect(footerWrapper.className).not.toContain('fixed');
+
+    fireEvent.change(screen.getByLabelText('AI 코치 메시지 입력'), {
+      target: { value: '모바일 자동 스크롤 테스트' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '메시지 전송' }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(scrollToSpy).toHaveBeenCalledWith({
+      top: 920,
+      behavior: 'smooth',
+    });
+    unmount();
+
+    // 2. Desktop TodayView outer OverlayScrollArea content carries xl:h-full
+    mockMatchMedia(true);
+    vi.spyOn(hubLocalClient, 'detectLocalHub').mockResolvedValue({
+      detected: false,
+      baseUrl: null,
+    });
+    const { container: appContainer } = render(<App />);
+    const main = appContainer.querySelector('main')!;
+    expect(main.innerHTML).toContain('xl:h-full');
+  });
+
+  it('R3-L1: cancelling while hub POST is in-flight prevents late response from restarting polling or showing toast', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    let resolveGenerate!: (val: {
+      accepted: boolean;
+      status: 'queued';
+      dateISO: string;
+      scope: 'meal';
+    }) => void;
+    vi.spyOn(hubLocalClient, 'generateTodayPlans').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveGenerate = resolve;
+        }),
+    );
+
+    let resolveSendChat!: (val: {
+      accepted: boolean;
+      status: 'pending';
+      message: {
+        messageId: string;
+        role: 'user';
+        text: string;
+        createdAt: string;
+        status: 'pending';
+      };
+    }) => void;
+    vi.spyOn(hubLocalClient, 'sendChatMessage').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSendChat = resolve;
+        }),
+    );
+
+    const v3Spy = vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 1,
+    });
+    const chatPollSpy = vi
+      .spyOn(hubLocalClient, 'getChatMessages')
+      .mockResolvedValue({ messages: [] });
+    const toastSuccessSpy = vi.spyOn(toast, 'success');
+
+    // 1. Start generateTodayPlans, cancel while POST is still in-flight, then resolve POST
+    const genPromise = requestGenerateTodayPlans('meal', SAMPLE_DATE);
+    expect(useAiGenerationStore.getState().meal?.active).toBe(true);
+
+    cancelAiGenerationTask('meal');
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+
+    resolveGenerate({
+      accepted: true,
+      status: 'queued',
+      dateISO: SAMPLE_DATE,
+      scope: 'meal',
+    });
+    const genRes = await genPromise;
+    expect(genRes.ok).toBe(false);
+    expect(useAiGenerationStore.getState().meal).toBeNull();
+    expect(toastSuccessSpy).not.toHaveBeenCalled();
+
+    // 2. Start sendCoachChatMessage, cancel while POST is still in-flight, then resolve POST
+    const chatPromise = sendCoachChatMessage({
+      text: '취소 경합 테스트',
+      dateISO: SAMPLE_DATE,
+    });
+    expect(useAiGenerationStore.getState().chat?.active).toBe(true);
+
+    cancelAiGenerationTask('chat');
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+
+    resolveSendChat({
+      accepted: true,
+      status: 'pending',
+      message: {
+        messageId: 'late_msg_1',
+        role: 'user',
+        text: '취소 경합 테스트',
+        createdAt: '2026-12-29T10:10:00.000Z',
+        status: 'pending',
+      },
+    });
+    const chatRes = await chatPromise;
+    expect(chatRes).toBeNull();
+    expect(useAiGenerationStore.getState().chat).toBeNull();
+
+    // Advance timers -> neither poller should have been restarted
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+      await Promise.resolve();
+    });
+    expect(v3Spy).not.toHaveBeenCalled();
+    expect(chatPollSpy).not.toHaveBeenCalled();
   });
 });
