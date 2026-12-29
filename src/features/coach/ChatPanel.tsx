@@ -275,8 +275,8 @@ function UserMessageItem() {
 
   return (
     <>
-      <MessagePrimitive.Root className="group flex flex-col items-end gap-1">
-        <div className="max-w-[85%] rounded-[20px] rounded-tr-[6px] bg-[#0064FF] px-4 py-3 text-[14px] leading-relaxed text-white">
+      <MessagePrimitive.Root className="group flex min-w-0 flex-col items-end gap-1">
+        <div className="min-w-0 max-w-[85%] rounded-[20px] rounded-tr-[6px] bg-[#0064FF] px-4 py-3 text-[14px] leading-relaxed text-white">
           <MessagePrimitive.Parts
             components={{
               Text: ({ text }) => (
@@ -346,13 +346,13 @@ function AssistantMessageItem() {
 
   return (
     <>
-      <MessagePrimitive.Root className="group flex flex-col items-start gap-2">
+      <MessagePrimitive.Root className="group flex min-w-0 flex-col items-start gap-2">
         {activitySteps.length > 0 ? (
           <CompletedAiActivityTrace steps={activitySteps} />
         ) : null}
 
         <div
-          className={`max-w-[94%] rounded-[20px] rounded-tl-[6px] px-4 py-3.5 ${
+          className={`min-w-0 max-w-[94%] rounded-[20px] rounded-tl-[6px] px-4 py-3.5 ${
             ctx?.isSidebar
               ? 'bg-[#F2F4F6]'
               : 'border border-[#E5E8EB]/80 bg-white'
@@ -681,7 +681,7 @@ export function ChatPanel({
         <ThreadPrimitive.Root
           role="region"
           aria-label="AI 코치 채팅"
-          className={`flex min-h-0 flex-col overflow-hidden ${
+          className={`flex min-h-0 min-w-0 flex-col overflow-hidden ${
             isSidebar ? 'h-full bg-white' : 'h-full bg-[#F2F4F6]'
           } ${className}`}
         >
@@ -689,11 +689,11 @@ export function ChatPanel({
           <header
             className={`shrink-0 space-y-2 ${
               isSidebar
-                ? 'border-b border-[#E5E8EB] px-5 py-3.5'
+                ? 'border-b border-[#E5E8EB] px-4 py-3.5'
                 : 'sticky top-0 z-20 bg-[#F2F4F6]/95 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-2.5 backdrop-blur-sm'
             }`}
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
                 {isSidebar ? (
                   <Sparkles
@@ -807,14 +807,14 @@ export function ChatPanel({
           </header>
 
           {/* Message Viewport with OverlayScrollArea + use-stick-to-bottom */}
-          <div className="relative flex min-h-0 flex-1 flex-col">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             <OverlayScrollArea
               orientation="vertical"
               viewportRef={scrollRef}
               contentRef={contentRef}
               className="min-h-0 flex-1"
               contentClassName={`space-y-4 ${
-                isSidebar ? 'px-5 py-4' : 'px-4 py-3'
+                isSidebar ? 'px-4 py-4' : 'px-4 py-3'
               }`}
             >
               <A2UISurfaceSlot

@@ -220,6 +220,11 @@ describe('DOM layout harness contract (Desktop FullHeightPage & OverlayScrollAre
   });
 
   it('preserves mobile (< 1024px) 4-tab bottom navigation and FullHeightPage shell intact', () => {
+    Object.defineProperty(window, 'innerWidth', {
+      writable: true,
+      configurable: true,
+      value: 375,
+    });
     mockViewportMediaQuery(false);
     const { container } = render(<App />);
 
@@ -228,8 +233,51 @@ describe('DOM layout harness contract (Desktop FullHeightPage & OverlayScrollAre
     expect(within(nav).getByRole('button', { name: '식단' })).toBeInTheDocument();
     expect(within(nav).getByRole('button', { name: 'AI 코치' })).toBeInTheDocument();
     expect(within(nav).getByRole('button', { name: '대시보드' })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('separator', { name: 'AI 코치 사이드바 너비 조절' }),
+    ).not.toBeInTheDocument();
 
     const shell = container.querySelector('[data-layout-shell="full-height-page"]');
     expect(shell).not.toBeNull();
+  });
+
+  it('enforces resizable desktop sidebar harness contract across 1440px and 1024px viewports', () => {
+    window.localStorage.clear();
+    Object.defineProperty(window, 'innerWidth', {
+      writable: true,
+      configurable: true,
+      value: 1440,
+    });
+    mockViewportMediaQuery(true);
+
+    const { container, unmount } = render(<App />);
+    const handle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+    expect(handle).toHaveAttribute('aria-valuemin', '300');
+    expect(handle).toHaveAttribute('aria-valuemax', '680');
+    expect(handle).toHaveAttribute('aria-valuenow', '380');
+
+    container.querySelectorAll('*').forEach((el) => {
+      const className = getElementClassString(el);
+      expect(RAW_OVERFLOW_TOKEN_REGEX.test(className)).toBe(false);
+      expect(TRANSITION_ALL_TOKEN_REGEX.test(className)).toBe(false);
+      expect(BORDER_LEFT_TOKEN_REGEX.test(className)).toBe(false);
+    });
+    unmount();
+
+    Object.defineProperty(window, 'innerWidth', {
+      writable: true,
+      configurable: true,
+      value: 1024,
+    });
+    const compact = render(<App />);
+    const compactHandle = screen.getByRole('separator', {
+      name: 'AI 코치 사이드바 너비 조절',
+    });
+    expect(compactHandle).toHaveAttribute('aria-valuemin', '300');
+    expect(compactHandle).toHaveAttribute('aria-valuemax', '384');
+    expect(compactHandle).toHaveAttribute('aria-valuenow', '380');
+    compact.unmount();
   });
 });

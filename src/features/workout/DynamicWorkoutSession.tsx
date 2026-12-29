@@ -444,7 +444,7 @@ export function DynamicWorkoutSession({
     <div
       role="region"
       aria-label="동적 오늘의 운동 실행"
-      className="fixed inset-0 z-50 flex flex-col bg-[#F2F4F6] text-[#191F28] lg:right-[380px]"
+      className="fixed inset-0 z-50 flex flex-col bg-[#F2F4F6] text-[#191F28] lg:right-[var(--liftlog-chat-sidebar-width,380px)]"
     >
       <header className="sticky top-0 z-30 flex items-center justify-between gap-2 bg-[#F2F4F6]/95 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-3 backdrop-blur-sm">
         <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2">
@@ -787,7 +787,7 @@ export function DynamicWorkoutSession({
 
       <div
         aria-label="운동 하단 액션 바"
-        className="fixed inset-x-0 bottom-0 z-40 bg-gradient-to-t from-[#F2F4F6] via-[#F2F4F6]/95 to-transparent px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] lg:right-[380px]"
+        className="fixed inset-x-0 bottom-0 z-40 bg-gradient-to-t from-[#F2F4F6] via-[#F2F4F6]/95 to-transparent px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] lg:right-[var(--liftlog-chat-sidebar-width,380px)]"
       >
         <div className="mx-auto w-full max-w-lg space-y-2.5">
           {restSecondsLeft > 0 ? (

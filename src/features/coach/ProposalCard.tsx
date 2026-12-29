@@ -482,7 +482,7 @@ export function ProposalCard({
                     <span className="shrink-0 whitespace-nowrap font-semibold text-[#6B7684] tabular-nums">
                       {slot.timeHHMM} {slot.label}
                     </span>
-                    <span className="text-right font-semibold text-[#191F28] tabular-nums">
+                    <span className="min-w-0 break-words text-right font-semibold text-[#191F28] tabular-nums">
                       {itemsText}
                       {slot.status !== 'skipped' && slotKcal > 0
                         ? ` (${slotKcal} kcal)`
