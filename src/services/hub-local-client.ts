@@ -153,6 +153,46 @@ export interface HubAiRunsResponse {
 
 export type HubTodayPlanScope = 'workout' | 'meal' | 'both';
 
+export type LocalHubWritableV3EntityType =
+  | 'daily_workout_plan'
+  | 'daily_meal_timeline'
+  | 'diet_profile'
+  | 'active_cycle'
+  | 'a2ui_surface'
+  | 'dynamic_form_schema'
+  | 'dynamic_record';
+
+export interface HubV3EntityUpsertRequest {
+  entityType: LocalHubWritableV3EntityType;
+  entityKey: string;
+  payload: Record<string, unknown>;
+  clientUpdatedAt?: string;
+}
+
+export interface HubV3EntityUpsertResponse {
+  ok: boolean;
+  ignored?: boolean;
+  reason?: string;
+  entityType: LocalHubWritableV3EntityType;
+  entityKey: string;
+  updatedAt: string;
+}
+
+export interface HubV3EntityDeleteRequest {
+  entityType: LocalHubWritableV3EntityType;
+  entityKey: string;
+  deletedAt?: string;
+}
+
+export interface HubV3EntityDeleteResponse {
+  ok: boolean;
+  ignored?: boolean;
+  reason?: string;
+  entityType: LocalHubWritableV3EntityType;
+  entityKey: string;
+  deletedAt: string;
+}
+
 export interface HubChatMessagesResponse {
   messages: ChatMessage[];
 }
@@ -648,6 +688,36 @@ export function createHubLocalClient(
             memoryId,
             ...(updatedAt ? { updatedAt } : {}),
           }),
+        },
+      );
+    },
+
+    async upsertV3Entity(
+      baseUrl: string,
+      params: HubV3EntityUpsertRequest,
+    ): Promise<HubV3EntityUpsertResponse> {
+      return fetchHubJson<HubV3EntityUpsertResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/entities/upsert`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        },
+      );
+    },
+
+    async deleteV3Entity(
+      baseUrl: string,
+      params: HubV3EntityDeleteRequest,
+    ): Promise<HubV3EntityDeleteResponse> {
+      return fetchHubJson<HubV3EntityDeleteResponse>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/entities/delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
         },
       );
     },

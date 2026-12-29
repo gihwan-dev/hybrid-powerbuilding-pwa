@@ -26,6 +26,8 @@ import { A2UISurfaceSlot } from '../a2ui';
 import {
   CycleConsultView,
   cancelAiGenerationTask,
+  nextMonotonicIsoTimestamp,
+  persistV3EntityToLocalHub,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
   useAiGenerationStore,
@@ -223,6 +225,12 @@ export function TodayView({
     const next = toggleMealSlotCompleted(todayMealTimeline, slot.slotId);
     const saved = upsertDailyMealTimeline(next);
     if (saved) {
+      persistV3EntityToLocalHub(
+        'daily_meal_timeline',
+        saved.dateISO,
+        saved,
+        saved.updatedAt,
+      );
       triggerHapticSuccess();
       const nowDone = slot.status !== 'completed';
       toast.success(
@@ -251,7 +259,7 @@ export function TodayView({
       estimatedMinutes: 40,
       safetyBadges: [],
       generatedBy: 'user',
-      generatedAt: new Date().toISOString(),
+      generatedAt: nextMonotonicIsoTimestamp(todayWorkoutPlan?.generatedAt),
       reason: '사용자가 오늘의 운동을 직접 구성했어요',
       exercises: [
         {
@@ -270,6 +278,12 @@ export function TodayView({
 
     const saved = upsertDailyWorkoutPlan(newPlan);
     if (saved) {
+      persistV3EntityToLocalHub(
+        'daily_workout_plan',
+        saved.dateISO,
+        saved,
+        saved.generatedAt,
+      );
       triggerHapticSuccess();
       toast.success('오늘의 운동을 추가했어요');
       setIsAddWorkoutOpen(false);

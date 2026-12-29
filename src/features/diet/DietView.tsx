@@ -23,6 +23,7 @@ import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import {
   cancelAiGenerationTask,
+  persistV3EntityToLocalHub,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
   useAiGenerationStore,
@@ -108,6 +109,12 @@ export function DietView({
     const next = toggleMealSlotCompleted(timeline, slot.slotId);
     const saved = upsertDailyMealTimeline(next);
     if (saved) {
+      persistV3EntityToLocalHub(
+        'daily_meal_timeline',
+        saved.dateISO,
+        saved,
+        saved.updatedAt,
+      );
       triggerHapticSuccess();
       const nowDone = slot.status !== 'completed';
       toast.success(

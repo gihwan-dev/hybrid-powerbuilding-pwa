@@ -6,3 +6,4 @@ export * from './CoachView';
 export * from './CycleConsultView';
 export * from './ProposalCard';
 export * from './chat-service';
+export * from './proposal-apply';

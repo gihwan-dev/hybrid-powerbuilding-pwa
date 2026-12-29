@@ -17,6 +17,7 @@ import {
 import { useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import {
+  persistV3EntityToLocalHub,
   sendCoachChatMessage,
   useAiGenerationStore,
   useElapsedSeconds,
@@ -236,6 +237,12 @@ export function MealAdjustSheet({
     );
     const saved = upsertDailyMealTimeline(nextTimeline);
     if (saved) {
+      persistV3EntityToLocalHub(
+        'daily_meal_timeline',
+        saved.dateISO,
+        saved,
+        saved.updatedAt,
+      );
       triggerHapticSuccess();
       toast.success(`${slot.timeHHMM} ${slot.label} 끼니를 건너뛰었어요`);
       onClose();
@@ -316,6 +323,12 @@ export function MealAdjustSheet({
       setManualError('식단 시간표를 저장하지 못했어요. 입력 범위를 확인해 주세요');
       return;
     }
+    persistV3EntityToLocalHub(
+      'daily_meal_timeline',
+      saved.dateISO,
+      saved,
+      saved.updatedAt,
+    );
 
     triggerHapticSuccess();
     toast.success(`${cleanTime} ${cleanLabel} 식단을 저장했어요`);

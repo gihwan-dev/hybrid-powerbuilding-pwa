@@ -8,6 +8,7 @@ import { Eye } from 'lucide-react';
 import { useMemo } from 'react';
 import { toast } from 'sonner';
 import { triggerHapticLight } from '../../components/ui';
+import { persistV3EntityToLocalHub } from '../coach/chat-service';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import {
   A2UISurfaceRenderer,
@@ -90,6 +91,14 @@ export function A2UISurfaceSlot({
   const handleSubmitDynamicRecord = (record: DynamicRecord) => {
     const saved = saveDynamicRecord(record);
     if (saved) {
+      const entityKey =
+        saved.recordId ?? `${saved.schemaId}:${saved.dateISO}`;
+      persistV3EntityToLocalHub(
+        'dynamic_record',
+        entityKey,
+        saved,
+        saved.recordedAt,
+      );
       toast.success('커스텀 항목을 저장했어요');
     } else {
       toast.error('입력값을 확인해 주세요');
@@ -109,8 +118,14 @@ export function A2UISurfaceSlot({
   };
 
   const handleRevert = (id: A2UISurfaceId) => {
-    const restored = revertA2uiSurface(id);
+    const restored = revertA2uiSurface(id, { bumpRevision: true });
     if (restored) {
+      persistV3EntityToLocalHub(
+        'a2ui_surface',
+        restored.surfaceId,
+        restored,
+        restored.updatedAt,
+      );
       toast.success('이전 구성으로 되돌렸어요');
     }
   };
