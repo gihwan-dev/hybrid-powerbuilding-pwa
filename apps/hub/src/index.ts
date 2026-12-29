@@ -196,11 +196,20 @@ export {
 } from './server';
 export {
   AiPipeline,
+  SchemaValidationError,
   buildCoachingPrompt,
+  buildRetryPrompt,
   extractJsonFromCliOutput,
   type AiPipelineOptions,
   type AiPipelineRunResult,
 } from './ai/pipeline';
+export {
+  AI_PIPELINE_OUTPUT_JSON_SCHEMA,
+  AI_PIPELINE_OUTPUT_JSON_SCHEMA_STRING,
+  writeAiPipelineOutputJsonSchemaFile,
+  type JsonSchemaObject,
+  type TempJsonSchemaFile,
+} from './ai/output-json-schema';
 export {
   DEFAULT_AI_TIMEOUT_MS,
   DEFAULT_KILL_GRACE_MS,
@@ -211,6 +220,7 @@ export {
   resolveExecutablePath,
   runCliProcess,
   sanitizeChildProcessEnv,
+  type BuildProviderInvocationOptions,
   type CliInvocation,
   type ProviderAvailability,
   type RunCliOptions,

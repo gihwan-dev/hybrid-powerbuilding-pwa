@@ -10,6 +10,7 @@ import {
   type AiProvider,
   type HubAiConfig,
 } from '../db';
+import { writeAiPipelineOutputJsonSchemaFile } from './output-json-schema';
 
 export interface ProviderAvailability {
   id: AiProvider;
@@ -24,6 +25,15 @@ export interface CliInvocation {
   command: string;
   args: string[];
   stdinInput: string | null;
+  cleanup?: () => void;
+}
+
+export interface BuildProviderInvocationOptions {
+  currentPath?: string;
+  homeDir?: string;
+  nodeExecPath?: string;
+  jsonSchemaPath?: string;
+  tempDir?: string;
 }
 
 export interface RunCliOptions {
@@ -199,11 +209,7 @@ export function detectAvailableProviders(options?: {
 export function buildProviderInvocation(
   config: HubAiConfig,
   prompt: string,
-  options?: {
-    currentPath?: string;
-    homeDir?: string;
-    nodeExecPath?: string;
-  },
+  options?: BuildProviderInvocationOptions,
 ): CliInvocation {
   const searchDirs = buildAugmentedPathDirs(options);
   const rawModel = config.model?.trim() || null;
@@ -239,11 +245,21 @@ export function buildProviderInvocation(
   }
 
   if (config.provider === 'agy') {
-    // agy 1.6.4 expects the prompt as the value of --print=<prompt> (not stdin in text mode)
-    // and warns when --mode plan is combined with --disable-slash-commands, so use --sandbox.
+    let schemaPath = options?.jsonSchemaPath;
+    let cleanup: (() => void) | undefined;
+    if (!schemaPath) {
+      const tempSchema = writeAiPipelineOutputJsonSchemaFile(options?.tempDir);
+      schemaPath = tempSchema.filePath;
+      cleanup = tempSchema.cleanup;
+    }
+
+    // agy requires --output-format json (or stream-json) when enforcing --json-schema,
+    // expects the prompt via --print=<prompt> (not stdin), and uses --sandbox.
     const args = [
       '--output-format',
-      'text',
+      'json',
+      '--json-schema',
+      schemaPath,
       '--disable-slash-commands',
       '--sandbox',
     ];
@@ -256,6 +272,7 @@ export function buildProviderInvocation(
       command: resolved,
       args,
       stdinInput: null,
+      ...(cleanup ? { cleanup } : {}),
     };
   }
 

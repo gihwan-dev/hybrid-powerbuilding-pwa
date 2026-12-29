@@ -10,12 +10,37 @@ import type { RelayBridge } from '../relay-bridge';
 import {
   buildProviderInvocation,
   runCliProcess,
+  type BuildProviderInvocationOptions,
   type CliInvocation,
   type RunCliOptions,
   type RunCliResult,
 } from './providers';
 import { applySafetyGate } from './safety-gate';
-import { deepSanitizeStrings, redactSecrets } from './sanitize';
+import {
+  deepSanitizeStrings,
+  redactSecrets,
+  sanitizeForbiddenPunctuation,
+} from './sanitize';
+
+const MAX_RETRY_ERROR_LENGTH = 350;
+const MAX_AGY_ERROR_DETAIL_LENGTH = 400;
+
+export class SchemaValidationError extends Error {
+  readonly validationErrors: readonly string[];
+
+  constructor(validationErrors: readonly string[]) {
+    super(`Schema validation failed: ${validationErrors.join('; ')}`);
+    this.name = 'SchemaValidationError';
+    this.validationErrors = [...validationErrors];
+  }
+}
+
+class AgyEnvelopeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgyEnvelopeError';
+  }
+}
 
 export interface AiPipelineOptions {
   db: HubDatabase;
@@ -26,11 +51,7 @@ export interface AiPipelineOptions {
     options?: RunCliOptions,
   ) => Promise<RunCliResult>;
   cliOptions?: RunCliOptions;
-  pathOptions?: {
-    currentPath?: string;
-    homeDir?: string;
-    nodeExecPath?: string;
-  };
+  pathOptions?: BuildProviderInvocationOptions;
   now?: () => Date;
 }
 
@@ -105,18 +126,78 @@ function collectBalancedJsonObjects(text: string): Array<Record<string, unknown>
   return results;
 }
 
-/**
- * Extracts a JSON object from CLI stdout by inspecting direct JSON, all fenced
- * markdown code blocks, and all balanced `{ ... }` candidates, preferring an
- * object containing both `aiPlan` and `aiCoach`.
- */
-export function extractJsonFromCliOutput(rawStdout: string): unknown {
+function looksLikeAgyEnvelope(obj: Record<string, unknown>): boolean {
+  return (
+    'structured_output' in obj ||
+    (typeof obj.status === 'string' &&
+      ('response' in obj || 'conversation_id' in obj || 'error' in obj))
+  );
+}
+
+function sanitizeEnvelopeText(raw: string, maxLength: number): string {
+  return sanitizeForbiddenPunctuation(redactSecrets(raw))
+    .trim()
+    .slice(0, maxLength);
+}
+
+function unwrapAgyJsonEnvelope(
+  obj: Record<string, unknown>,
+  depth: number,
+): Record<string, unknown> {
+  if (depth > 0) {
+    throw new AgyEnvelopeError(
+      'Nested AI CLI envelope did not contain a coaching JSON payload',
+    );
+  }
+
+  if (typeof obj.status === 'string' && obj.status !== 'SUCCESS') {
+    const sanitizedStatus = sanitizeEnvelopeText(obj.status, 64) || 'UNKNOWN';
+    const rawDetail = typeof obj.error === 'string' ? obj.error.trim() : '';
+    const sanitizedDetail = rawDetail
+      ? sanitizeEnvelopeText(rawDetail, MAX_AGY_ERROR_DETAIL_LENGTH)
+      : '';
+    const errorDetail = sanitizedDetail ? `: ${sanitizedDetail}` : '';
+    throw new AgyEnvelopeError(
+      `AI CLI returned status ${sanitizedStatus}${errorDetail}`,
+    );
+  }
+
+  if (isPlainJsonObject(obj.structured_output)) {
+    return obj.structured_output;
+  }
+
+  if (typeof obj.response === 'string' && obj.response.trim().length > 0) {
+    try {
+      const extracted = extractJsonFromCliOutputInternal(
+        obj.response,
+        depth + 1,
+      );
+      if (isPlainJsonObject(extracted)) {
+        return extracted;
+      }
+    } catch {
+      throw new AgyEnvelopeError(
+        'AI CLI returned SUCCESS envelope without valid JSON payload in response',
+      );
+    }
+  }
+
+  throw new AgyEnvelopeError(
+    'AI CLI returned empty SUCCESS envelope without structured_output or response payload',
+  );
+}
+
+function extractJsonFromCliOutputInternal(
+  rawStdout: string,
+  depth: number,
+): unknown {
   const trimmed = rawStdout.trim();
   if (!trimmed) {
     throw new Error('AI CLI returned empty stdout');
   }
 
   const candidates: Array<Record<string, unknown>> = [];
+  let parsedAsSingleDirectObject = false;
 
   // 1. Direct JSON parse
   try {
@@ -126,47 +207,107 @@ export function extractJsonFromCliOutput(rawStdout: string): unknown {
         return direct;
       }
       candidates.push(direct);
+      parsedAsSingleDirectObject = true;
     }
   } catch {
     // Fall through to fenced / balanced extraction
   }
 
-  // 2. Scan all fenced code blocks
-  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
-  for (const match of trimmed.matchAll(fenceRegex)) {
-    const inner = match[1]?.trim();
-    if (!inner) continue;
-    try {
-      const parsed = JSON.parse(inner) as unknown;
-      if (isPlainJsonObject(parsed)) {
-        if (hasExpectedCoachingKeys(parsed)) {
-          return parsed;
+  if (!parsedAsSingleDirectObject) {
+    // 2. Scan all fenced code blocks
+    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+    for (const match of trimmed.matchAll(fenceRegex)) {
+      const inner = match[1]?.trim();
+      if (!inner) continue;
+      try {
+        const parsed = JSON.parse(inner) as unknown;
+        if (isPlainJsonObject(parsed)) {
+          if (hasExpectedCoachingKeys(parsed)) {
+            return parsed;
+          }
+          candidates.push(parsed);
         }
-        candidates.push(parsed);
-      }
-    } catch {
-      for (const balanced of collectBalancedJsonObjects(inner)) {
-        if (hasExpectedCoachingKeys(balanced)) {
-          return balanced;
+      } catch {
+        for (const balanced of collectBalancedJsonObjects(inner)) {
+          if (hasExpectedCoachingKeys(balanced)) {
+            return balanced;
+          }
+          candidates.push(balanced);
         }
-        candidates.push(balanced);
       }
+    }
+
+    // 3. Scan all balanced top-level `{ ... }` snippets in raw stdout
+    for (const balanced of collectBalancedJsonObjects(trimmed)) {
+      if (hasExpectedCoachingKeys(balanced)) {
+        return balanced;
+      }
+      candidates.push(balanced);
     }
   }
 
-  // 3. Scan all balanced top-level `{ ... }` snippets in raw stdout
-  for (const balanced of collectBalancedJsonObjects(trimmed)) {
-    if (hasExpectedCoachingKeys(balanced)) {
-      return balanced;
-    }
-    candidates.push(balanced);
-  }
+  // Evaluate agy envelopes only after checking all candidates for direct coaching payloads
+  if (depth === 0) {
+    const agyEnvelopes: Array<Record<string, unknown>> = [];
+    const nonEnvelopes: Array<Record<string, unknown>> = [];
 
-  if (candidates.length > 0) {
+    for (const candidate of candidates) {
+      if (looksLikeAgyEnvelope(candidate)) {
+        agyEnvelopes.push(candidate);
+      } else {
+        nonEnvelopes.push(candidate);
+      }
+    }
+
+    let firstUnwrapped: Record<string, unknown> | null = null;
+    let firstEnvelopeError: AgyEnvelopeError | null = null;
+
+    for (const envelope of agyEnvelopes) {
+      try {
+        const unwrapped = unwrapAgyJsonEnvelope(envelope, depth);
+        if (hasExpectedCoachingKeys(unwrapped)) {
+          return unwrapped;
+        }
+        if (!firstUnwrapped) {
+          firstUnwrapped = unwrapped;
+        }
+      } catch (error) {
+        if (error instanceof AgyEnvelopeError) {
+          if (!firstEnvelopeError) {
+            firstEnvelopeError = error;
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    if (firstUnwrapped) {
+      return firstUnwrapped;
+    }
+
+    if (firstEnvelopeError) {
+      throw firstEnvelopeError;
+    }
+
+    if (nonEnvelopes.length > 0) {
+      return nonEnvelopes[0];
+    }
+  } else if (candidates.length > 0) {
     return candidates[0];
   }
 
   throw new Error('No valid JSON object found in AI CLI stdout');
+}
+
+/**
+ * Extracts a JSON object from CLI stdout by inspecting direct JSON,
+ * `agy --output-format json` envelopes (`structured_output` / `response`),
+ * fenced markdown code blocks, and balanced `{ ... }` candidates,
+ * preferring an object containing both `aiPlan` and `aiCoach`.
+ */
+export function extractJsonFromCliOutput(rawStdout: string): unknown {
+  return extractJsonFromCliOutputInternal(rawStdout, 0);
 }
 
 function formatLocalIsoDate(date: Date): string {
@@ -191,6 +332,77 @@ function findUnhandledCoachRequests(
     const id = typeof req.id === 'string' ? req.id : '';
     return id.length > 0 && !handled.has(id);
   });
+}
+
+function buildMinimalOutputExample(
+  referenceDateISO: string,
+  nowIso: string,
+): AiPipelineOutput {
+  return {
+    aiPlan: {
+      schemaVersion: 1,
+      revision: `plan-${referenceDateISO}-1`,
+      generatedAt: nowIso,
+      basedOnLogDate: referenceDateISO,
+      summary: '최근 회복 흐름에 맞춰 주요 리프트 강도를 안정적으로 유지해요',
+      coachingNote: '보조 운동은 무리하지 않고 깔끔한 가동범위로 진행해요',
+      sessionOverrides: [
+        {
+          targetDateISO: referenceDateISO,
+          dayKey: 'wed',
+          reason: '하체 피로도를 고려해 탑세트 강도를 미세 조정해요',
+          exerciseOverrides: [
+            {
+              exerciseId: 'squat_top',
+              weightDeltaKg: 0,
+              sets: 1,
+              repsMin: 3,
+              repsMax: 5,
+              reason: '직전 세션 RPE와 회복 상태를 반영해 중량을 유지해요',
+            },
+          ],
+        },
+      ],
+    },
+    aiCoach: {
+      schemaVersion: 1,
+      revision: `coach-${referenceDateISO}-1`,
+      generatedAt: nowIso,
+      basedOnLogDate: referenceDateISO,
+      headline: '볼륨은 안정적이고 회복 리듬을 지키는 것이 핵심이에요',
+      sections: {
+        training: '상체와 하체 볼륨 균형이 안정적으로 유지되고 있어요',
+        recovery: '수면 시간과 관절 컨디션을 우선적으로 살펴 주세요',
+        nutrition: '훈련 전후 탄수화물과 단백질을 고르게 챙겨 주세요',
+        nextFocus: '다음 세션에서는 호흡과 브레이싱 안정성에 집중해요',
+      },
+      actionItems: ['본세트 전에 워밍업 세트를 충분히 진행해요'],
+      handledRequestIds: [],
+      replyToRequests: [],
+      cycleProposal: {
+        proposalId: `prop-${referenceDateISO}`,
+        createdAt: nowIso,
+        recommendedPhase: 'strength',
+        plannedWeeks: 4,
+        title: '스트렝스 전환 4주 블록',
+        rationaleMetrics: ['최근 4주 볼륨 목표를 안정적으로 달성했어요'],
+        weeklyAdjustments: {
+          repRange: '탑세트 3~5회, 백오프 5~6회',
+          rirTarget: 'RIR 1~3',
+          volumeBand: '부위당 주 8~12세트',
+          hiitPerWeek: '주 1회',
+          dietAlignment: '유지 식단과 훈련 전후 탄수화물 확보',
+        },
+        alternatives: [
+          {
+            phase: 'hypertrophy',
+            title: '근비대 유지 블록',
+            whenToPick: '관절 피로가 없고 근육량 증가를 우선할 때 선택해요',
+          },
+        ],
+      },
+    },
+  };
 }
 
 export function buildCoachingPrompt(
@@ -220,6 +432,7 @@ export function buildCoachingPrompt(
     recentBodyCheckIns: overview.bodyCheckIns.slice(0, 14),
     unhandledCoachRequests,
   };
+  const minimalExample = buildMinimalOutputExample(referenceDateISO, nowIso);
 
   return [
     '당신은 하이브리드 파워빌딩 개인 코치입니다.',
@@ -227,26 +440,49 @@ export function buildCoachingPrompt(
     '규칙:',
     '1. 마크다운 코드펜스나 앞뒤 설명 없이 순수 JSON 객체만 출력하세요.',
     '2. 한국어 해요체를 사용하고, 가운뎃점과 긴 대시는 절대 사용하지 마세요.',
-    '3. aiPlan은 schemaVersion: 1, revision, generatedAt, basedOnLogDate(YYYY-MM-DD 또는 null), summary, coachingNote(선택), sessionOverrides 배열을 포함해야 합니다.',
-    '4. aiCoach는 schemaVersion: 1, revision, generatedAt, basedOnLogDate(YYYY-MM-DD 또는 null), headline, sections({ training, recovery, nutrition?, nextFocus }), actionItems, handledRequestIds, replyToRequests, cycleProposal(선택)을 포함해야 합니다.',
-    '5. cycleProposal을 포함할 때 weeklyAdjustments의 필드는 반드시 repRange, rirTarget, volumeBand, hiitPerWeek, dietAlignment 문자열이어야 합니다.',
+    '3. aiPlan은 schemaVersion: 1, revision, generatedAt, basedOnLogDate(YYYY-MM-DD 또는 null), summary, coachingNote(선택), sessionOverrides 배열을 포함해야 합니다. sessionOverrides의 각 항목에는 targetDateISO(YYYY-MM-DD), dayKey(mon~sun), templateId 중 하나 이상과 비어 있지 않은 reason 문자열, exerciseOverrides 배열이 반드시 있어야 합니다. exerciseOverrides의 각 항목에도 exerciseId와 비어 있지 않은 reason 문자열이 필수입니다. 조정할 세션이 없으면 sessionOverrides를 빈 배열 []로 출력하세요.',
+    '4. aiCoach는 schemaVersion: 1, revision, generatedAt, basedOnLogDate(YYYY-MM-DD 또는 null), headline, sections({ training, recovery, nutrition(선택), nextFocus }), actionItems, handledRequestIds, replyToRequests, cycleProposal(선택)을 포함해야 합니다.',
+    '5. cycleProposal을 포함할 때 proposalId, createdAt, recommendedPhase, plannedWeeks(1~8 정수), title, rationaleMetrics, weeklyAdjustments, alternatives가 모두 필요하며, weeklyAdjustments의 repRange, rirTarget, volumeBand, hiitPerWeek, dietAlignment는 모두 비어 있지 않은 문자열(예: hiitPerWeek는 숫자가 아닌 "주 1회")이어야 합니다.',
     '6. 최근 14일 관절 통증 NRS 6 이상 또는 2주 지속 NRS 3 이상이 보이면 중량 증량(weightDeltaKg > 0 또는 절대 중량 weightKg 상향)을 넣지 말고, 비진단 안전 안내(부하 중단 및 전문 진료 확인 권장)를 작성하세요.',
     '7. 토큰, 비밀키, 비밀번호 같은 민감한 키나 문자열을 절대 출력하지 마세요.',
+    '',
+    '최소 완전한 출력 JSON 예시 (실제 값은 아래 입력 스냅샷에 맞춰 작성하세요):',
+    JSON.stringify(minimalExample, null, 2),
     '',
     '입력 스냅샷 JSON:',
     JSON.stringify(contextPayload, null, 2),
   ].join('\n');
 }
 
-function buildRetryPrompt(
+function sanitizeRetryErrorLine(raw: string): string {
+  return sanitizeForbiddenPunctuation(redactSecrets(raw))
+    .trim()
+    .slice(0, MAX_RETRY_ERROR_LENGTH);
+}
+
+export function buildRetryPrompt(
   originalPrompt: string,
   validationError: string,
+  validationErrors: readonly string[] = [],
 ): string {
+  const rawList =
+    validationErrors.length > 0 ? validationErrors : [validationError];
+  const sanitizedItems = rawList
+    .map((issue) => sanitizeRetryErrorLine(issue))
+    .filter((issue) => issue.length > 0);
+  const errorLines =
+    sanitizedItems.length > 0
+      ? sanitizedItems.map((issue) => `- ${issue}`)
+      : ['- AI output validation failed'];
+
   return [
     originalPrompt,
     '',
-    '이전 응답이 스키마 검증에 실패했습니다. 아래 오류를 모두 수정해 순수 JSON 객체 { "aiPlan": ..., "aiCoach": ... } 만 다시 출력하세요:',
-    validationError,
+    '이전 응답이 스키마 검증에 실패했습니다.',
+    '검증 오류 목록 (validationErrors):',
+    ...errorLines,
+    '누락된 필수 필드를 반드시 채우고 위 오류를 모두 수정해 마크다운 코드펜스나 앞뒤 설명 없이 순수 JSON 객체 { "aiPlan": ..., "aiCoach": ... } 만 다시 출력하세요.',
+    '특히 aiPlan.sessionOverrides의 각 항목에는 targetDateISO, dayKey, templateId 중 하나 이상과 비어 있지 않은 reason 문자열이 필수이며, exerciseOverrides의 각 항목에도 exerciseId와 비어 있지 않은 reason 문자열이 필수입니다.',
   ].join('\n');
 }
 
@@ -256,10 +492,10 @@ function validateAndParseOutput(rawStdout: string): AiPipelineOutput {
   const sanitized = deepSanitizeStrings(extracted);
   const parsed = AiPipelineOutputSchema.safeParse(sanitized);
   if (!parsed.success) {
-    const formattedIssues = parsed.error.issues
-      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
-      .join('; ');
-    throw new Error(`Schema validation failed: ${formattedIssues}`);
+    const validationErrors = parsed.error.issues.map(
+      (issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`,
+    );
+    throw new SchemaValidationError(validationErrors);
   }
   return parsed.data;
 }
@@ -303,6 +539,12 @@ export class AiPipeline {
       }
     }
     return redactSecrets(rawMessage, extraSecrets);
+  }
+
+  private formatRetryErrorMessage(rawMessage: string): string {
+    return sanitizeForbiddenPunctuation(this.maskError(rawMessage))
+      .trim()
+      .slice(0, MAX_RETRY_ERROR_LENGTH);
   }
 
   private safeFailRun(
@@ -360,6 +602,7 @@ export class AiPipeline {
 
       let validatedOutput: AiPipelineOutput | null = null;
       let lastError = 'Unknown AI pipeline error';
+      let lastValidationErrors: readonly string[] = [];
 
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         if (runController.signal.aborted) {
@@ -370,65 +613,86 @@ export class AiPipeline {
         const prompt =
           attempt === 1
             ? basePrompt
-            : buildRetryPrompt(basePrompt, lastError);
+            : buildRetryPrompt(
+                basePrompt,
+                this.formatRetryErrorMessage(lastError),
+                lastValidationErrors.map((issue) =>
+                  this.formatRetryErrorMessage(issue),
+                ),
+              );
 
-        let invocation: CliInvocation;
+        let invocation: CliInvocation | null = null;
         try {
-          invocation = buildProviderInvocation(config, prompt, this.pathOptions);
-        } catch (error) {
-          lastError =
-            error instanceof Error
-              ? error.message
-              : 'Failed to resolve AI CLI provider';
-          break;
-        }
+          try {
+            invocation = buildProviderInvocation(
+              config,
+              prompt,
+              this.pathOptions,
+            );
+          } catch (error) {
+            lastError =
+              error instanceof Error
+                ? error.message
+                : 'Failed to resolve AI CLI provider';
+            lastValidationErrors = [];
+            break;
+          }
 
-        attempts = attempt;
+          attempts = attempt;
 
-        let cliResult: RunCliResult;
-        try {
-          const mergedSignal = this.cliOptions?.signal
-            ? AbortSignal.any([this.cliOptions.signal, runController.signal])
-            : runController.signal;
-          cliResult = await this.cliRunner(invocation, {
-            ...this.cliOptions,
-            signal: mergedSignal,
-          });
-        } catch (error) {
-          lastError =
-            error instanceof Error
-              ? error.message
-              : 'Failed to spawn AI CLI process';
-          continue;
-        }
+          let cliResult: RunCliResult;
+          try {
+            const mergedSignal = this.cliOptions?.signal
+              ? AbortSignal.any([this.cliOptions.signal, runController.signal])
+              : runController.signal;
+            cliResult = await this.cliRunner(invocation, {
+              ...this.cliOptions,
+              signal: mergedSignal,
+            });
+          } catch (error) {
+            lastError =
+              error instanceof Error
+                ? error.message
+                : 'Failed to spawn AI CLI process';
+            lastValidationErrors = [];
+            continue;
+          }
 
-        if (cliResult.aborted || runController.signal.aborted) {
-          lastError = 'AI CLI aborted due to hub shutdown';
-          break;
-        }
+          if (cliResult.aborted || runController.signal.aborted) {
+            lastError = 'AI CLI aborted due to hub shutdown';
+            break;
+          }
 
-        if (cliResult.timedOut) {
-          lastError = `AI CLI timed out after ${cliResult.durationMs}ms`;
-          break;
-        }
+          if (cliResult.timedOut) {
+            lastError = `AI CLI timed out after ${cliResult.durationMs}ms`;
+            break;
+          }
 
-        if (cliResult.exitCode !== 0) {
-          const stderrSnippet = this.maskError(cliResult.stderr.trim()).slice(
-            0,
-            400,
-          );
-          lastError = `AI CLI exited with code ${cliResult.exitCode}${stderrSnippet ? `: ${stderrSnippet}` : ''}`;
-          continue;
-        }
+          if (cliResult.exitCode !== 0) {
+            const stderrSnippet = this.maskError(cliResult.stderr.trim()).slice(
+              0,
+              400,
+            );
+            lastError = `AI CLI exited with code ${cliResult.exitCode}${stderrSnippet ? `: ${stderrSnippet}` : ''}`;
+            lastValidationErrors = [];
+            continue;
+          }
 
-        try {
-          validatedOutput = validateAndParseOutput(cliResult.stdout);
-          break;
-        } catch (error) {
-          lastError =
-            error instanceof Error
-              ? error.message
-              : 'AI output validation failed';
+          try {
+            validatedOutput = validateAndParseOutput(cliResult.stdout);
+            break;
+          } catch (error) {
+            lastError =
+              error instanceof Error
+                ? error.message
+                : 'AI output validation failed';
+            lastValidationErrors =
+              error instanceof SchemaValidationError
+                ? error.validationErrors
+                : [];
+          }
+        } finally {
+          invocation?.cleanup?.();
         }
       }
 
