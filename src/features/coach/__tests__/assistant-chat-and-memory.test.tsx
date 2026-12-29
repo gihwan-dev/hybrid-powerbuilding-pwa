@@ -17,11 +17,16 @@ import {
 } from '../AiActivityTrace';
 import { ChatPanel } from '../ChatPanel';
 import { CoachMemorySheet } from '../CoachMemorySheet';
-import { stopAllHubPolling } from '../chat-service';
+import {
+  resetCoachMemoryDeletionCache,
+  stopAllHubPolling,
+  syncLocalHubChatAndV3State,
+} from '../chat-service';
 
 describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, ActivityTrace, and CoachMemorySheet', () => {
   beforeEach(() => {
     stopAllHubPolling();
+    resetCoachMemoryDeletionCache();
     relaySyncManager.disconnect();
     useHubDetectionStore.getState().reset();
     useWorkoutStore.getState().resetToLiveCleanState();
@@ -30,6 +35,7 @@ describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, Acti
   afterEach(() => {
     cleanup();
     stopAllHubPolling();
+    resetCoachMemoryDeletionCache();
     relaySyncManager.disconnect();
     useHubDetectionStore.getState().reset();
     vi.restoreAllMocks();
@@ -89,7 +95,7 @@ describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, Acti
       expect(writeText).toHaveBeenCalled();
     });
 
-    // Reload button re-sends the preceding user message
+    // H-1: Reload button re-sends the preceding user message EXACTLY once (no duplicate double-send)
     const reloadBtn = screen.getByRole('button', { name: '응답 다시 생성' });
     fireEvent.click(reloadBtn);
 
@@ -97,11 +103,16 @@ describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, Acti
       const userMessages = useWorkoutStore
         .getState()
         .chatMessages.filter((m) => m.role === 'user');
-      expect(userMessages.length).toBeGreaterThanOrEqual(2);
-      expect(userMessages[userMessages.length - 1]?.text).toBe(
-        '오늘 단백질 배분 정리해줘',
-      );
+      expect(userMessages).toHaveLength(2);
+      expect(userMessages[1]?.text).toBe('오늘 단백질 배분 정리해줘');
     });
+    // Allow microtasks to settle and confirm no second duplicate send arrived
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.filter((m) => m.role === 'user'),
+    ).toHaveLength(2);
   });
 
   it('guards Korean IME composition on Enter and sends cleanly when composition finishes', async () => {
@@ -326,5 +337,197 @@ describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, Acti
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('식단 14일치 반영')).toBeInTheDocument();
     expect(screen.getByText('제안 카드 1건 검증 완료')).toBeInTheDocument();
+  });
+
+  it('M-2: LiveAiActivityTrace ignores stale completed activity snapshots and mismatched userMessageId', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          activity: {
+            runId: 'run_prev_done',
+            userMessageId: 'msg_prev_turn',
+            status: 'done',
+            startedAt: '2026-12-29T09:50:00.000Z',
+            finishedAt: '2026-12-29T09:50:05.000Z',
+            steps: [
+              {
+                stepId: 'stale_1',
+                kind: 'context',
+                label: '이전 턴 완료 단계',
+                detail: '이전 턴 데이터',
+                status: 'done',
+                startedAt: '2026-12-29T09:50:00.000Z',
+                finishedAt: '2026-12-29T09:50:05.000Z',
+                durationMs: 5000,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    render(
+      <LiveAiActivityTrace
+        isRunning
+        elapsedSeconds={1}
+        pendingMessageId="msg_new_turn"
+        fallbackLabel="새 응답을 준비 중이에요"
+      />,
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByText('이전 턴 완료 단계')).not.toBeInTheDocument();
+    expect(screen.getByText('새 응답을 준비 중이에요')).toBeInTheDocument();
+  });
+
+  it('L-1: renders CompactionDividerCard at top when coveredUntilMessageId is outside loaded message window', () => {
+    const store = useWorkoutStore.getState();
+    store.appendChatMessage({
+      messageId: 'msg_recent_101',
+      role: 'user',
+      text: '최근 메시지',
+      createdAt: '2026-12-29T11:00:00.000Z',
+      status: 'completed',
+    });
+    store.setChatSessionSummary({
+      summaryId: 'current',
+      summaryText: '오래된 메시지 20건 요약입니다.',
+      coveredUntilMessageId: 'msg_not_in_loaded_window_020',
+      coveredMessageCount: 20,
+      compactedAt: '2026-12-29T10:00:00.000Z',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+      compactionCount: 2,
+    });
+
+    render(<ChatPanel variant="page" />);
+    const divider = screen.getByTestId('chat-compaction-divider');
+    expect(divider).toHaveTextContent(
+      '이전 대화 20건이 자동 컴팩션되어 요약과 코치 메모리에 반영됐어요',
+    );
+  });
+
+  it('M-4: syncs CoachMemorySheet upsert/delete directly to local Hub and prevents deleted/archived memories from resurrecting', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    const hubCalls: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v3/memories/upsert')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        hubCalls.push({ url, body });
+        return new Response(JSON.stringify({ ok: true, memory: body }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/v3/memories/delete')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        hubCalls.push({ url, body });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            memoryId: body.memoryId,
+            archivedAt: body.updatedAt ?? '2026-12-29T12:00:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/chat/messages')) {
+        return new Response(JSON.stringify({ messages: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v3/state')) {
+        return new Response(
+          JSON.stringify({
+            dailyWorkoutPlans: {},
+            dailyMealTimelines: {},
+            dietProfile: null,
+            a2uiSurfaces: {},
+            dynamicFormSchemas: {},
+            recentDynamicRecords: [],
+            coachMemories: [
+              // Stale active copy from hub before delete arrived
+              {
+                memoryId: 'mem_to_delete',
+                category: 'preference',
+                content: '삭제할 기억',
+                source: 'user',
+                pinned: false,
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            archivedCoachMemories: [
+              {
+                memoryId: 'mem_hub_archived',
+                category: 'diet_habit',
+                content: '허브에서 아카이브됨',
+                source: 'ai',
+                pinned: false,
+                archived: true,
+                updatedAt: '2026-12-29T12:00:00.000Z',
+              },
+            ],
+            chatSessionSummary: null,
+            lastPulledSeq: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const store = useWorkoutStore.getState();
+    store.upsertCoachMemory({
+      memoryId: 'mem_to_delete',
+      category: 'preference',
+      content: '삭제할 기억',
+      source: 'user',
+      pinned: false,
+      updatedAt: '2026-12-20T00:00:00.000Z',
+    });
+    store.upsertCoachMemory({
+      memoryId: 'mem_hub_archived',
+      category: 'diet_habit',
+      content: '허브에서 아카이브됨',
+      source: 'ai',
+      pinned: false,
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    });
+
+    render(<CoachMemorySheet open onClose={() => undefined} />);
+
+    // Delete the specific '삭제할 기억' item -> calls POST /api/v3/memories/delete
+    const targetItem = screen.getByText('삭제할 기억').closest('li')!;
+    fireEvent.click(within(targetItem).getByRole('button', { name: '기억 삭제' }));
+
+    await waitFor(() => {
+      expect(
+        hubCalls.some(
+          (c) =>
+            c.url.endsWith('/api/v3/memories/delete') &&
+            (c.body as { memoryId?: string }).memoryId === 'mem_to_delete',
+        ),
+      ).toBe(true);
+    });
+
+    // Now sync from hub returning stale active copy of deleted memory + archived memory
+    await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+
+    const remainingIds = useWorkoutStore
+      .getState()
+      .coachMemories.map((m) => m.memoryId);
+    expect(remainingIds).not.toContain('mem_to_delete');
+    expect(remainingIds).not.toContain('mem_hub_archived');
   });
 });

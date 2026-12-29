@@ -185,6 +185,27 @@ export function SettingsDrawer({
   >(() => cachedHubStatus?.lastMorningAutoDateISO ?? null);
   const [isSavingMorning, setIsSavingMorning] = useState(false);
 
+  const confirmedMorningRef = useRef<{
+    morningAutoEnabled: boolean;
+    morningTimeHHMM: string;
+    morningScope: HubMorningAutoScope;
+  }>({
+    morningAutoEnabled: cachedHubStatus?.aiConfig?.morningAutoEnabled ?? true,
+    morningTimeHHMM: cachedHubStatus?.aiConfig?.morningTimeHHMM ?? '06:30',
+    morningScope: cachedHubStatus?.aiConfig?.morningScope ?? 'both',
+  });
+  const latestMorningDraftRef = useRef<{
+    morningAutoEnabled: boolean;
+    morningTimeHHMM: string;
+    morningScope: HubMorningAutoScope;
+  }>({ ...confirmedMorningRef.current });
+  const morningSaveInFlightRef = useRef(false);
+  const pendingMorningSaveRef = useRef<{
+    morningAutoEnabled: boolean;
+    morningTimeHHMM: string;
+    morningScope: HubMorningAutoScope;
+  } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -206,9 +227,16 @@ export function SettingsDrawer({
       void hubLocalClient
         .getAiConfig(hubBaseUrl)
         .then((res) => {
-          setMorningAutoEnabled(res.config.morningAutoEnabled ?? true);
-          setMorningTimeHHMM(res.config.morningTimeHHMM ?? '06:30');
-          setMorningScope(res.config.morningScope ?? 'both');
+          const loaded = {
+            morningAutoEnabled: res.config.morningAutoEnabled ?? true,
+            morningTimeHHMM: res.config.morningTimeHHMM ?? '06:30',
+            morningScope: res.config.morningScope ?? 'both',
+          };
+          confirmedMorningRef.current = loaded;
+          latestMorningDraftRef.current = loaded;
+          setMorningAutoEnabled(loaded.morningAutoEnabled);
+          setMorningTimeHHMM(loaded.morningTimeHHMM);
+          setMorningScope(loaded.morningScope);
           setLastMorningAutoDateISO(res.lastMorningAutoDateISO ?? null);
         })
         .catch(() => {
@@ -411,39 +439,79 @@ export function SettingsDrawer({
     toast.success('허브 연결을 해제했어요');
   };
 
+  const flushMorningSaveQueue = async () => {
+    if (!hubDetected || !hubBaseUrl || morningSaveInFlightRef.current) return;
+    morningSaveInFlightRef.current = true;
+    setIsSavingMorning(true);
+    try {
+      while (pendingMorningSaveRef.current) {
+        const nextToSave = pendingMorningSaveRef.current;
+        pendingMorningSaveRef.current = null;
+        try {
+          const res = await hubLocalClient.updateAiConfig(hubBaseUrl, {
+            morningAutoEnabled: nextToSave.morningAutoEnabled,
+            morningTimeHHMM: nextToSave.morningTimeHHMM,
+            morningScope: nextToSave.morningScope,
+          });
+          const saved = {
+            morningAutoEnabled:
+              res.config.morningAutoEnabled ?? nextToSave.morningAutoEnabled,
+            morningTimeHHMM:
+              res.config.morningTimeHHMM ?? nextToSave.morningTimeHHMM,
+            morningScope: res.config.morningScope ?? nextToSave.morningScope,
+          };
+          confirmedMorningRef.current = saved;
+          if (!pendingMorningSaveRef.current) {
+            latestMorningDraftRef.current = saved;
+            setMorningAutoEnabled(saved.morningAutoEnabled);
+            setMorningTimeHHMM(saved.morningTimeHHMM);
+            setMorningScope(saved.morningScope);
+          }
+          if (res.lastMorningAutoDateISO !== undefined) {
+            setLastMorningAutoDateISO(res.lastMorningAutoDateISO);
+          }
+          toast.success('매일 아침 자동 생성 설정을 저장했어요');
+        } catch {
+          // Roll back UI to last confirmed values when save fails
+          if (!pendingMorningSaveRef.current) {
+            const rollback = confirmedMorningRef.current;
+            latestMorningDraftRef.current = rollback;
+            setMorningAutoEnabled(rollback.morningAutoEnabled);
+            setMorningTimeHHMM(rollback.morningTimeHHMM);
+            setMorningScope(rollback.morningScope);
+          }
+          toast.error('매일 아침 자동 생성 설정을 저장하지 못했어요');
+        }
+      }
+    } finally {
+      morningSaveInFlightRef.current = false;
+      setIsSavingMorning(false);
+    }
+  };
+
   const handleSaveMorningConfig = async (patch: {
     morningAutoEnabled?: boolean;
     morningTimeHHMM?: string;
     morningScope?: HubMorningAutoScope;
   }) => {
-    if (!hubDetected || !hubBaseUrl || isSavingMorning) return;
-    const nextEnabled = patch.morningAutoEnabled ?? morningAutoEnabled;
-    const nextTime = (patch.morningTimeHHMM ?? morningTimeHHMM).trim();
-    const nextScope = patch.morningScope ?? morningScope;
-    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(nextTime)) {
+    if (!hubDetected || !hubBaseUrl) return;
+    const base = latestMorningDraftRef.current;
+    const next = {
+      morningAutoEnabled: patch.morningAutoEnabled ?? base.morningAutoEnabled,
+      morningTimeHHMM: (patch.morningTimeHHMM ?? base.morningTimeHHMM).trim(),
+      morningScope: patch.morningScope ?? base.morningScope,
+    };
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(next.morningTimeHHMM)) {
+      const rollback = confirmedMorningRef.current;
+      latestMorningDraftRef.current = rollback;
+      setMorningTimeHHMM(rollback.morningTimeHHMM);
       toast.error('실행 시각은 HH:MM 형식으로 입력해 주세요');
       return;
     }
 
-    setIsSavingMorning(true);
-    try {
-      const res = await hubLocalClient.updateAiConfig(hubBaseUrl, {
-        morningAutoEnabled: nextEnabled,
-        morningTimeHHMM: nextTime,
-        morningScope: nextScope,
-      });
-      setMorningAutoEnabled(res.config.morningAutoEnabled ?? nextEnabled);
-      setMorningTimeHHMM(res.config.morningTimeHHMM ?? nextTime);
-      setMorningScope(res.config.morningScope ?? nextScope);
-      if (res.lastMorningAutoDateISO !== undefined) {
-        setLastMorningAutoDateISO(res.lastMorningAutoDateISO);
-      }
-      toast.success('매일 아침 자동 생성 설정을 저장했어요');
-    } catch {
-      toast.error('매일 아침 자동 생성 설정을 저장하지 못했어요');
-    } finally {
-      setIsSavingMorning(false);
-    }
+    latestMorningDraftRef.current = next;
+    pendingMorningSaveRef.current = next;
+    await flushMorningSaveQueue();
   };
 
   const otaBusy = otaStatus === 'checking' || otaStatus === 'downloading';
@@ -831,7 +899,9 @@ export function SettingsDrawer({
                   </span>
                 </div>
                 <span className="text-[11px] font-semibold text-[#6B7684] tabular-nums">
-                  마지막 생성: {lastMorningAutoDateISO ?? '기록 없음'}
+                  {isSavingMorning
+                    ? '저장 중...'
+                    : `마지막 생성: ${lastMorningAutoDateISO ?? '기록 없음'}`}
                 </span>
               </div>
 
@@ -861,10 +931,19 @@ export function SettingsDrawer({
                         id="settings-morning-time"
                         type="time"
                         value={morningTimeHHMM}
-                        disabled={!morningAutoEnabled || isSavingMorning}
-                        onChange={(e) => setMorningTimeHHMM(e.target.value)}
+                        disabled={!morningAutoEnabled}
+                        onChange={(e) => {
+                          setMorningTimeHHMM(e.target.value);
+                          latestMorningDraftRef.current = {
+                            ...latestMorningDraftRef.current,
+                            morningTimeHHMM: e.target.value,
+                          };
+                        }}
                         onBlur={() =>
-                          void handleSaveMorningConfig({ morningTimeHHMM })
+                          void handleSaveMorningConfig({
+                            morningTimeHHMM:
+                              latestMorningDraftRef.current.morningTimeHHMM,
+                          })
                         }
                         className="min-h-10 w-full rounded-[10px] border border-[#E5E8EB] bg-white px-3 text-[13px] font-semibold text-[#191F28] tabular-nums disabled:opacity-50"
                       />
@@ -879,7 +958,7 @@ export function SettingsDrawer({
                           <button
                             key={opt.value}
                             type="button"
-                            disabled={!morningAutoEnabled || isSavingMorning}
+                            disabled={!morningAutoEnabled}
                             aria-pressed={morningScope === opt.value}
                             onClick={() => {
                               setMorningScope(opt.value);

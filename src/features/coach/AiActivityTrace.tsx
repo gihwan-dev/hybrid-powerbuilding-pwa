@@ -153,6 +153,7 @@ function ActivityStepList({
 export interface LiveAiActivityTraceProps {
   isRunning: boolean;
   elapsedSeconds: number;
+  pendingMessageId?: string | null;
   fallbackLabel?: string;
   onCancel?: () => void;
 }
@@ -165,6 +166,7 @@ export interface LiveAiActivityTraceProps {
 export function LiveAiActivityTrace({
   isRunning,
   elapsedSeconds,
+  pendingMessageId = null,
   fallbackLabel = 'AI 코치가 컨텍스트를 확인하고 있어요',
   onCancel,
 }: LiveAiActivityTraceProps) {
@@ -173,8 +175,8 @@ export function LiveAiActivityTrace({
   const [liveSteps, setLiveSteps] = useState<AiActivityStep[]>([]);
 
   useEffect(() => {
+    setLiveSteps([]);
     if (!isRunning || !hubDetected || !hubBaseUrl) {
-      setLiveSteps([]);
       return undefined;
     }
 
@@ -184,8 +186,14 @@ export function LiveAiActivityTrace({
         .getChatActivity(hubBaseUrl)
         .then((res) => {
           if (cancelled) return;
-          if (res.activity && res.activity.steps.length > 0) {
-            setLiveSteps(res.activity.steps);
+          const activity = res.activity;
+          if (
+            activity &&
+            activity.status === 'running' &&
+            activity.steps.length > 0 &&
+            (!pendingMessageId || activity.userMessageId === pendingMessageId)
+          ) {
+            setLiveSteps(activity.steps);
           }
         })
         .catch(() => {
@@ -199,7 +207,7 @@ export function LiveAiActivityTrace({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [isRunning, hubDetected, hubBaseUrl]);
+  }, [isRunning, hubDetected, hubBaseUrl, pendingMessageId]);
 
   if (!isRunning) return null;
 

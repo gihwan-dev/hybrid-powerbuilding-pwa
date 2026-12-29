@@ -1715,6 +1715,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         hiitPlans: {},
         liftChoices: {},
         chatMessages: [],
+        coachMemories: [],
+        chatSessionSummary: null,
         dailyWorkoutPlans: {},
         dailyMealTimelines: {},
         dietProfile: null,

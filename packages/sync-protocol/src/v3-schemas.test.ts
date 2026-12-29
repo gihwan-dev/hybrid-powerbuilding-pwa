@@ -629,4 +629,21 @@ describe('CoachMemoryItemSchema, ChatSessionSummarySchema & AiActivityStepSchema
       }).success,
     ).toBe(false);
   });
+
+  it('M-1: blocks raw JSON.parse __proto__ keys before Zod stripping on CoachMemoryItemSchema, ChatSessionSummarySchema, and AiActivityStepSchema', () => {
+    const protoMemory = JSON.parse(
+      `{"__proto__":{"polluted":true},"memoryId":"mem_proto","category":"preference","content":"닭가슴살 선호","source":"user","pinned":false,"updatedAt":"${NOW_ISO}"}`,
+    ) as unknown;
+    expect(CoachMemoryItemSchema.safeParse(protoMemory).success).toBe(false);
+
+    const protoSummary = JSON.parse(
+      `{"__proto__":{"polluted":true},"summaryId":"current","summaryText":"요약","coveredUntilMessageId":"msg_1","coveredMessageCount":1,"compactedAt":"${NOW_ISO}","updatedAt":"${NOW_ISO}","compactionCount":1}`,
+    ) as unknown;
+    expect(ChatSessionSummarySchema.safeParse(protoSummary).success).toBe(false);
+
+    const protoStep = JSON.parse(
+      `{"__proto__":{"polluted":true},"stepId":"step_1","kind":"context","label":"조회","status":"done","startedAt":"${NOW_ISO}"}`,
+    ) as unknown;
+    expect(AiActivityStepSchema.safeParse(protoStep).success).toBe(false);
+  });
 });

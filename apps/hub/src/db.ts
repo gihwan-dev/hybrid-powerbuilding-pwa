@@ -160,6 +160,7 @@ export interface HubV3StateSnapshot {
   dynamicFormSchemas: Record<string, Record<string, unknown>>;
   recentDynamicRecords: Array<Record<string, unknown>>;
   coachMemories: CoachMemoryItem[];
+  archivedCoachMemories: CoachMemoryItem[];
   chatSessionSummary: ChatSessionSummary | null;
   lastPulledSeq: number;
 }
@@ -1194,6 +1195,14 @@ export class HubDatabase {
 
   getV3StateSnapshot(options?: { recentLimit?: number }): HubV3StateSnapshot {
     const recentLimit = options?.recentLimit ?? 50;
+    const allMemories = this.listCoachMemories({
+      includeArchived: true,
+      limit: 200,
+    });
+    const coachMemories = allMemories.filter((m) => !m.archived).slice(0, 100);
+    const archivedCoachMemories = allMemories
+      .filter((m) => Boolean(m.archived))
+      .slice(0, 100);
     return {
       dailyWorkoutPlans: this.mapSnapshotsByKey('daily_workout_plan', 60),
       dailyMealTimelines: this.mapSnapshotsByKey('daily_meal_timeline', 60),
@@ -1201,7 +1210,8 @@ export class HubDatabase {
       a2uiSurfaces: this.mapSnapshotsByKey('a2ui_surface', 50),
       dynamicFormSchemas: this.mapSnapshotsByKey('dynamic_form_schema', 100),
       recentDynamicRecords: this.listRecentDynamicRecords(recentLimit),
-      coachMemories: this.listCoachMemories({ includeArchived: false, limit: 100 }),
+      coachMemories,
+      archivedCoachMemories,
       chatSessionSummary: this.getChatSessionSummary(),
       lastPulledSeq: this.getLastPulledSeq(),
     };

@@ -4,11 +4,15 @@ import { MemoryCredentialsStore } from '../credentials';
 import { HubDatabase } from '../db';
 import { RelayBridge } from '../relay-bridge';
 import { HubHttpServer } from '../server';
+import {
+  ChatMemoryUpdateSchema,
+} from './chat-output-json-schema';
 import { AiChatPipeline } from './chat-pipeline';
 import {
   COMPACTION_CHAR_THRESHOLD,
   COMPACTION_MESSAGE_THRESHOLD,
   COMPACTION_PRESERVE_RECENT_COUNT,
+  applyMemoryUpdatesToDb,
   evaluateCompactionNeed,
   runChatCompaction,
 } from './compaction';
@@ -249,6 +253,178 @@ describe('Chat auto-compaction engine and POST /api/chat/compact', () => {
       expect(asyncBody.accepted).toBe(true);
       expect(asyncBody.status).toBe('queued');
       await aiQueue.waitForIdle();
+    } finally {
+      aiQueue.stop();
+      await server.close();
+      db.close();
+    }
+  });
+
+  it('H-2: rejects prototype key in ChatMemoryUpdateSchema.memoryId, safely skips invalid memory updates, and marks userMessage failed in outer catch', async () => {
+    expect(
+      ChatMemoryUpdateSchema.safeParse({
+        op: 'upsert',
+        memoryId: '__proto__',
+        category: 'preference',
+        content: '테스트',
+      }).success,
+    ).toBe(false);
+
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    // Even if an unvalidated bad memoryId reaches applyMemoryUpdatesToDb, it skips cleanly without throwing
+    const applied = applyMemoryUpdatesToDb(
+      db,
+      [
+        {
+          op: 'upsert',
+          memoryId: 'constructor',
+          category: 'preference',
+          content: '건너뛸 항목',
+        },
+        {
+          op: 'upsert',
+          category: 'diet_habit',
+          content: '정상 저장될 항목',
+        },
+      ],
+      '2026-12-29T15:00:00.000Z',
+    );
+    expect(applied.appliedCount).toBe(1);
+    expect(db.listCoachMemories()).toHaveLength(1);
+    expect(db.listCoachMemories()[0]?.content).toBe('정상 저장될 항목');
+
+    // Outer catch in replyToUserMessage marks userMessage as 'failed' instead of leaving it stuck 'pending'
+    const userMsg: ChatMessage = {
+      messageId: 'msg_outer_catch_1',
+      role: 'user',
+      text: '예외 복구 테스트',
+      createdAt: '2026-12-29T15:01:00.000Z',
+      status: 'pending',
+    };
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_outer_catch_1',
+        entityType: 'chat_message',
+        entityKey: userMsg.messageId,
+        payload: userMsg as unknown as Record<string, unknown>,
+        clientUpdatedAt: userMsg.createdAt,
+      },
+      'client-1',
+      userMsg.createdAt,
+    );
+
+    const throwingPipeline = new AiChatPipeline({
+      db,
+      now: () => new Date('2026-12-29T15:01:05.000Z'),
+      cliRunner: async () => {
+        throw new Error('Unexpected runner error');
+      },
+    });
+    // Force an unexpected throw inside try block before executePromptWithRetry
+    const origGetOverview = db.getOverviewSnapshot.bind(db);
+    db.getOverviewSnapshot = () => {
+      db.getOverviewSnapshot = origGetOverview;
+      throw new Error('Simulated unexpected failure');
+    };
+
+    const res = await throwingPipeline.replyToUserMessage(userMsg.messageId);
+    expect(res.ok).toBe(false);
+    const latestUserSnap = db.getSnapshot('chat_message', userMsg.messageId);
+    expect(latestUserSnap?.payload?.status).toBe('failed');
+    db.close();
+  });
+
+  it('M-4 & M-5: supports /api/v3/memories/upsert + /delete with archivedCoachMemories in /api/v3/state, and aborts standalone compactConversation on abortActiveRun', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+    seedChatMessages(db, 8, { textPrefix: '중단 테스트 메시지' });
+
+    const credentials = new MemoryCredentialsStore();
+    const relayBridge = new RelayBridge({ db, credentials });
+    const aiPipeline = new AiPipeline({ db, credentials, relayBridge });
+
+    let receivedAbortSignal: AbortSignal | undefined;
+    const chatPipeline = new AiChatPipeline({
+      db,
+      credentials,
+      relayBridge,
+      now: () => new Date('2026-12-29T16:00:00.000Z'),
+      cliRunner: async (_inv, opts) => {
+        receivedAbortSignal = opts?.signal;
+        return new Promise((resolve) => {
+          opts?.signal?.addEventListener(
+            'abort',
+            () => {
+              resolve({
+                stdout: '',
+                stderr: '',
+                exitCode: null,
+                signal: 'SIGTERM',
+                timedOut: false,
+                aborted: true,
+                durationMs: 5,
+              });
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    // M-5: abortActiveRun() immediately aborts standalone compactConversation()
+    const compactPromise = chatPipeline.compactConversation({ force: true });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(receivedAbortSignal?.aborted).toBe(false);
+    chatPipeline.abortActiveRun();
+    const compactRes = await compactPromise;
+    expect(receivedAbortSignal?.aborted).toBe(true);
+    expect(compactRes.ok).toBe(true);
+
+    // M-4: HTTP memory upsert/delete + archivedCoachMemories in /api/v3/state
+    const aiQueue = new AiRunQueue({ db, pipeline: aiPipeline, chatPipeline });
+    const server = new HubHttpServer({ db, relayBridge, aiQueue, port: 0 });
+    const addr = await server.listen();
+    try {
+      const upRes = await fetch(`${addr.url}/api/v3/memories/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memoryId: 'mem_http_1',
+          category: 'preference',
+          content: '아침 공복 유산소 선호',
+          source: 'user',
+          pinned: true,
+          updatedAt: '2026-12-29T16:01:00.000Z',
+        }),
+      });
+      expect(upRes.status).toBe(200);
+
+      const delRes = await fetch(`${addr.url}/api/v3/memories/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memoryId: 'mem_http_1',
+          updatedAt: '2026-12-29T16:02:00.000Z',
+        }),
+      });
+      expect(delRes.status).toBe(200);
+
+      const stateRes = await fetch(`${addr.url}/api/v3/state`);
+      const stateBody = (await stateRes.json()) as {
+        coachMemories: Array<{ memoryId: string }>;
+        archivedCoachMemories: Array<{ memoryId: string; archived?: boolean }>;
+      };
+      expect(
+        stateBody.coachMemories.some((m) => m.memoryId === 'mem_http_1'),
+      ).toBe(false);
+      expect(
+        stateBody.archivedCoachMemories.some(
+          (m) => m.memoryId === 'mem_http_1' && m.archived === true,
+        ),
+      ).toBe(true);
     } finally {
       aiQueue.stop();
       await server.close();

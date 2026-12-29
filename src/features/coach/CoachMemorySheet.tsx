@@ -21,7 +21,15 @@ import {
   triggerHapticLight,
   triggerHapticSuccess,
 } from '../../components/ui';
+import {
+  hubLocalClient,
+  useHubDetectionStore,
+} from '../../services/hub-local-client';
 import { useWorkoutStore } from '../../store/workout-store';
+import {
+  clearCoachMemoryLocalDeletion,
+  markCoachMemoryLocallyDeleted,
+} from './chat-service';
 
 export const COACH_MEMORY_CATEGORY_LABELS: Record<CoachMemoryCategory, string> = {
   preference: '선호',
@@ -51,6 +59,8 @@ export function CoachMemorySheet({ open, onClose }: CoachMemorySheetProps) {
   const upsertCoachMemory = useWorkoutStore((s) => s.upsertCoachMemory);
   const removeCoachMemory = useWorkoutStore((s) => s.removeCoachMemory);
   const togglePinCoachMemory = useWorkoutStore((s) => s.togglePinCoachMemory);
+  const hubDetected = useHubDetectionStore((s) => s.detected);
+  const hubBaseUrl = useHubDetectionStore((s) => s.baseUrl);
 
   const [selectedCategory, setSelectedCategory] = useState<
     CoachMemoryCategory | 'all'
@@ -102,6 +112,10 @@ export function CoachMemorySheet({ open, onClose }: CoachMemorySheetProps) {
       toast.error('허용되지 않는 형식이나 민감한 값이 포함되어 저장할 수 없어요');
       return;
     }
+    clearCoachMemoryLocalDeletion(saved.memoryId);
+    if (hubDetected && hubBaseUrl) {
+      void hubLocalClient.upsertCoachMemory(hubBaseUrl, saved).catch(() => {});
+    }
     triggerHapticSuccess();
     setNewContent('');
     setNewPinned(false);
@@ -132,6 +146,10 @@ export function CoachMemorySheet({ open, onClose }: CoachMemorySheetProps) {
       toast.error('메모리를 수정하지 못했어요');
       return;
     }
+    clearCoachMemoryLocalDeletion(saved.memoryId);
+    if (hubDetected && hubBaseUrl) {
+      void hubLocalClient.upsertCoachMemory(hubBaseUrl, saved).catch(() => {});
+    }
     triggerHapticSuccess();
     setEditingId(null);
     toast.success('코치 메모리를 수정했어요');
@@ -139,7 +157,14 @@ export function CoachMemorySheet({ open, onClose }: CoachMemorySheetProps) {
 
   const handleDelete = (memoryId: string) => {
     triggerHapticLight();
+    const deletedAt = new Date().toISOString();
+    markCoachMemoryLocallyDeleted(memoryId, deletedAt);
     removeCoachMemory(memoryId);
+    if (hubDetected && hubBaseUrl) {
+      void hubLocalClient
+        .deleteCoachMemory(hubBaseUrl, memoryId, deletedAt)
+        .catch(() => {});
+    }
     if (editingId === memoryId) {
       setEditingId(null);
     }
@@ -149,6 +174,16 @@ export function CoachMemorySheet({ open, onClose }: CoachMemorySheetProps) {
   const handleTogglePin = (memoryId: string) => {
     triggerHapticLight();
     togglePinCoachMemory(memoryId);
+    if (hubDetected && hubBaseUrl) {
+      const updated = useWorkoutStore
+        .getState()
+        .coachMemories.find((item) => item.memoryId === memoryId);
+      if (updated) {
+        void hubLocalClient
+          .upsertCoachMemory(hubBaseUrl, updated)
+          .catch(() => {});
+      }
+    }
   };
 
   return (

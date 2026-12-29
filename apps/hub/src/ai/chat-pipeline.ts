@@ -1527,16 +1527,43 @@ export class AiChatPipeline {
     force?: boolean;
     signal?: AbortSignal;
   }): Promise<ChatCompactionResult> {
-    return runChatCompaction({
-      db: this.db,
-      relayBridge: this.relayBridge,
-      cliRunner: this.cliRunner,
-      cliOptions: this.cliOptions,
-      pathOptions: this.pathOptions,
-      force: options?.force ?? false,
-      now: this.now,
-      signal: options?.signal,
-    });
+    const compactController = new AbortController();
+    const prevController = this.activeAbortController;
+    const isStandaloneRun = prevController === null;
+    if (isStandaloneRun) {
+      this.activeAbortController = compactController;
+    }
+
+    const onExternalAbort = (): void => {
+      compactController.abort();
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        compactController.abort();
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+
+    try {
+      return await runChatCompaction({
+        db: this.db,
+        relayBridge: this.relayBridge,
+        cliRunner: this.cliRunner,
+        cliOptions: this.cliOptions,
+        pathOptions: this.pathOptions,
+        force: options?.force ?? false,
+        now: this.now,
+        signal: compactController.signal,
+      });
+    } finally {
+      options?.signal?.removeEventListener('abort', onExternalAbort);
+      if (isStandaloneRun && this.activeAbortController === compactController) {
+        this.activeAbortController = null;
+      }
+    }
   }
 
   private maybeRunAutoCompaction(
@@ -1753,8 +1780,11 @@ export class AiChatPipeline {
         );
       }
 
-      const syncStepId = this.addActivityStep('sync', '응답 저장 및 Relay 동기화');
-      const finalActivitySteps = this.finishActivitySession('done');
+      const saveStepId = this.addActivityStep('sync', '응답 저장 완료');
+      this.finishActivityStep(saveStepId, 'done', '어시스턴트 응답을 로컬 DB에 저장했어요');
+      const persistedActivitySteps = (
+        this.activeChatActivity?.steps ?? []
+      ).map((step) => ({ ...step }));
       const assistantMessageId = `msg_ai_${crypto.randomUUID()}`;
 
       const assistantMessage: ChatMessage = ChatMessageSchema.parse({
@@ -1767,8 +1797,8 @@ export class AiChatPipeline {
         ...(finalOutput.proposals.length > 0
           ? { proposals: finalOutput.proposals }
           : {}),
-        ...(finalActivitySteps.length > 0
-          ? { activitySteps: finalActivitySteps.slice(0, MAX_ACTIVITY_STEPS) }
+        ...(persistedActivitySteps.length > 0
+          ? { activitySteps: persistedActivitySteps.slice(0, MAX_ACTIVITY_STEPS) }
           : {}),
       });
 
@@ -1799,8 +1829,10 @@ export class AiChatPipeline {
         summary: finalOutput.replyText.slice(0, 140),
       })!;
 
+      const relayStepId = this.addActivityStep('sync', 'Relay 동기화 반영');
       await this.syncRelayIfActive(runController);
-      this.finishActivityStep(syncStepId, 'done', '동기화 완료');
+      this.finishActivityStep(relayStepId, 'done', '동기화 완료');
+      this.finishActivitySession('done');
 
       // Check post-turn compaction threshold (e.g., 16th message just completed)
       if (!runController.signal.aborted) {
@@ -1827,6 +1859,18 @@ export class AiChatPipeline {
         initialRun,
         rawMessage,
       );
+      if (!runController.signal.aborted) {
+        try {
+          this.markUserMessageStatus(
+            userMessage,
+            'failed',
+            this.now().toISOString(),
+          );
+          await this.syncRelayIfActive(runController);
+        } catch {
+          // Keep failure handling resilient during shutdown or DB errors
+        }
+      }
       return {
         ok: false,
         run: failedRun,

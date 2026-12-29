@@ -680,38 +680,49 @@ export const AI_ACTIVITY_STEP_STATUSES = ['running', 'done', 'error'] as const;
 export type AiActivityStepStatus = (typeof AI_ACTIVITY_STEP_STATUSES)[number];
 export const AiActivityStepStatusSchema = z.enum(AI_ACTIVITY_STEP_STATUSES);
 
-export const AiActivityStepSchema = z
-  .object({
-    stepId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(80)
-      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
-    kind: AiActivityStepKindSchema,
-    label: z.string().trim().min(1).max(120),
-    detail: z.string().max(240).optional(),
-    status: AiActivityStepStatusSchema,
-    startedAt: IsoTimestampSchema,
-    finishedAt: IsoTimestampSchema.optional(),
-    durationMs: z.number().int().min(0).max(3_600_000).optional(),
-  })
-  .superRefine((step, ctx) => {
-    const protoPaths = findPrototypePollutionPaths(step, 'activityStep');
-    for (const path of protoPaths) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `Forbidden prototype pollution key at ${path}`,
-      });
-    }
-    const secretIssues = findSecretIssuesInPayload(step, 'activityStep');
-    for (const issue of secretIssues) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `${issue.path}: ${issue.reason}`,
-      });
-    }
-  });
+function createSafeObjectPrecheck(rootPath: string) {
+  return z
+    .custom<Record<string, unknown>>(
+      (raw) => raw !== null && typeof raw === 'object' && !Array.isArray(raw),
+      { message: `${rootPath} must be a plain object` },
+    )
+    .superRefine((raw, ctx) => {
+      const protoPaths = findPrototypePollutionPaths(raw, rootPath);
+      for (const path of protoPaths) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Forbidden prototype pollution key at ${path}`,
+        });
+      }
+      const secretIssues = findSecretIssuesInPayload(raw, rootPath);
+      for (const issue of secretIssues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${issue.path}: ${issue.reason}`,
+        });
+      }
+    });
+}
+
+export const AiActivityStepSchema = createSafeObjectPrecheck('activityStep').pipe(
+  z
+    .object({
+      stepId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(80)
+        .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+      kind: AiActivityStepKindSchema,
+      label: z.string().trim().min(1).max(120),
+      detail: z.string().max(240).optional(),
+      status: AiActivityStepStatusSchema,
+      startedAt: IsoTimestampSchema,
+      finishedAt: IsoTimestampSchema.optional(),
+      durationMs: z.number().int().min(0).max(3_600_000).optional(),
+    })
+    .strict(),
+);
 
 export type AiActivityStep = z.infer<typeof AiActivityStepSchema>;
 
@@ -727,77 +738,47 @@ export const COACH_MEMORY_CATEGORIES = [
 export type CoachMemoryCategory = (typeof COACH_MEMORY_CATEGORIES)[number];
 export const CoachMemoryCategorySchema = z.enum(COACH_MEMORY_CATEGORIES);
 
-export const CoachMemoryItemSchema = z
-  .object({
-    memoryId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
-    category: CoachMemoryCategorySchema,
-    content: z.string().trim().min(1).max(240),
-    source: z.enum(['ai', 'user']),
-    pinned: z.boolean(),
-    updatedAt: IsoTimestampSchema,
-    archived: z.boolean().optional(),
-  })
-  .superRefine((item, ctx) => {
-    const protoPaths = findPrototypePollutionPaths(item, 'coachMemory');
-    for (const path of protoPaths) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `Forbidden prototype pollution key at ${path}`,
-      });
-    }
-    const secretIssues = findSecretIssuesInPayload(item, 'coachMemory');
-    for (const issue of secretIssues) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `${issue.path}: ${issue.reason}`,
-      });
-    }
-  });
+export const CoachMemoryItemSchema = createSafeObjectPrecheck('coachMemory').pipe(
+  z
+    .object({
+      memoryId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(128)
+        .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+      category: CoachMemoryCategorySchema,
+      content: z.string().trim().min(1).max(240),
+      source: z.enum(['ai', 'user']),
+      pinned: z.boolean(),
+      updatedAt: IsoTimestampSchema,
+      archived: z.boolean().optional(),
+    })
+    .strict(),
+);
 
 export type CoachMemoryItem = z.infer<typeof CoachMemoryItemSchema>;
 
-export const ChatSessionSummarySchema = z
-  .object({
-    summaryId: z.literal('current'),
-    summaryText: z.string().max(1600),
-    coveredUntilMessageId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
-    coveredMessageCount: z.number().int().min(0),
-    compactedAt: IsoTimestampSchema,
-    updatedAt: IsoTimestampSchema,
-    compactionCount: z.number().int().min(0),
-  })
-  .superRefine((summary, ctx) => {
-    const protoPaths = findPrototypePollutionPaths(
-      summary,
-      'chatSessionSummary',
-    );
-    for (const path of protoPaths) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `Forbidden prototype pollution key at ${path}`,
-      });
-    }
-    const secretIssues = findSecretIssuesInPayload(
-      summary,
-      'chatSessionSummary',
-    );
-    for (const issue of secretIssues) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `${issue.path}: ${issue.reason}`,
-      });
-    }
-  });
+export const ChatSessionSummarySchema = createSafeObjectPrecheck(
+  'chatSessionSummary',
+).pipe(
+  z
+    .object({
+      summaryId: z.literal('current'),
+      summaryText: z.string().max(1600),
+      coveredUntilMessageId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(128)
+        .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+      coveredMessageCount: z.number().int().min(0),
+      compactedAt: IsoTimestampSchema,
+      updatedAt: IsoTimestampSchema,
+      compactionCount: z.number().int().min(0),
+    })
+    .strict(),
+);
 
 export type ChatSessionSummary = z.infer<typeof ChatSessionSummarySchema>;
 

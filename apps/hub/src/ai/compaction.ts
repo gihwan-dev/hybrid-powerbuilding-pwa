@@ -5,6 +5,8 @@ import {
   CoachMemoryItemSchema,
   assertNoSecretKeysInPayload,
   findPrototypePollutionPaths,
+  findSecretIssuesInPayload,
+  isForbiddenPrototypeKey,
   type ChatMessage,
   type ChatSessionSummary,
   type CoachMemoryItem,
@@ -294,16 +296,21 @@ export function applyMemoryUpdatesToDb(
         );
       if (!target) continue;
 
-      const archivedItem: CoachMemoryItem = CoachMemoryItemSchema.parse({
+      const parsedArchived = CoachMemoryItemSchema.safeParse({
         ...target,
         archived: true,
         updatedAt: nowIso,
       });
-
-      assertNoSecretKeysInPayload(
-        archivedItem,
-        `coach_memory.${archivedItem.memoryId}`,
-      );
+      if (!parsedArchived.success) continue;
+      const archivedItem: CoachMemoryItem = parsedArchived.data;
+      if (
+        findSecretIssuesInPayload(
+          archivedItem,
+          `coach_memory.${archivedItem.memoryId}`,
+        ).length > 0
+      ) {
+        continue;
+      }
 
       db.recordLocalEvent(
         {
@@ -326,11 +333,16 @@ export function applyMemoryUpdatesToDb(
       (update.memoryId ? byId.get(update.memoryId) : undefined) ??
       byCategoryContent.get(dedupKey);
 
+    const requestedMemoryId = update.memoryId?.trim();
+    if (requestedMemoryId && isForbiddenPrototypeKey(requestedMemoryId)) {
+      continue;
+    }
+
     const memoryId =
       matched?.memoryId ??
-      (update.memoryId?.trim() || `mem_${crypto.randomUUID().slice(0, 12)}`);
+      (requestedMemoryId || `mem_${crypto.randomUUID().slice(0, 12)}`);
 
-    const nextItem: CoachMemoryItem = CoachMemoryItemSchema.parse({
+    const parsedNext = CoachMemoryItemSchema.safeParse({
       memoryId,
       category: update.category,
       content: cleanContent,
@@ -338,8 +350,14 @@ export function applyMemoryUpdatesToDb(
       pinned: matched?.pinned ?? false,
       updatedAt: nowIso,
     });
-
-    assertNoSecretKeysInPayload(nextItem, `coach_memory.${nextItem.memoryId}`);
+    if (!parsedNext.success) continue;
+    const nextItem: CoachMemoryItem = parsedNext.data;
+    if (
+      findSecretIssuesInPayload(nextItem, `coach_memory.${nextItem.memoryId}`)
+        .length > 0
+    ) {
+      continue;
+    }
 
     db.recordLocalEvent(
       {

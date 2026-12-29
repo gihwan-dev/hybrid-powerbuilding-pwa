@@ -4,13 +4,18 @@ import http from 'node:http';
 import path from 'node:path';
 import {
   ChatMessageSchema,
+  CoachMemoryItemSchema,
   DeviceRevokeRequestSchema,
   IsoDateSchema,
+  IsoTimestampSchema,
   PairCreateRequestSchema,
   SecretPayloadError,
   TIME_HHMM_REGEX,
   assertNoSecretKeysInPayload,
+  findPrototypePollutionPaths,
+  isForbiddenPrototypeKey,
   type ChatMessage,
+  type CoachMemoryItem,
 } from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
@@ -80,6 +85,18 @@ const CompactChatBodySchema = z
   .object({
     force: z.boolean().optional(),
     async: z.boolean().optional(),
+  })
+  .strict();
+
+const DeleteCoachMemoryBodySchema = z
+  .object({
+    memoryId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key'),
+    updatedAt: IsoTimestampSchema.optional(),
   })
   .strict();
 
@@ -1138,6 +1155,168 @@ export class HubHttpServer {
           res,
           200,
           this.db.getV3StateSnapshot({ recentLimit: limit }),
+          cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/v3/memories/upsert') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, false);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        if (
+          findPrototypePollutionPaths(bodyResult.data, 'coach_memory_upsert')
+            .length > 0
+        ) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Forbidden prototype pollution key in coach memory payload',
+            cors.headers,
+          );
+          return;
+        }
+        try {
+          assertNoSecretKeysInPayload(bodyResult.data, 'coach_memory_upsert');
+        } catch (error) {
+          if (error instanceof SecretPayloadError) {
+            sendError(
+              res,
+              400,
+              'secret_payload_blocked',
+              'Sensitive keys or token values are not allowed in coach memories',
+              cors.headers,
+            );
+            return;
+          }
+          throw error;
+        }
+        const parsed = CoachMemoryItemSchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid coach memory payload',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+        const memory: CoachMemoryItem = parsed.data;
+        const nowIso = this.now().toISOString();
+        this.db.recordLocalEvent(
+          {
+            eventId: `evt_local_mem_up_${crypto.randomUUID()}`,
+            entityType: 'coach_memory',
+            entityKey: memory.memoryId,
+            payload: memory as unknown as Record<string, unknown>,
+            clientUpdatedAt: memory.updatedAt,
+          },
+          this.db.getHubDeviceId(),
+          nowIso,
+        );
+        if (this.relayBridge.getStatus().state !== 'unconfigured') {
+          void this.relayBridge.syncNow().catch(() => {});
+        }
+        sendJson(res, 200, { ok: true, memory }, cors.headers);
+        return;
+      }
+
+      if (pathname === '/api/v3/memories/delete') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, false);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        const parsed = DeleteCoachMemoryBodySchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid coach memory delete request',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+        const nowIso = parsed.data.updatedAt ?? this.now().toISOString();
+        const existingSnap = this.db.getSnapshot(
+          'coach_memory',
+          parsed.data.memoryId,
+        );
+        const existingParsed =
+          existingSnap && !existingSnap.deleted && existingSnap.payload
+            ? CoachMemoryItemSchema.safeParse(existingSnap.payload)
+            : null;
+        if (existingParsed?.success) {
+          const archivedMemory: CoachMemoryItem = CoachMemoryItemSchema.parse({
+            ...existingParsed.data,
+            archived: true,
+            updatedAt: nowIso,
+          });
+          this.db.recordLocalEvent(
+            {
+              eventId: `evt_local_mem_rm_${crypto.randomUUID()}`,
+              entityType: 'coach_memory',
+              entityKey: archivedMemory.memoryId,
+              payload: archivedMemory as unknown as Record<string, unknown>,
+              clientUpdatedAt: nowIso,
+            },
+            this.db.getHubDeviceId(),
+            nowIso,
+          );
+        } else {
+          this.db.recordLocalEvent(
+            {
+              eventId: `evt_local_mem_del_${crypto.randomUUID()}`,
+              entityType: 'coach_memory',
+              entityKey: parsed.data.memoryId,
+              payload: null,
+              deleted: true,
+              clientUpdatedAt: nowIso,
+            },
+            this.db.getHubDeviceId(),
+            nowIso,
+          );
+        }
+        if (this.relayBridge.getStatus().state !== 'unconfigured') {
+          void this.relayBridge.syncNow().catch(() => {});
+        }
+        sendJson(
+          res,
+          200,
+          { ok: true, memoryId: parsed.data.memoryId, archivedAt: nowIso },
           cors.headers,
         );
         return;

@@ -30,6 +30,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type KeyboardEvent,
 } from 'react';
@@ -98,7 +99,6 @@ interface ChatPanelThreadContextValue {
   messagesById: ReadonlyMap<string, ChatMessage>;
   chatSessionSummary: ChatSessionSummary | null;
   onDispatchMessage: (text: string) => void;
-  onRegenerateMessage: (assistantMessageId: string) => void;
 }
 
 const ChatPanelThreadContext =
@@ -391,7 +391,6 @@ function AssistantMessageItem() {
 
           <ActionBarPrimitive.Reload
             aria-label="응답 다시 생성"
-            onClick={() => ctx?.onRegenerateMessage(messageId)}
             className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-white px-2.5 text-[11px] font-semibold text-[#4E5968] border border-[#E5E8EB] transition-colors hover:border-[#0064FF] hover:text-[#0064FF] disabled:opacity-40"
           >
             <RefreshCw className="h-3 w-3" aria-hidden="true" />
@@ -444,6 +443,7 @@ export function ChatPanel({
   const [isMemorySheetOpen, setIsMemorySheetOpen] = useState(false);
   const [isCompacting, setIsCompacting] = useState(false);
   const [isComposingIme, setIsComposingIme] = useState(false);
+  const isDispatchingRef = useRef(false);
 
   const todayISO = getLocalTodayIso();
 
@@ -522,7 +522,10 @@ export function ChatPanel({
   const dispatchMessage = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || isSending || isAiWaiting) return;
+      if (!trimmed || isDispatchingRef.current || isSending || isAiWaiting) {
+        return;
+      }
+      isDispatchingRef.current = true;
       triggerHapticLight();
       setIsSending(true);
       setSendingStartedAtMs(Date.now());
@@ -535,39 +538,13 @@ export function ChatPanel({
           dateISO: todayISO,
         });
       } finally {
+        isDispatchingRef.current = false;
         setPendingHubText(null);
         setIsSending(false);
         setSendingStartedAtMs(null);
       }
     },
     [hubBaseUrl, hubDetected, isAiWaiting, isSending, todayISO],
-  );
-
-  const handleRegenerateMessage = useCallback(
-    (assistantMessageId: string) => {
-      if (isSending || isAiWaiting) return;
-      const target = messagesById.get(assistantMessageId);
-      if (target?.inReplyToMessageId) {
-        const parentUser = messagesById.get(target.inReplyToMessageId);
-        if (parentUser && parentUser.role === 'user') {
-          void dispatchMessage(parentUser.text);
-          return;
-        }
-      }
-      const idx = chatMessages.findIndex(
-        (m) => m.messageId === assistantMessageId,
-      );
-      if (idx > 0) {
-        for (let i = idx - 1; i >= 0; i -= 1) {
-          const prev = chatMessages[i];
-          if (prev && prev.role === 'user') {
-            void dispatchMessage(prev.text);
-            return;
-          }
-        }
-      }
-    },
-    [chatMessages, dispatchMessage, isAiWaiting, isSending, messagesById],
   );
 
   const handleManualCompaction = async () => {
@@ -592,13 +569,40 @@ export function ChatPanel({
 
   const handleRuntimeReload = useCallback(
     async (parentId: string | null) => {
-      if (!parentId) return;
-      const parentMsg = messagesById.get(parentId);
-      if (parentMsg && parentMsg.role === 'user') {
-        await dispatchMessage(parentMsg.text);
+      if (parentId) {
+        const parentMsg = messagesById.get(parentId);
+        if (parentMsg?.role === 'user') {
+          await dispatchMessage(parentMsg.text);
+          return;
+        }
+        if (parentMsg?.inReplyToMessageId) {
+          const originalUser = messagesById.get(parentMsg.inReplyToMessageId);
+          if (originalUser?.role === 'user') {
+            await dispatchMessage(originalUser.text);
+            return;
+          }
+        }
+        const parentIdx = chatMessages.findIndex(
+          (m) => m.messageId === parentId,
+        );
+        if (parentIdx > 0) {
+          for (let i = parentIdx - 1; i >= 0; i -= 1) {
+            const candidate = chatMessages[i];
+            if (candidate?.role === 'user') {
+              await dispatchMessage(candidate.text);
+              return;
+            }
+          }
+        }
+      }
+      const lastUser = [...chatMessages]
+        .reverse()
+        .find((m) => m.role === 'user');
+      if (lastUser) {
+        await dispatchMessage(lastUser.text);
       }
     },
-    [dispatchMessage, messagesById],
+    [chatMessages, dispatchMessage, messagesById],
   );
 
   const handleRuntimeCancel = useCallback(async () => {
@@ -616,15 +620,13 @@ export function ChatPanel({
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const nativeEvent = event.nativeEvent as globalThis.KeyboardEvent;
-    if (
+    const isIme =
       isComposingIme ||
       nativeEvent.isComposing ||
       event.keyCode === 229 ||
-      nativeEvent.keyCode === 229
-    ) {
-      if (event.key === 'Enter') {
-        event.stopPropagation();
-      }
+      nativeEvent.keyCode === 229;
+    if (isIme && event.key === 'Enter') {
+      event.preventDefault();
     }
   };
 
@@ -654,6 +656,12 @@ export function ChatPanel({
   })();
 
   const isSidebar = variant === 'sidebar';
+  const isSummaryAnchorVisible = Boolean(
+    chatSessionSummary &&
+      messagesById.has(chatSessionSummary.coveredUntilMessageId),
+  );
+  const activePendingMessageId =
+    chatTask?.pendingMessageId ?? pendingUnrepliedUserMsg?.messageId ?? null;
 
   const threadContextValue = useMemo<ChatPanelThreadContextValue>(
     () => ({
@@ -663,15 +671,8 @@ export function ChatPanel({
       onDispatchMessage: (text) => {
         void dispatchMessage(text);
       },
-      onRegenerateMessage: handleRegenerateMessage,
     }),
-    [
-      chatSessionSummary,
-      dispatchMessage,
-      handleRegenerateMessage,
-      isSidebar,
-      messagesById,
-    ],
+    [chatSessionSummary, dispatchMessage, isSidebar, messagesById],
   );
 
   return (
@@ -838,6 +839,10 @@ export function ChatPanel({
                 </div>
               </ThreadPrimitive.Empty>
 
+              {chatSessionSummary && !isSummaryAnchorVisible ? (
+                <CompactionDividerCard summary={chatSessionSummary} />
+              ) : null}
+
               <ThreadPrimitive.Messages
                 components={{
                   UserMessage: UserMessageItem,
@@ -865,6 +870,7 @@ export function ChatPanel({
                   <LiveAiActivityTrace
                     isRunning={isAiWaiting}
                     elapsedSeconds={chatElapsedSeconds}
+                    pendingMessageId={activePendingMessageId}
                     fallbackLabel={
                       chatTask?.message ?? 'AI 코치가 계획을 구성하고 있어요'
                     }

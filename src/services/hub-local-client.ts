@@ -208,6 +208,7 @@ export interface HubV3StateResponse {
   dynamicFormSchemas: Record<string, DynamicFormSchemaDef>;
   recentDynamicRecords: DynamicRecord[];
   coachMemories?: CoachMemoryItem[];
+  archivedCoachMemories?: CoachMemoryItem[];
   chatSessionSummary?: ChatSessionSummary | null;
   lastPulledSeq: number;
 }
@@ -613,6 +614,40 @@ export function createHubLocalClient(
         fetchImpl,
         `${baseUrl.replace(/\/+$/, '')}/api/v3/state?limit=${Math.max(1, Math.min(limit, 200))}`,
         { method: 'GET' },
+      );
+    },
+
+    async upsertCoachMemory(
+      baseUrl: string,
+      memory: CoachMemoryItem,
+    ): Promise<{ ok: boolean; memory: CoachMemoryItem }> {
+      return fetchHubJson<{ ok: boolean; memory: CoachMemoryItem }>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/memories/upsert`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(memory),
+        },
+      );
+    },
+
+    async deleteCoachMemory(
+      baseUrl: string,
+      memoryId: string,
+      updatedAt?: string,
+    ): Promise<{ ok: boolean; memoryId: string; archivedAt: string }> {
+      return fetchHubJson<{ ok: boolean; memoryId: string; archivedAt: string }>(
+        fetchImpl,
+        `${baseUrl.replace(/\/+$/, '')}/api/v3/memories/delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            memoryId,
+            ...(updatedAt ? { updatedAt } : {}),
+          }),
+        },
       );
     },
   };

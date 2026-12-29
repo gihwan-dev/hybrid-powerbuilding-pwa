@@ -22,6 +22,7 @@ import {
   TIME_HHMM_REGEX,
   findPrototypePollutionPaths,
   findSecretIssuesInPayload,
+  isForbiddenPrototypeKey,
 } from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
@@ -38,7 +39,13 @@ export const HUB_CHAT_MAX_SUMMARY_LENGTH = 1600;
 export const ChatMemoryUpdateSchema = z
   .object({
     op: z.enum(['upsert', 'remove']),
-    memoryId: z.string().trim().min(1).max(128).optional(),
+    memoryId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key')
+      .optional(),
     category: CoachMemoryCategorySchema,
     content: z.string().trim().min(1).max(240),
   })

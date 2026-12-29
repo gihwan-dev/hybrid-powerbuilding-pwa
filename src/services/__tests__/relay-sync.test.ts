@@ -2129,4 +2129,96 @@ describe('Relay sync manager: pairing, ownership merge, offline coalescing, WS &
 
     manager.disconnect();
   });
+
+  it('M-3: clears demo coachMemories and chatSessionSummary before applying real server events', async () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+    store.getState().loadDemoData();
+    store.getState().upsertCoachMemory({
+      memoryId: 'mem_demo_only',
+      category: 'preference',
+      content: '체험 모드 전용 메모리',
+      source: 'user',
+      pinned: false,
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    });
+    store.getState().setChatSessionSummary({
+      summaryId: 'current',
+      summaryText: '체험 모드 전용 요약',
+      coveredUntilMessageId: 'msg_demo_1',
+      coveredMessageCount: 4,
+      compactedAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-28T00:00:00.000Z',
+      compactionCount: 1,
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/pair/claim') {
+        const body = JSON.parse(String(init?.body)) as { deviceId: string };
+        return new Response(
+          JSON.stringify({
+            deviceId: body.deviceId,
+            role: 'client',
+            deviceToken: 'tok_demo_clear_mem_1234567890',
+            latestSeq: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/sync/pull') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        return new Response(
+          JSON.stringify({
+            events:
+              after === 0
+                ? [
+                    {
+                      serverSeq: 1,
+                      eventId: 'evt_srv_real_f45',
+                      deviceId: 'hub-primary',
+                      entityType: 'f45_session',
+                      entityKey: 'f45_real_1',
+                      payload: {
+                        id: 'f45_real_1',
+                        dateISO: '2026-12-28',
+                        dayKey: 'mon',
+                        classTitle: '실전 하이브리드',
+                        rpe: 7,
+                        lowerBodyImpact: 'low',
+                      },
+                      deleted: false,
+                      clientUpdatedAt: '2026-12-28T09:00:00.000Z',
+                      receivedAt: '2026-12-28T09:00:01.000Z',
+                    },
+                  ]
+                : [],
+            latestSeq: 1,
+            hasMore: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const manager = createRelaySyncManager({
+      store,
+      storage,
+      client: createRelaySyncClient(fetchImpl),
+      WebSocketImpl: null,
+      onUiPatch: () => {},
+    });
+
+    const pairRes = await manager.pairWithCode({
+      relayUrl: 'https://relay.example.workers.dev',
+      code: 'KL23MN',
+    });
+    expect(pairRes.ok).toBe(true);
+    expect(store.getState().isDemoMode).toBe(false);
+    expect(store.getState().coachMemories).toEqual([]);
+    expect(store.getState().chatSessionSummary).toBeNull();
+
+    manager.disconnect();
+  });
 });

@@ -62,6 +62,28 @@ const fallbackScopeTimers: Partial<
 > = {};
 const fallbackMessageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+/**
+ * Tracks local memory deletion timestamps so an in-flight `GET /api/v3/state`
+ * snapshot cannot resurrect a memory that the user just deleted locally.
+ */
+const locallyDeletedMemoryTimestamps = new Map<string, string>();
+
+export function markCoachMemoryLocallyDeleted(
+  memoryId: string,
+  deletedAtIso: string = new Date().toISOString(),
+): void {
+  if (!memoryId.trim()) return;
+  locallyDeletedMemoryTimestamps.set(memoryId, deletedAtIso);
+}
+
+export function clearCoachMemoryLocalDeletion(memoryId: string): void {
+  locallyDeletedMemoryTimestamps.delete(memoryId);
+}
+
+export function resetCoachMemoryDeletionCache(): void {
+  locallyDeletedMemoryTimestamps.clear();
+}
+
 let activeHubRunPollId: string | null = null;
 
 const scopeCancellationGeneration: Record<AiGenerationScope, number> = {
@@ -649,7 +671,34 @@ export async function syncLocalHubChatAndV3State(
       store.saveDynamicRecord(record);
     }
   }
+  // Remove memories that were archived on the Hub (unless client has a strictly newer edit)
+  for (const archived of v3State.archivedCoachMemories ?? []) {
+    const localMem = useWorkoutStore
+      .getState()
+      .coachMemories.find((item) => item.memoryId === archived.memoryId);
+    if (localMem && archived.updatedAt >= localMem.updatedAt) {
+      store.removeCoachMemory(archived.memoryId);
+    }
+    const localDelTs = locallyDeletedMemoryTimestamps.get(archived.memoryId);
+    if (localDelTs && archived.updatedAt >= localDelTs) {
+      locallyDeletedMemoryTimestamps.delete(archived.memoryId);
+    }
+  }
+
   for (const memory of v3State.coachMemories ?? []) {
+    const localDelTs = locallyDeletedMemoryTimestamps.get(memory.memoryId);
+    if (localDelTs && memory.updatedAt <= localDelTs) {
+      continue;
+    }
+    if (memory.archived) {
+      const localMem = useWorkoutStore
+        .getState()
+        .coachMemories.find((item) => item.memoryId === memory.memoryId);
+      if (localMem && memory.updatedAt >= localMem.updatedAt) {
+        store.removeCoachMemory(memory.memoryId);
+      }
+      continue;
+    }
     const localMem = useWorkoutStore
       .getState()
       .coachMemories.find((item) => item.memoryId === memory.memoryId);
