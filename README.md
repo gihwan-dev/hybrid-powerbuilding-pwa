@@ -173,11 +173,30 @@ npm run build
 npm run build -w @liftlog/hub
 ```
 
-최초 1회 실행 시 Relay 주소와 부트스트랩 시크릿을 환경변수로 전달해 허브 자격 증명(`~/Library/Application Support/liftlog-hub/credentials.json`)을 자동 발급받습니다.
+최초 1회 Relay의 `POST /hub/bootstrap` 엔드포인트에 `X-Bootstrap-Secret` 헤더로 요청해 허브용 `deviceToken`을 발급받고, Mac 로컬 자격 증명 파일(`~/Library/Application Support/liftlog-hub/credentials.json`)에 `0600` 권한으로 저장합니다.
+
+```bash
+# 1) Relay에서 허브용 deviceToken 발급 (응답 JSON의 deviceToken 값 확인)
+curl -sS -X POST "https://your-relay.workers.dev/hub/bootstrap" \
+  -H "X-Bootstrap-Secret: <설정한-부트스트랩-시크릿>" \
+  -H "Content-Type: application/json" \
+  -d '{"label":"Mac Hub"}'
+
+# 2) 자격 증명 디렉터리 생성 및 credentials.json 저장 (소유자 전용 600 권한)
+HUB_DIR="$HOME/Library/Application Support/liftlog-hub"
+mkdir -p "$HUB_DIR" && chmod 700 "$HUB_DIR"
+cat <<'EOF' > "$HUB_DIR/credentials.json"
+{
+  "deviceToken": "<발급받은-deviceToken>"
+}
+EOF
+chmod 600 "$HUB_DIR/credentials.json"
+```
+
+자격 증명 파일을 저장한 뒤 로컬에서 바로 허브를 실행할 수 있습니다. (파일 저장 대신 임시 테스트를 하려면 `LIFTLOG_RELAY_DEVICE_TOKEN="<발급받은-deviceToken>"` 환경변수로 덮어쓸 수도 있습니다.)
 
 ```bash
 LIFTLOG_RELAY_URL="https://your-relay.workers.dev" \
-LIFTLOG_RELAY_BOOTSTRAP_SECRET="<설정한-부트스트랩-시크릿>" \
 node apps/hub/dist/index.mjs
 ```
 
@@ -246,7 +265,7 @@ flowchart TB
   end
 
   subgraph Release["CI/CD 및 모바일 OTA (GitHub)"]
-    Actions["GitHub Actions (check:all 및 APK/OTA 빌드)"]
+    Actions["GitHub Actions (하네스 린트, 테스트, 타입체크 및 APK/OTA 빌드)"]
     Releases["GitHub Releases (APK 및 SHA-256 OTA 번들)"]
     Manifest["ota-manifest 브랜치 (latest.json)"]
     Actions --> Releases
