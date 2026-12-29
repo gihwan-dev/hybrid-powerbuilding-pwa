@@ -11,6 +11,7 @@ import {
   useHubDetectionStore,
   type HubAiRunRecord,
   type HubTodayPlanScope,
+  type LocalHubWritableV3EntityType,
 } from '../../services/hub-local-client';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import {
@@ -67,6 +68,87 @@ const fallbackMessageTimers = new Map<string, ReturnType<typeof setTimeout>>();
  * snapshot cannot resurrect a memory that the user just deleted locally.
  */
 const locallyDeletedMemoryTimestamps = new Map<string, string>();
+
+/**
+ * Tracks local v3 entity deletion timestamps (e.g. proposal Undo removing a newly
+ * created timeline/plan/schema/surface) so an in-flight `GET /api/v3/state`
+ * snapshot cannot resurrect the deleted entity.
+ */
+const locallyDeletedV3EntityTimestamps = new Map<string, string>();
+
+function makeLocalV3EntityKey(
+  entityType: LocalHubWritableV3EntityType,
+  entityKey: string,
+): string {
+  return `${entityType}:${entityKey}`;
+}
+
+export function persistV3EntityToLocalHub(
+  entityType: LocalHubWritableV3EntityType,
+  entityKey: string,
+  payload: unknown,
+  clientUpdatedAt?: string,
+): void {
+  const trimmedKey = entityKey.trim();
+  if (!trimmedKey || !payload || typeof payload !== 'object') return;
+  locallyDeletedV3EntityTimestamps.delete(
+    makeLocalV3EntityKey(entityType, trimmedKey),
+  );
+  const { detected, baseUrl } = useHubDetectionStore.getState();
+  if (!detected || !baseUrl) return;
+  void hubLocalClient
+    .upsertV3Entity(baseUrl, {
+      entityType,
+      entityKey: trimmedKey,
+      payload: payload as Record<string, unknown>,
+      ...(clientUpdatedAt ? { clientUpdatedAt } : {}),
+    })
+    .catch(() => {});
+}
+
+export function deleteV3EntityFromLocalHub(
+  entityType: LocalHubWritableV3EntityType,
+  entityKey: string,
+  deletedAt: string = new Date().toISOString(),
+): void {
+  const trimmedKey = entityKey.trim();
+  if (!trimmedKey) return;
+  locallyDeletedV3EntityTimestamps.set(
+    makeLocalV3EntityKey(entityType, trimmedKey),
+    deletedAt,
+  );
+  const { detected, baseUrl } = useHubDetectionStore.getState();
+  if (!detected || !baseUrl) return;
+  void hubLocalClient
+    .deleteV3Entity(baseUrl, {
+      entityType,
+      entityKey: trimmedKey,
+      deletedAt,
+    })
+    .catch(() => {});
+}
+
+export function resetV3EntityDeletionCache(): void {
+  locallyDeletedV3EntityTimestamps.clear();
+}
+
+function isBlockedByLocalV3EntityDeletion(
+  entityType: LocalHubWritableV3EntityType,
+  entityKey: string,
+  remoteUpdatedAt: string,
+): boolean {
+  const localDelTs = locallyDeletedV3EntityTimestamps.get(
+    makeLocalV3EntityKey(entityType, entityKey),
+  );
+  if (!localDelTs) return false;
+  if (isIsoTimestampStrictlyNewer(remoteUpdatedAt, localDelTs)) {
+    locallyDeletedV3EntityTimestamps.delete(
+      makeLocalV3EntityKey(entityType, entityKey),
+    );
+    return false;
+  }
+  return true;
+}
 
 function isIsoTimestampAtLeast(a: string, b: string): boolean {
   const aMs = Date.parse(a);
@@ -311,7 +393,7 @@ function isNewerRevision(
   if (localRev === undefined) return true;
   if (remoteRev > localRev) return true;
   if (remoteRev < localRev) return false;
-  return Boolean(localTs && remoteTs > localTs);
+  return Boolean(localTs && isIsoTimestampStrictlyNewer(remoteTs, localTs));
 }
 
 function resolveChatProgressMessage(contextHint?: string): string {
@@ -612,6 +694,15 @@ export async function syncLocalHubChatAndV3State(
     store.appendChatMessage(msg);
   }
   for (const plan of Object.values(v3State.dailyWorkoutPlans)) {
+    if (
+      isBlockedByLocalV3EntityDeletion(
+        'daily_workout_plan',
+        plan.dateISO,
+        plan.generatedAt,
+      )
+    ) {
+      continue;
+    }
     const localPlan = useWorkoutStore.getState().dailyWorkoutPlans[plan.dateISO];
     if (
       isNewerRevision(
@@ -625,6 +716,15 @@ export async function syncLocalHubChatAndV3State(
     }
   }
   for (const timeline of Object.values(v3State.dailyMealTimelines)) {
+    if (
+      isBlockedByLocalV3EntityDeletion(
+        'daily_meal_timeline',
+        timeline.dateISO,
+        timeline.updatedAt,
+      )
+    ) {
+      continue;
+    }
     const localTimeline =
       useWorkoutStore.getState().dailyMealTimelines[timeline.dateISO];
     if (
@@ -639,18 +739,35 @@ export async function syncLocalHubChatAndV3State(
     }
   }
   if (v3State.dietProfile) {
-    const localProfile = useWorkoutStore.getState().dietProfile;
     if (
-      !localProfile ||
-      isIsoTimestampStrictlyNewer(
+      !isBlockedByLocalV3EntityDeletion(
+        'diet_profile',
+        'current',
         v3State.dietProfile.updatedAt,
-        localProfile.updatedAt,
       )
     ) {
-      store.setDietProfile(v3State.dietProfile);
+      const localProfile = useWorkoutStore.getState().dietProfile;
+      if (
+        !localProfile ||
+        isIsoTimestampStrictlyNewer(
+          v3State.dietProfile.updatedAt,
+          localProfile.updatedAt,
+        )
+      ) {
+        store.setDietProfile(v3State.dietProfile);
+      }
     }
   }
   for (const schema of Object.values(v3State.dynamicFormSchemas)) {
+    if (
+      isBlockedByLocalV3EntityDeletion(
+        'dynamic_form_schema',
+        schema.schemaId,
+        schema.updatedAt,
+      )
+    ) {
+      continue;
+    }
     const localSchema =
       useWorkoutStore.getState().dynamicFormSchemas[schema.schemaId];
     if (
@@ -665,6 +782,15 @@ export async function syncLocalHubChatAndV3State(
     }
   }
   for (const surface of Object.values(v3State.a2uiSurfaces)) {
+    if (
+      isBlockedByLocalV3EntityDeletion(
+        'a2ui_surface',
+        surface.surfaceId,
+        surface.updatedAt,
+      )
+    ) {
+      continue;
+    }
     const localSurface =
       useWorkoutStore.getState().a2uiSurfaces[surface.surfaceId];
     if (

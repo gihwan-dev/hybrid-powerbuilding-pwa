@@ -1474,4 +1474,161 @@ process.stdout.write(JSON.stringify({
 
     db.close();
   });
+
+  it('normalizes chat proposal revisions, timestamps, and duplicate proposalIds above existing Hub snapshots', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    // Seed existing meal timeline at revision 4 and an older assistant message with proposalId "prop_meal_dup"
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_seed_meal_r4',
+        entityType: 'daily_meal_timeline',
+        entityKey: '2026-12-29',
+        payload: {
+          dateISO: '2026-12-29',
+          revision: 4,
+          targetCalories: 2200,
+          targetCarbsG: 230,
+          targetProteinG: 160,
+          targetFatG: 65,
+          updatedAt: '2026-12-29T08:00:00.000Z',
+          slots: [
+            {
+              slotId: 'breakfast',
+              timeHHMM: '08:00',
+              label: '아침',
+              status: 'completed',
+              items: [
+                {
+                  name: '현미밥',
+                  amountText: '150g',
+                  calories: 230,
+                  carbsG: 50,
+                  proteinG: 5,
+                  fatG: 1,
+                },
+              ],
+            },
+          ],
+        },
+        clientUpdatedAt: '2026-12-29T08:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-29T08:00:00.000Z',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_prev_assistant',
+        entityType: 'chat_message',
+        entityKey: 'msg_ai_prev_dup',
+        payload: {
+          messageId: 'msg_ai_prev_dup',
+          role: 'assistant',
+          text: '이전 제안이에요.',
+          createdAt: '2026-12-29T07:55:00.000Z',
+          status: 'completed',
+          proposals: [
+            {
+              kind: 'meal_timeline',
+              proposalId: 'prop_meal_dup',
+              summary: '이전 식단 제안',
+              timeline: {
+                dateISO: '2026-12-29',
+                revision: 3,
+                targetCalories: 2200,
+                targetCarbsG: 230,
+                targetProteinG: 160,
+                targetFatG: 65,
+                updatedAt: '2026-12-29T07:55:00.000Z',
+                slots: [],
+              },
+            },
+          ],
+        },
+        clientUpdatedAt: '2026-12-29T07:55:00.000Z',
+      },
+      'hub-1',
+      '2026-12-29T07:55:00.000Z',
+    );
+
+    const userMsg: ChatMessage = {
+      messageId: 'msg_user_norm_1',
+      role: 'user',
+      text: '저녁만 귀리 오트밀로 바꿔줘',
+      createdAt: '2026-12-29T08:05:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    const chatPipeline = new AiChatPipeline({
+      db,
+      now: () => new Date('2026-12-29T08:06:00.000Z'),
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          replyText: '저녁만 귀리 오트밀로 바꾼 새 식단표예요.',
+          proposals: [
+            {
+              kind: 'meal_timeline',
+              proposalId: 'prop_meal_dup',
+              summary: '저녁 귀리 대체 제안',
+              timeline: {
+                dateISO: '2026-12-29',
+                revision: 2,
+                targetCalories: 2180,
+                targetCarbsG: 220,
+                targetProteinG: 160,
+                targetFatG: 62,
+                updatedAt: '2026-12-29T07:50:00.000Z',
+                slots: [
+                  {
+                    slotId: 'dinner',
+                    timeHHMM: '21:00',
+                    label: '저녁',
+                    status: 'upcoming',
+                    items: [
+                      {
+                        name: '귀리 오트밀',
+                        amountText: '50g',
+                        calories: 190,
+                        carbsG: 34,
+                        proteinG: 7,
+                        fatG: 3,
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 12,
+      }),
+    });
+
+    const result = await chatPipeline.replyToUserMessage(userMsg.messageId, {
+      dateISO: '2026-12-29',
+    });
+    expect(result.ok).toBe(true);
+    const prop = result.assistantMessage?.proposals?.[0];
+    expect(prop?.kind).toBe('meal_timeline');
+    if (prop?.kind === 'meal_timeline') {
+      expect(prop.proposalId).not.toBe('prop_meal_dup');
+      expect(prop.proposalId.startsWith('prop_meal_dup_')).toBe(true);
+      expect(prop.timeline.revision).toBe(5);
+      expect(Date.parse(prop.timeline.updatedAt)).toBeGreaterThan(
+        Date.parse('2026-12-29T08:00:00.000Z'),
+      );
+    }
+
+    db.close();
+  });
 });

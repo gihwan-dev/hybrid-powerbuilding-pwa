@@ -123,11 +123,22 @@ export function formatSlotItemsSummary(slot: MealSlot): string {
     .join(', ');
 }
 
+function nextMonotonicTimestamp(prevIso?: string): string {
+  let nextMs = Date.now();
+  if (prevIso) {
+    const prevMs = Date.parse(prevIso);
+    if (Number.isFinite(prevMs) && prevMs >= nextMs) {
+      nextMs = prevMs + 1;
+    }
+  }
+  return new Date(nextMs).toISOString();
+}
+
 export function toggleMealSlotCompleted(
   timeline: DailyMealTimeline,
   slotId: string,
 ): DailyMealTimeline {
-  const nowIso = new Date().toISOString();
+  const nowIso = nextMonotonicTimestamp(timeline.updatedAt);
   return {
     ...timeline,
     revision: timeline.revision + 1,
@@ -150,7 +161,7 @@ export function upsertSlotInTimeline(
   slot: MealSlot,
   dietProfile: DietProfile | null,
 ): DailyMealTimeline {
-  const nowIso = new Date().toISOString();
+  const nowIso = nextMonotonicTimestamp(existing?.updatedAt);
   const base: DailyMealTimeline = existing ?? {
     dateISO,
     revision: 0,

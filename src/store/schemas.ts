@@ -12,6 +12,7 @@ import {
   DynamicFormSchemaDefSchema,
   DynamicFormSchemaIdSchema,
   DynamicRecordSchema,
+  IsoTimestampSchema,
   findPrototypePollutionPaths,
   isForbiddenPrototypeKey,
 } from '@liftlog/sync-protocol';
@@ -489,6 +490,52 @@ const DynamicFormSchemasMapSchema = createSafeKeyedRecordSchema(
   },
 );
 
+export const AppliedProposalKindSchema = z.enum([
+  'workout_plan',
+  'meal_timeline',
+  'diet_profile',
+  'cycle_direction',
+  'a2ui_surface',
+  'dynamic_form_schema',
+]);
+
+export type AppliedProposalKind = z.infer<typeof AppliedProposalKindSchema>;
+
+const AppliedProposalIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((value) => !isForbiddenPrototypeKey(value), 'Forbidden prototype key');
+
+export const AppliedProposalRecordSchema = z.object({
+  proposalId: AppliedProposalIdSchema,
+  kind: AppliedProposalKindSchema,
+  entityKey: z.string().trim().min(1).max(128),
+  appliedAt: IsoTimestampSchema,
+  appliedRevision: z.number().int().min(1).optional(),
+  appliedUpdatedAt: IsoTimestampSchema.optional(),
+  appliedCycleId: z.string().trim().min(1).max(128).optional(),
+  linkedProposalId: AppliedProposalIdSchema.optional(),
+});
+
+export type AppliedProposalRecord = z.infer<typeof AppliedProposalRecordSchema>;
+
+const AppliedProposalsMapSchema = createSafeKeyedRecordSchema(
+  AppliedProposalIdSchema,
+  AppliedProposalRecordSchema,
+  'appliedProposals',
+  (key, record, ctx) => {
+    if (record.proposalId !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key, 'proposalId'],
+        message: `Applied proposal key "${key}" must match proposalId "${record.proposalId}"`,
+      });
+    }
+  },
+);
+
 export const PersistedAppStateSchema = z.object({
   schemaVersion: z.literal(1),
   isDemoMode: z.boolean(),
@@ -536,6 +583,7 @@ export const PersistedAppStateSchema = z.object({
   hiddenA2uiSurfaceIds: z.array(A2UISurfaceIdSchema).default([]),
   dynamicFormSchemas: DynamicFormSchemasMapSchema.default({}),
   dynamicRecords: z.array(DynamicRecordSchema).default([]),
+  appliedProposals: AppliedProposalsMapSchema.default({}),
 });
 
 export {

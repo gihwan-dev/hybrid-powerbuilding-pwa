@@ -23,7 +23,11 @@ import {
 } from '../../domain/mesocycle';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { extractDynamicJointPainRecords } from '../a2ui/dynamic-form-validator';
-import { sendCoachChatMessage, useElapsedSeconds } from './chat-service';
+import {
+  persistV3EntityToLocalHub,
+  sendCoachChatMessage,
+  useElapsedSeconds,
+} from './chat-service';
 
 export interface CycleConsultViewProps {
   open: boolean;
@@ -167,7 +171,14 @@ export function CycleConsultView({
     try {
       const keepExistingCycle = strategy.id === 'keep' && Boolean(activeCycle);
       if (!keepExistingCycle) {
-        startManualCycle(strategy.phase, strategy.weeks, strategy.title);
+        const created = startManualCycle(
+          strategy.phase,
+          strategy.weeks,
+          strategy.title,
+        );
+        if (created) {
+          persistV3EntityToLocalHub('active_cycle', 'current', created);
+        }
       }
       const sent = await sendCoachChatMessage({
         text: strategy.prompt,

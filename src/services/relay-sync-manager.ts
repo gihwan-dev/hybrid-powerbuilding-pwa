@@ -1725,6 +1725,7 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         hiddenA2uiSurfaceIds: [],
         dynamicFormSchemas: {},
         dynamicRecords: [],
+        appliedProposals: {},
       }));
     } finally {
       isApplyingRemoteEvents = false;

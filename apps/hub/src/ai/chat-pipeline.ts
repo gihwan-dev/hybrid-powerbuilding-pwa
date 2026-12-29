@@ -899,6 +899,8 @@ export function buildChatPrompt(context: ChatContextBundle): string {
     '   - dynamic_form_schema: 어깨 통증 입력 등 새 데이터 수집 폼 스키마 정의 (DynamicFormSchemaDef, 관절 통증 필드는 safetyTag: "joint_pain" 및 bodyRegion 지정)',
     `   - a2ui_surface: 허용된 18종 컴포넌트(${A2UI_COMPONENT_TYPES.join(', ')})와 허용된 액션(${A2UI_ACTION_TYPES.join(', ')}), 허용된 surfaceId(${A2UI_SURFACE_IDS.join(', ')})만 사용해 최대 깊이 ${A2UI_MAX_DEPTH}, 최대 노드 ${A2UI_MAX_NODES}개로 구성한 화면 패치`,
     '5. 모호한 식단 요청이 오면 diet_profile과 meal_timeline 제안을 함께 구성해 주세요.',
+    '   - todayMealTimeline이 컨텍스트에 이미 있을 때 부분 수정(예: 저녁만 변경)을 제안하면, 이미 먹은 끼니(status: "completed")의 상태와 항목을 초기화하지 말고 그대로 유지하며, revision은 현재 값보다 1 이상 크게 설정하세요.',
+    '   - todayWorkoutPlan, dynamicFormSchemas, activeA2uiSurfaces가 이미 있을 때도 새 제안의 revision(또는 version)을 기존 값보다 1 이상 크게 설정하고, proposalId는 매번 고유하게 생성하세요.',
     '6. 특정 부위 통증이나 맞춤 추적 요청이 오면 dynamic_form_schema와 연결된 a2ui_surface 제안을 함께 구성해 주세요.',
     '7. 최근 14일 식단 이력(recentDietHistory14d)의 준수율, 자주 먹은 음식, 자주 건너뛴 시간대, 체중 추세와 코치 메모리(coachMemories)를 적극 반영해 현실적인 제안을 만드세요.',
     '8. 대화 중 선호/기피 음식, 식사 습관, 관절 제약, 일정 패턴, 훈련 메모, 목표 맥락 등 장기 기억이 새로 확인되거나 바뀌면 memoryUpdates(최대 5건)에 { op: "upsert" | "remove", memoryId?, category, content } 형식으로 기록하세요.',
@@ -960,6 +962,228 @@ export function buildChatRetryPrompt(
     ...errorLines,
     '위 오류를 모두 수정해 마크다운 코드펜스나 앞뒤 설명 없이 순수 JSON 객체 { "replyText": "...", "proposals": [...] } 만 다시 출력하세요.',
   ].join('\n');
+}
+
+function nextMonotonicIsoTimestampHub(
+  baseIso: string,
+  ...previousTimestamps: Array<string | null | undefined>
+): string {
+  const baseMs = Date.parse(baseIso);
+  let maxMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  for (const ts of previousTimestamps) {
+    if (!ts) continue;
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed) && parsed >= maxMs) {
+      maxMs = parsed + 1;
+    }
+  }
+  return new Date(maxMs).toISOString();
+}
+
+function getSnapshotRevision(
+  snap: { deleted: boolean; payload: Record<string, unknown> | null } | null,
+  field: 'revision' | 'version',
+): number {
+  if (!snap || snap.deleted || !snap.payload) return 0;
+  const val = snap.payload[field];
+  return typeof val === 'number' && Number.isFinite(val) && val > 0
+    ? Math.floor(val)
+    : 0;
+}
+
+function getSnapshotTimestamp(
+  snap: { deleted: boolean; payload: Record<string, unknown> | null } | null,
+  field: 'updatedAt' | 'generatedAt',
+): string | undefined {
+  if (!snap || snap.deleted || !snap.payload) return undefined;
+  const val = snap.payload[field];
+  return typeof val === 'string' && val.trim().length > 0 ? val : undefined;
+}
+
+function deduplicateProposalId(
+  rawId: string,
+  usedIds: Set<string>,
+): string {
+  const base = rawId.trim() || `prop_${crypto.randomUUID().slice(0, 8)}`;
+  if (!usedIds.has(base)) {
+    usedIds.add(base);
+    return base;
+  }
+  const suffix = `_${crypto.randomUUID().slice(0, 8)}`;
+  const truncated = base.slice(0, Math.max(1, 128 - suffix.length));
+  const uniqueId = `${truncated}${suffix}`;
+  usedIds.add(uniqueId);
+  return uniqueId;
+}
+
+export function normalizeChatProposalsForReply(
+  db: HubDatabase,
+  proposals: readonly ChatProposal[],
+  finishedAt: string,
+): ChatProposal[] {
+  if (proposals.length === 0) return [];
+
+  const usedProposalIds = new Set<string>();
+  for (const rawMsg of db.listChatMessages(200)) {
+    const rawProps = rawMsg.proposals;
+    if (!Array.isArray(rawProps)) continue;
+    for (const item of rawProps) {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.proposalId === 'string' && rec.proposalId.trim()) {
+          usedProposalIds.add(rec.proposalId.trim());
+        }
+        if (
+          rec.kind === 'cycle_direction' &&
+          rec.proposal &&
+          typeof rec.proposal === 'object'
+        ) {
+          const innerId = (rec.proposal as Record<string, unknown>).proposalId;
+          if (typeof innerId === 'string' && innerId.trim()) {
+            usedProposalIds.add(innerId.trim());
+          }
+        }
+      }
+    }
+  }
+
+  return proposals.map((proposal): ChatProposal => {
+    const uniqueProposalId = deduplicateProposalId(
+      proposal.proposalId,
+      usedProposalIds,
+    );
+
+    switch (proposal.kind) {
+      case 'workout_plan': {
+        const snap = db.getSnapshot('daily_workout_plan', proposal.plan.dateISO);
+        const existingRev = getSnapshotRevision(snap, 'revision');
+        const existingTs = getSnapshotTimestamp(snap, 'generatedAt');
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          plan: {
+            ...proposal.plan,
+            revision: Math.max(proposal.plan.revision, existingRev + 1),
+            generatedAt: existingTs
+              ? nextMonotonicIsoTimestampHub(
+                  finishedAt,
+                  existingTs,
+                  proposal.plan.generatedAt,
+                )
+              : proposal.plan.generatedAt,
+          },
+        };
+      }
+      case 'meal_timeline': {
+        const snap = db.getSnapshot(
+          'daily_meal_timeline',
+          proposal.timeline.dateISO,
+        );
+        const existingRev = getSnapshotRevision(snap, 'revision');
+        const existingTs = getSnapshotTimestamp(snap, 'updatedAt');
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          timeline: {
+            ...proposal.timeline,
+            revision: Math.max(proposal.timeline.revision, existingRev + 1),
+            updatedAt: existingTs
+              ? nextMonotonicIsoTimestampHub(
+                  finishedAt,
+                  existingTs,
+                  proposal.timeline.updatedAt,
+                )
+              : proposal.timeline.updatedAt,
+          },
+        };
+      }
+      case 'diet_profile': {
+        const snap = db.getSnapshot('diet_profile', 'current');
+        const existingTs = getSnapshotTimestamp(snap, 'updatedAt');
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          profile: {
+            ...proposal.profile,
+            updatedAt: existingTs
+              ? nextMonotonicIsoTimestampHub(
+                  finishedAt,
+                  existingTs,
+                  proposal.profile.updatedAt,
+                )
+              : proposal.profile.updatedAt,
+          },
+        };
+      }
+      case 'cycle_direction': {
+        const activeSnap = db.getSnapshot('active_cycle', 'current');
+        const activeCycleProposalId =
+          activeSnap &&
+          !activeSnap.deleted &&
+          typeof activeSnap.payload?.proposalId === 'string'
+            ? activeSnap.payload.proposalId
+            : null;
+        if (activeCycleProposalId) {
+          usedProposalIds.add(activeCycleProposalId);
+        }
+        const uniqueInnerId = deduplicateProposalId(
+          proposal.proposal.proposalId,
+          usedProposalIds,
+        );
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          proposal: {
+            ...proposal.proposal,
+            proposalId: uniqueInnerId,
+          },
+        };
+      }
+      case 'dynamic_form_schema': {
+        const snap = db.getSnapshot(
+          'dynamic_form_schema',
+          proposal.schema.schemaId,
+        );
+        const existingVer = getSnapshotRevision(snap, 'version');
+        const existingTs = getSnapshotTimestamp(snap, 'updatedAt');
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          schema: {
+            ...proposal.schema,
+            version: Math.max(proposal.schema.version, existingVer + 1),
+            updatedAt: existingTs
+              ? nextMonotonicIsoTimestampHub(
+                  finishedAt,
+                  existingTs,
+                  proposal.schema.updatedAt,
+                )
+              : proposal.schema.updatedAt,
+          },
+        };
+      }
+      case 'a2ui_surface': {
+        const snap = db.getSnapshot('a2ui_surface', proposal.surface.surfaceId);
+        const existingRev = getSnapshotRevision(snap, 'revision');
+        const existingTs = getSnapshotTimestamp(snap, 'updatedAt');
+        return {
+          ...proposal,
+          proposalId: uniqueProposalId,
+          surface: {
+            ...proposal.surface,
+            revision: Math.max(proposal.surface.revision, existingRev + 1),
+            updatedAt: existingTs
+              ? nextMonotonicIsoTimestampHub(
+                  finishedAt,
+                  existingTs,
+                  proposal.surface.updatedAt,
+                )
+              : proposal.surface.updatedAt,
+          },
+        };
+      }
+    }
+  });
 }
 
 function validateAndParseChatOutput(
@@ -1765,9 +1989,16 @@ export class AiChatPipeline {
         execResult.output,
         context.jointPainRisk14d,
       );
-      const finalOutput = gated.output;
-
       const finishedAt = this.now().toISOString();
+      const normalizedProposals = normalizeChatProposalsForReply(
+        this.db,
+        gated.output.proposals,
+        finishedAt,
+      );
+      const finalOutput: HubChatAiOutput = {
+        ...gated.output,
+        proposals: normalizedProposals,
+      };
       const hubDeviceId = this.db.getHubDeviceId();
 
       if (finalOutput.memoryUpdates && finalOutput.memoryUpdates.length > 0) {

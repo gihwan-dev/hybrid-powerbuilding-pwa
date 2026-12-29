@@ -918,4 +918,181 @@ process.stdout.write(JSON.stringify({
       /stopped/i,
     );
   });
+
+  it('persists and deletes v3 client entities via POST /api/v3/entities/upsert and /delete and rejects invalid or secret payloads', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    const credentials = new MemoryCredentialsStore();
+    const relayBridge = new RelayBridge({
+      db,
+      credentials,
+    });
+    const pipeline = new AiPipeline({ db, relayBridge });
+    const aiQueue = new AiRunQueue({ db, pipeline });
+    const server = new HubHttpServer({
+      db,
+      relayBridge,
+      aiQueue,
+      port: 0,
+      now: () => new Date('2026-12-29T09:00:00.000Z'),
+    });
+
+    const addr = await server.listen();
+    try {
+      // 1. Upsert daily_meal_timeline
+      const mealPayload = {
+        dateISO: '2026-12-29',
+        revision: 4,
+        targetCalories: 2180,
+        targetCarbsG: 225,
+        targetProteinG: 160,
+        targetFatG: 62,
+        updatedAt: '2026-12-29T09:00:00.000Z',
+        slots: [
+          {
+            slotId: 'dinner',
+            timeHHMM: '21:00',
+            label: '저녁',
+            status: 'upcoming',
+            items: [
+              {
+                name: '귀리 오트밀',
+                amountText: '50g',
+                calories: 190,
+                carbsG: 34,
+                proteinG: 7,
+                fatG: 3,
+              },
+            ],
+          },
+        ],
+      };
+
+      const upMealRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: '2026-12-29',
+          payload: mealPayload,
+        }),
+      });
+      expect(upMealRes.status).toBe(200);
+
+      // 2. Upsert diet_profile and active_cycle
+      const upDietRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'diet_profile',
+          entityKey: 'current',
+          payload: {
+            goalSummary: '체지방 감량 목표',
+            dailyCalories: 2180,
+            carbsG: 225,
+            proteinG: 160,
+            fatG: 62,
+            preferredFoods: ['닭가슴살'],
+            avoidedFoods: [],
+            mealTimes: ['08:00', '12:30', '21:00'],
+            updatedAt: '2026-12-29T09:00:00.000Z',
+          },
+        }),
+      });
+      expect(upDietRes.status).toBe(200);
+
+      const upCycleRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'active_cycle',
+          entityKey: 'current',
+          payload: {
+            id: 'cycle_hub_1',
+            phase: 'cut_retention',
+            startDateISO: '2026-12-29',
+            plannedWeeks: 4,
+            startedBy: 'ai_proposal',
+            proposalId: 'prop_cycle_1',
+            reason: '감량 근보존 시작',
+          },
+        }),
+      });
+      expect(upCycleRes.status).toBe(200);
+
+      // Verify GET /api/v3/state and GET /api/overview reflect persisted entities immediately
+      const v3Res = await fetch(`${addr.url}/api/v3/state`);
+      const v3Body = (await v3Res.json()) as {
+        dailyMealTimelines: Record<
+          string,
+          { revision: number; targetCalories: number }
+        >;
+        dietProfile: { dailyCalories: number } | null;
+      };
+      expect(v3Body.dailyMealTimelines['2026-12-29']?.revision).toBe(4);
+      expect(v3Body.dailyMealTimelines['2026-12-29']?.targetCalories).toBe(2180);
+      expect(v3Body.dietProfile?.dailyCalories).toBe(2180);
+
+      const overviewRes = await fetch(`${addr.url}/api/overview`);
+      const overviewBody = (await overviewRes.json()) as {
+        activeCycle: { id: string; phase: string } | null;
+      };
+      expect(overviewBody.activeCycle?.id).toBe('cycle_hub_1');
+
+      // 3. Reject mismatched entityKey and forbidden secret payload
+      const mismatchRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: '2026-12-30',
+          payload: mealPayload,
+        }),
+      });
+      expect(mismatchRes.status).toBe(400);
+
+      const secretRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'diet_profile',
+          entityKey: 'current',
+          payload: {
+            goalSummary: 'api_key=' + 'sk' + '-1234567890abcdefghij123456',
+            dailyCalories: 2100,
+            carbsG: 200,
+            proteinG: 150,
+            fatG: 60,
+            preferredFoods: [],
+            avoidedFoods: [],
+            mealTimes: [],
+            updatedAt: '2026-12-29T09:00:00.000Z',
+          },
+        }),
+      });
+      expect(secretRes.status).toBe(400);
+
+      // 4. Delete entity via POST /api/v3/entities/delete
+      const delRes = await fetch(`${addr.url}/api/v3/entities/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: '2026-12-29',
+          deletedAt: '2026-12-29T09:05:00.000Z',
+        }),
+      });
+      expect(delRes.status).toBe(200);
+
+      const v3AfterDelRes = await fetch(`${addr.url}/api/v3/state`);
+      const v3AfterDelBody = (await v3AfterDelRes.json()) as {
+        dailyMealTimelines: Record<string, unknown>;
+      };
+      expect(v3AfterDelBody.dailyMealTimelines['2026-12-29']).toBeUndefined();
+    } finally {
+      await server.close();
+      await aiQueue.stopAndWait();
+      relayBridge.stop();
+      db.close();
+    }
+  });
 });

@@ -3,9 +3,16 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
+  A2UISurfaceSchema,
+  ActiveMesocycleSchema,
   ChatMessageSchema,
   CoachMemoryItemSchema,
+  DailyMealTimelineSchema,
+  DailyWorkoutPlanSchema,
   DeviceRevokeRequestSchema,
+  DietProfileSchema,
+  DynamicFormSchemaDefSchema,
+  DynamicRecordSchema,
   IsoDateSchema,
   IsoTimestampSchema,
   PairCreateRequestSchema,
@@ -87,6 +94,205 @@ const CompactChatBodySchema = z
     async: z.boolean().optional(),
   })
   .strict();
+
+const LOCAL_HUB_WRITABLE_V3_ENTITY_TYPES = [
+  'daily_workout_plan',
+  'daily_meal_timeline',
+  'diet_profile',
+  'active_cycle',
+  'a2ui_surface',
+  'dynamic_form_schema',
+  'dynamic_record',
+] as const;
+
+type LocalHubWritableV3EntityType =
+  (typeof LOCAL_HUB_WRITABLE_V3_ENTITY_TYPES)[number];
+
+const LocalHubWritableV3EntityTypeSchema = z.enum(
+  LOCAL_HUB_WRITABLE_V3_ENTITY_TYPES,
+);
+
+const SafeEntityKeySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((v) => !isForbiddenPrototypeKey(v), 'Forbidden prototype key');
+
+const UpsertV3EntityBodySchema = z
+  .object({
+    entityType: LocalHubWritableV3EntityTypeSchema,
+    entityKey: SafeEntityKeySchema,
+    payload: z.record(z.string(), z.unknown()),
+    clientUpdatedAt: IsoTimestampSchema.optional(),
+  })
+  .strict();
+
+const DeleteV3EntityBodySchema = z
+  .object({
+    entityType: LocalHubWritableV3EntityTypeSchema,
+    entityKey: SafeEntityKeySchema,
+    deletedAt: IsoTimestampSchema.optional(),
+  })
+  .strict();
+
+function validateAndExtractV3Entity(
+  entityType: LocalHubWritableV3EntityType,
+  entityKey: string,
+  payload: Record<string, unknown>,
+  fallbackNowIso: string,
+  explicitClientUpdatedAt?: string,
+):
+  | {
+      ok: true;
+      data: Record<string, unknown>;
+      clientUpdatedAt: string;
+    }
+  | { ok: false; error: string; details?: unknown } {
+  switch (entityType) {
+    case 'daily_workout_plan': {
+      const parsed = DailyWorkoutPlanSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid daily_workout_plan payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      if (parsed.data.dateISO !== entityKey) {
+        return {
+          ok: false,
+          error: `entityKey "${entityKey}" must match dateISO "${parsed.data.dateISO}"`,
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.generatedAt,
+      };
+    }
+    case 'daily_meal_timeline': {
+      const parsed = DailyMealTimelineSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid daily_meal_timeline payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      if (parsed.data.dateISO !== entityKey) {
+        return {
+          ok: false,
+          error: `entityKey "${entityKey}" must match dateISO "${parsed.data.dateISO}"`,
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+      };
+    }
+    case 'diet_profile': {
+      if (entityKey !== 'current') {
+        return {
+          ok: false,
+          error: 'diet_profile entityKey must be "current"',
+        };
+      }
+      const parsed = DietProfileSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid diet_profile payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+      };
+    }
+    case 'active_cycle': {
+      if (entityKey !== 'current') {
+        return {
+          ok: false,
+          error: 'active_cycle entityKey must be "current"',
+        };
+      }
+      const parsed = ActiveMesocycleSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid active_cycle payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? fallbackNowIso,
+      };
+    }
+    case 'a2ui_surface': {
+      const parsed = A2UISurfaceSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid a2ui_surface payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      if (parsed.data.surfaceId !== entityKey) {
+        return {
+          ok: false,
+          error: `entityKey "${entityKey}" must match surfaceId "${parsed.data.surfaceId}"`,
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+      };
+    }
+    case 'dynamic_form_schema': {
+      const parsed = DynamicFormSchemaDefSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid dynamic_form_schema payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      if (parsed.data.schemaId !== entityKey) {
+        return {
+          ok: false,
+          error: `entityKey "${entityKey}" must match schemaId "${parsed.data.schemaId}"`,
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+      };
+    }
+    case 'dynamic_record': {
+      const parsed = DynamicRecordSchema.safeParse(payload);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: 'Invalid dynamic_record payload',
+          details: parsed.error.flatten(),
+        };
+      }
+      return {
+        ok: true,
+        data: parsed.data as unknown as Record<string, unknown>,
+        clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.recordedAt,
+      };
+    }
+  }
+}
 
 const DeleteCoachMemoryBodySchema = z
   .object({
@@ -1317,6 +1523,173 @@ export class HubHttpServer {
           res,
           200,
           { ok: true, memoryId: parsed.data.memoryId, archivedAt: nowIso },
+          cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/v3/entities/upsert') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, false);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        if (
+          findPrototypePollutionPaths(bodyResult.data, 'v3_entity_upsert')
+            .length > 0
+        ) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Forbidden prototype pollution key in v3 entity payload',
+            cors.headers,
+          );
+          return;
+        }
+        try {
+          assertNoSecretKeysInPayload(bodyResult.data, 'v3_entity_upsert');
+        } catch (error) {
+          if (error instanceof SecretPayloadError) {
+            sendError(
+              res,
+              400,
+              'secret_payload_blocked',
+              'Sensitive keys or token values are not allowed in v3 entity payloads',
+              cors.headers,
+            );
+            return;
+          }
+          throw error;
+        }
+        const parsed = UpsertV3EntityBodySchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid v3 entity upsert request',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+        const nowIso = this.now().toISOString();
+        const validatedEntity = validateAndExtractV3Entity(
+          parsed.data.entityType,
+          parsed.data.entityKey,
+          parsed.data.payload,
+          nowIso,
+          parsed.data.clientUpdatedAt,
+        );
+        if (!validatedEntity.ok) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            validatedEntity.error,
+            cors.headers,
+            validatedEntity.details,
+          );
+          return;
+        }
+        this.db.recordLocalEvent(
+          {
+            eventId: `evt_local_v3_up_${crypto.randomUUID()}`,
+            entityType: parsed.data.entityType,
+            entityKey: parsed.data.entityKey,
+            payload: validatedEntity.data,
+            clientUpdatedAt: validatedEntity.clientUpdatedAt,
+          },
+          this.db.getHubDeviceId(),
+          nowIso,
+        );
+        if (this.relayBridge.getStatus().state !== 'unconfigured') {
+          void this.relayBridge.syncNow().catch(() => {});
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            entityType: parsed.data.entityType,
+            entityKey: parsed.data.entityKey,
+            updatedAt: validatedEntity.clientUpdatedAt,
+          },
+          cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/v3/entities/delete') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, false);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        const parsed = DeleteV3EntityBodySchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid v3 entity delete request',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+        const nowIso = parsed.data.deletedAt ?? this.now().toISOString();
+        this.db.recordLocalEvent(
+          {
+            eventId: `evt_local_v3_del_${crypto.randomUUID()}`,
+            entityType: parsed.data.entityType,
+            entityKey: parsed.data.entityKey,
+            payload: null,
+            deleted: true,
+            clientUpdatedAt: nowIso,
+          },
+          this.db.getHubDeviceId(),
+          nowIso,
+        );
+        if (this.relayBridge.getStatus().state !== 'unconfigured') {
+          void this.relayBridge.syncNow().catch(() => {});
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            entityType: parsed.data.entityType,
+            entityKey: parsed.data.entityKey,
+            deletedAt: nowIso,
+          },
           cors.headers,
         );
         return;

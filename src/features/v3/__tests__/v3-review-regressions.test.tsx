@@ -1006,7 +1006,16 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
       revision: 1,
     });
 
-    // Local timeline already bumped to revision 2 (user checked off meal)
+    // Mark prop_meal_rev1 as previously applied, then bump timeline to revision 2 (user checked off meal)
+    useWorkoutStore.getState().upsertDailyMealTimeline(mealTimelineRev1);
+    useWorkoutStore.getState().recordAppliedProposal({
+      proposalId: 'prop_meal_rev1',
+      kind: 'meal_timeline',
+      entityKey: SAMPLE_DATE,
+      appliedAt: mealTimelineRev1.updatedAt,
+      appliedRevision: mealTimelineRev1.revision,
+      appliedUpdatedAt: mealTimelineRev1.updatedAt,
+    });
     useWorkoutStore.getState().upsertDailyMealTimeline({
       ...mealTimelineRev1,
       revision: 2,
@@ -1015,9 +1024,9 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     });
 
     const { unmount } = render(<ChatPanel variant="page" />);
-    // Superseded meal proposal must be disabled with protection label
+    // Previously applied and subsequently modified meal proposal must be disabled with clear superseded label
     const supersededBtn = screen.getByRole('button', {
-      name: '이미 적용됨 (상위 수정됨)',
+      name: '적용됨 (이후 수정됨)',
     });
     expect(supersededBtn).toBeDisabled();
 
@@ -1339,7 +1348,30 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     expect(neck?.maxScore).toBe(6);
     expect(neck?.latestScore).toBe(1);
 
-    // R3-L2: newer dietProfile / dynamicFormSchema / a2uiSurface lock older proposals as superseded
+    // R3-L2: previously applied dietProfile / dynamicFormSchema / a2uiSurface lock as superseded after newer edits
+    useWorkoutStore.getState().recordAppliedProposal({
+      proposalId: 'prop_old_diet',
+      kind: 'diet_profile',
+      entityKey: 'current',
+      appliedAt: '2026-12-29T08:00:00.000Z',
+      appliedUpdatedAt: '2026-12-29T08:00:00.000Z',
+    });
+    useWorkoutStore.getState().recordAppliedProposal({
+      proposalId: 'prop_old_schema',
+      kind: 'dynamic_form_schema',
+      entityKey: SHOULDER_SCHEMA.schemaId,
+      appliedAt: SHOULDER_SCHEMA.updatedAt,
+      appliedRevision: SHOULDER_SCHEMA.version,
+      appliedUpdatedAt: SHOULDER_SCHEMA.updatedAt,
+    });
+    useWorkoutStore.getState().recordAppliedProposal({
+      proposalId: 'prop_old_surface',
+      kind: 'a2ui_surface',
+      entityKey: SHOULDER_SURFACE.surfaceId,
+      appliedAt: SHOULDER_SURFACE.updatedAt,
+      appliedRevision: SHOULDER_SURFACE.revision,
+      appliedUpdatedAt: SHOULDER_SURFACE.updatedAt,
+    });
     useWorkoutStore.getState().setDietProfile({
       goalSummary: '최신 감량 목표',
       dailyCalories: 2050,
@@ -1401,7 +1433,7 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
 
     render(<ChatPanel variant="page" />);
     const supersededButtons = screen.getAllByRole('button', {
-      name: '이미 적용됨 (상위 수정됨)',
+      name: '적용됨 (이후 수정됨)',
     });
     expect(supersededButtons).toHaveLength(3);
     supersededButtons.forEach((btn) => expect(btn).toBeDisabled());

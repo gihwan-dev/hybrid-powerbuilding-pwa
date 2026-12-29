@@ -123,11 +123,13 @@ import type {
   WeightSessionLog,
 } from '../domain/types';
 import {
+  AppliedProposalRecordSchema,
   IsoDateSchema,
   PersistedAppStateSchema,
   WeightSessionLogSchema,
   type ActiveExerciseState,
   type ActiveSetDraft,
+  type AppliedProposalRecord,
   type ActiveWorkoutSession,
   type AppSettings,
   type LastCompletedSummary,
@@ -488,6 +490,7 @@ function buildDefaultDemoPersistedState(
     hiddenA2uiSurfaceIds: [],
     dynamicFormSchemas: {},
     dynamicRecords: [],
+    appliedProposals: {},
   };
 }
 
@@ -534,6 +537,7 @@ function buildCleanPersistedState(settings?: AppSettings): PersistedAppState {
     hiddenA2uiSurfaceIds: [],
     dynamicFormSchemas: {},
     dynamicRecords: [],
+    appliedProposals: {},
   };
 }
 
@@ -604,6 +608,7 @@ function extractPersistedState(state: PersistedAppState): PersistedAppState {
     hiddenA2uiSurfaceIds: state.hiddenA2uiSurfaceIds,
     dynamicFormSchemas: state.dynamicFormSchemas,
     dynamicRecords: state.dynamicRecords,
+    appliedProposals: state.appliedProposals,
   };
 }
 
@@ -1329,6 +1334,10 @@ export interface WorkoutStoreActions {
   setChatSessionSummary: (
     summary: ChatSessionSummary | null,
   ) => ChatSessionSummary | null;
+  recordAppliedProposal: (
+    record: AppliedProposalRecord,
+  ) => AppliedProposalRecord | null;
+  removeAppliedProposal: (proposalId: string) => void;
   saveDynamicWorkoutLog: (
     input: SaveDynamicWorkoutLogInput,
   ) => LastCompletedSummary | null;
@@ -3382,6 +3391,44 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           syncMeta: markProfileDirty(state.syncMeta),
         }));
         return cloneDeep(storedSummary);
+      },
+
+      recordAppliedProposal: (record) => {
+        const parsed = AppliedProposalRecordSchema.safeParse(record);
+        if (!parsed.success) return null;
+        if (
+          findSecretIssuesInPayload(parsed.data, 'applied_proposal').length > 0
+        ) {
+          return null;
+        }
+        const storedRecord = cloneDeep(parsed.data);
+        commitPersisted((state) => ({
+          appliedProposals: {
+            ...state.appliedProposals,
+            [storedRecord.proposalId]: storedRecord,
+          },
+        }));
+        return cloneDeep(storedRecord);
+      },
+
+      removeAppliedProposal: (proposalId) => {
+        const trimmed = proposalId.trim();
+        if (!trimmed) return;
+        commitPersisted((state) => {
+          if (
+            !Object.prototype.hasOwnProperty.call(
+              state.appliedProposals,
+              trimmed,
+            )
+          ) {
+            return null;
+          }
+          const nextApplied = { ...state.appliedProposals };
+          delete nextApplied[trimmed];
+          return {
+            appliedProposals: nextApplied,
+          };
+        });
       },
 
       saveDynamicWorkoutLog: (input) => {
