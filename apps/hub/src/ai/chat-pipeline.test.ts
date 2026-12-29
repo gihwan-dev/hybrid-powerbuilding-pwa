@@ -21,7 +21,7 @@ import {
   HubChatAiOutputSchema,
   type HubChatAiOutput,
 } from './chat-output-json-schema';
-import { AiChatPipeline } from './chat-pipeline';
+import { AiChatPipeline, buildRecentDietHistoryContext } from './chat-pipeline';
 import { AiPipeline } from './pipeline';
 import { AiRunQueue } from './queue';
 import {
@@ -1342,6 +1342,135 @@ process.stdout.write(JSON.stringify({
     const activeSnapshot = chatPipeline.getActiveChatActivity();
     expect(activeSnapshot?.status).toBe('done');
     expect(activeSnapshot?.steps.length).toBeGreaterThanOrEqual(4);
+
+    db.close();
+  });
+
+  it('M1 (round 3): excludes upcoming-only daily_meal_timeline from 14-day adherence average and loggedDayCount', () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+
+    // Yesterday: 100% completed (2000 / 2000 kcal, 160 / 160g protein)
+    const yesterdayTimeline: DailyMealTimeline = {
+      dateISO: '2026-12-28',
+      revision: 1,
+      targetCalories: 2000,
+      targetCarbsG: 200,
+      targetProteinG: 160,
+      targetFatG: 60,
+      slots: [
+        {
+          slotId: 'y_breakfast',
+          timeHHMM: '08:00',
+          label: '아침',
+          items: [
+            {
+              name: '오트밀 그릭요거트',
+              amountText: '1볼',
+              calories: 1000,
+              carbsG: 100,
+              proteinG: 80,
+              fatG: 30,
+            },
+          ],
+          status: 'completed',
+        },
+        {
+          slotId: 'y_dinner',
+          timeHHMM: '19:00',
+          label: '저녁',
+          items: [
+            {
+              name: '소고기 현미밥',
+              amountText: '1식',
+              calories: 1000,
+              carbsG: 100,
+              proteinG: 80,
+              fatG: 30,
+            },
+          ],
+          status: 'completed',
+        },
+      ],
+      updatedAt: '2026-12-28T20:00:00.000Z',
+    };
+
+    // Today 06:30 auto-generated: all slots are upcoming
+    const todayUpcomingTimeline: DailyMealTimeline = {
+      dateISO: '2026-12-29',
+      revision: 1,
+      targetCalories: 2000,
+      targetCarbsG: 200,
+      targetProteinG: 160,
+      targetFatG: 60,
+      slots: [
+        {
+          slotId: 't_breakfast',
+          timeHHMM: '08:00',
+          label: '아침',
+          items: [
+            {
+              name: '계란 토스트',
+              amountText: '1식',
+              calories: 600,
+              carbsG: 60,
+              proteinG: 40,
+              fatG: 20,
+            },
+          ],
+          status: 'upcoming',
+          adjustedBy: 'ai',
+        },
+        {
+          slotId: 't_lunch',
+          timeHHMM: '12:30',
+          label: '점심',
+          items: [
+            {
+              name: '닭가슴살 샐러드',
+              amountText: '1식',
+              calories: 700,
+              carbsG: 70,
+              proteinG: 60,
+              fatG: 20,
+            },
+          ],
+          status: 'upcoming',
+          adjustedBy: 'ai',
+        },
+      ],
+      updatedAt: '2026-12-29T06:30:00.000Z',
+    };
+
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_tl_28_full',
+        entityType: 'daily_meal_timeline',
+        entityKey: '2026-12-28',
+        payload: yesterdayTimeline as unknown as Record<string, unknown>,
+        clientUpdatedAt: '2026-12-28T20:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-28T20:00:00.000Z',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_tl_29_upcoming',
+        entityType: 'daily_meal_timeline',
+        entityKey: '2026-12-29',
+        payload: todayUpcomingTimeline as unknown as Record<string, unknown>,
+        clientUpdatedAt: '2026-12-29T06:30:00.000Z',
+      },
+      'client-1',
+      '2026-12-29T06:30:00.000Z',
+    );
+
+    const history = buildRecentDietHistoryContext(db, '2026-12-29', 14);
+    expect(history.loggedDayCount).toBe(1);
+    expect(history.averageCaloriesAdherencePct).toBe(100);
+    expect(history.averageProteinAdherencePct).toBe(100);
+    expect(history.dailySummaries).toHaveLength(1);
+    expect(history.dailySummaries[0]?.dateISO).toBe('2026-12-28');
+    expect(history.slotPatterns.ai).toBe(0);
 
     db.close();
   });

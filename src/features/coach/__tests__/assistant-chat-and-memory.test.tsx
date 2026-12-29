@@ -14,6 +14,7 @@ import { useWorkoutStore } from '../../../store/workout-store';
 import {
   CompletedAiActivityTrace,
   LiveAiActivityTrace,
+  sanitizeActivityDisplayText,
 } from '../AiActivityTrace';
 import { ChatPanel } from '../ChatPanel';
 import { CoachMemorySheet } from '../CoachMemorySheet';
@@ -595,5 +596,167 @@ describe('Assistant-UI ChatPanel, Markdown, IME safety, Compaction divider, Acti
       .coachMemories.map((m) => m.memoryId);
     expect(remainingIds).not.toContain('mem_mobile_deleted');
     expect(remainingIds).toContain('mem_newer_local');
+  });
+
+  it('L1 (round 3): ChatPanel recovers stuck isComposingIme on blur or non-composing change', async () => {
+    render(<ChatPanel variant="page" />);
+    const input = screen.getByLabelText('AI 코치 메시지 입력');
+
+    // 1) Simulate IME composition start without compositionEnd, then blur
+    fireEvent.compositionStart(input);
+    fireEvent.blur(input);
+
+    fireEvent.change(input, { target: { value: '블러 복구 후 전송 테스트' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+
+    await waitFor(() => {
+      const userMsgs = useWorkoutStore
+        .getState()
+        .chatMessages.filter((m) => m.role === 'user');
+      expect(
+        userMsgs.some((m) => m.text === '블러 복구 후 전송 테스트'),
+      ).toBe(true);
+    });
+
+    // Clear pending message status so next send is allowed
+    const firstMsg = useWorkoutStore
+      .getState()
+      .chatMessages.find((m) => m.text === '블러 복구 후 전송 테스트');
+    if (firstMsg) {
+      useWorkoutStore.getState().appendChatMessage({
+        ...firstMsg,
+        status: 'completed',
+      });
+    }
+
+    // 2) Simulate stuck compositionStart without compositionEnd or blur, recovered by non-composing change
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: '체인지 복구 후 전송 테스트' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+
+    await waitFor(() => {
+      const userMsgs = useWorkoutStore
+        .getState()
+        .chatMessages.filter((m) => m.role === 'user');
+      expect(
+        userMsgs.some((m) => m.text === '체인지 복구 후 전송 테스트'),
+      ).toBe(true);
+    });
+  });
+
+  it('L2 (round 3): syncLocalHubChatAndV3State compares dietProfile, dynamicRecords, and chatSessionSummary timestamps chronologically', async () => {
+    const store = useWorkoutStore.getState();
+    // 2026-12-29T10:00:00.000Z is chronologically NEWER than 2026-12-29T18:00:00+09:00 (09:00Z),
+    // even though lexically '18:00:00+09:00' > '10:00:00.000Z'.
+    store.setDietProfile({
+      goalSummary: '로컬 최신 식단 목표',
+      dailyCalories: 2200,
+      carbsG: 230,
+      proteinG: 170,
+      fatG: 65,
+      preferredFoods: ['닭가슴살'],
+      avoidedFoods: [],
+      mealTimes: ['08:00', '12:30', '19:00'],
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+    store.saveDynamicRecord({
+      recordId: 'rec_tz_1',
+      schemaId: 'knee_check',
+      schemaVersion: 1,
+      dateISO: '2026-12-29',
+      recordedAt: '2026-12-29T10:00:00.000Z',
+      values: { kneePain: 1 },
+    });
+    store.setChatSessionSummary({
+      summaryId: 'current',
+      summaryText: '로컬 최신 요약',
+      coveredUntilMessageId: 'msg_10',
+      coveredMessageCount: 10,
+      compactedAt: '2026-12-29T10:00:00.000Z',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+      compactionCount: 2,
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/chat/messages')) {
+        return new Response(JSON.stringify({ messages: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v3/state')) {
+        return new Response(
+          JSON.stringify({
+            dailyWorkoutPlans: {},
+            dailyMealTimelines: {},
+            dietProfile: {
+              goalSummary: '허브 과거 식단 목표',
+              dailyCalories: 1900,
+              carbsG: 180,
+              proteinG: 150,
+              fatG: 55,
+              preferredFoods: ['고구마'],
+              avoidedFoods: [],
+              mealTimes: ['08:00', '12:30', '19:00'],
+              updatedAt: '2026-12-29T18:00:00+09:00',
+            },
+            a2uiSurfaces: {},
+            dynamicFormSchemas: {},
+            recentDynamicRecords: [
+              {
+                recordId: 'rec_tz_1',
+                schemaId: 'knee_check',
+                schemaVersion: 1,
+                dateISO: '2026-12-29',
+                recordedAt: '2026-12-29T18:00:00+09:00',
+                values: { kneePain: 8 },
+              },
+            ],
+            coachMemories: [],
+            archivedCoachMemories: [],
+            deletedCoachMemories: [],
+            chatSessionSummary: {
+              summaryId: 'current',
+              summaryText: '허브 과거 요약',
+              coveredUntilMessageId: 'msg_08',
+              coveredMessageCount: 8,
+              compactedAt: '2026-12-29T18:00:00+09:00',
+              updatedAt: '2026-12-29T18:00:00+09:00',
+              compactionCount: 1,
+            },
+            lastPulledSeq: 6,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+
+    const nextState = useWorkoutStore.getState();
+    expect(nextState.dietProfile?.goalSummary).toBe('로컬 최신 식단 목표');
+    expect(
+      nextState.dynamicRecords.find((r) => r.recordId === 'rec_tz_1')?.values,
+    ).toEqual({ kneePain: 1 });
+    expect(nextState.chatSessionSummary?.summaryText).toBe('로컬 최신 요약');
+  });
+
+  it('L3 (round 3): sanitizeActivityDisplayText masks standalone PEM header and key-value secret patterns', () => {
+    const pemHeader = `${'-----BEGIN'} RSA PRIVATE ${'KEY-----'}`;
+    const maskedPem = sanitizeActivityDisplayText(
+      `인증 확인 중 ${pemHeader} 감지됨`,
+    );
+    expect(maskedPem).not.toContain('PRIVATE KEY');
+    expect(maskedPem).toContain('[REDACTED]');
+
+    const maskedKv = sanitizeActivityDisplayText(
+      '설정 확인 api_key=my_secret_value_12345 및 token: abcdef123456',
+    );
+    expect(maskedKv).not.toContain('my_secret_value_12345');
+    expect(maskedKv).not.toContain('abcdef123456');
+    expect(maskedKv).toContain('api_key=[REDACTED]');
+    expect(maskedKv).toContain('token: [REDACTED]');
   });
 });

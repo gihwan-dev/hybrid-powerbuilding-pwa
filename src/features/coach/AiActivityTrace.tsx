@@ -18,20 +18,49 @@ import {
   useHubDetectionStore,
 } from '../../services/hub-local-client';
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /github_pat_[A-Za-z0-9_]*/gi,
-  /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g,
-  /\bAIza[0-9A-Za-z_-]{16,}\b/g,
-  /\bsk-[A-Za-z0-9_-]{16,}\b/g,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+const SECRET_REDACTION_PATTERNS: ReadonlyArray<{
+  regex: RegExp;
+  replacement: string;
+}> = [
+  {
+    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    replacement: '[REDACTED]',
+  },
+  {
+    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
+    replacement: '[REDACTED]',
+  },
+  {
+    regex: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+    replacement: '$1[REDACTED]',
+  },
+  {
+    regex: /github_pat_[A-Za-z0-9_]*/gi,
+    replacement: '[REDACTED]',
+  },
+  {
+    regex: /\bgh[pousr]_[A-Za-z0-9]{10,}\b/g,
+    replacement: '[REDACTED]',
+  },
+  {
+    regex: /\bsk-[A-Za-z0-9_-]{10,}\b/g,
+    replacement: '[REDACTED]',
+  },
+  {
+    regex: /\bAIza[0-9A-Za-z_-]{16,}\b/g,
+    replacement: '[REDACTED]',
+  },
+  {
+    regex: /((?:token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*["']?)[^\s"',;}{]{6,}/gi,
+    replacement: '$1[REDACTED]',
+  },
 ];
 
 export function sanitizeActivityDisplayText(raw: string | undefined): string {
   if (!raw) return '';
   let result = raw;
-  for (const pattern of SECRET_PATTERNS) {
-    result = result.replace(pattern, '[REDACTED]');
+  for (const pattern of SECRET_REDACTION_PATTERNS) {
+    result = result.replace(pattern.regex, pattern.replacement);
   }
   return result
     .replace(/\u00b7/g, ', ')

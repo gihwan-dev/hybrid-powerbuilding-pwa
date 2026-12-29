@@ -529,23 +529,18 @@ export function buildRecentDietHistoryContext(
     for (const slot of tl.slots) {
       if (slot.status === 'completed') {
         completedSlots += 1;
-        slotPatterns.completed += 1;
       } else if (slot.status === 'skipped') {
         skippedSlots += 1;
-        slotPatterns.skipped += 1;
         bumpSlotIssue(`${slot.timeHHMM} ${slot.label}`, 'skipped');
       } else if (slot.status === 'adjusted') {
         adjustedSlots += 1;
-        slotPatterns.adjusted += 1;
         bumpSlotIssue(`${slot.timeHHMM} ${slot.label}`, 'adjusted');
       }
 
       if (slot.adjustedBy === 'manual') {
         manualAdjustCount += 1;
-        slotPatterns.manual += 1;
       } else if (slot.adjustedBy === 'ai') {
         aiAdjustCount += 1;
-        slotPatterns.ai += 1;
       }
 
       if (slot.status === 'completed' || slot.status === 'adjusted') {
@@ -558,6 +553,18 @@ export function buildRecentDietHistoryContext(
         }
       }
     }
+
+    const hasLoggedAction =
+      completedSlots > 0 || adjustedSlots > 0 || skippedSlots > 0;
+    if (!hasLoggedAction) {
+      continue;
+    }
+
+    slotPatterns.completed += completedSlots;
+    slotPatterns.skipped += skippedSlots;
+    slotPatterns.adjusted += adjustedSlots;
+    slotPatterns.manual += manualAdjustCount;
+    slotPatterns.ai += aiAdjustCount;
 
     dailyByDate.set(tl.dateISO, {
       dateISO: tl.dateISO,

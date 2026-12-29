@@ -940,6 +940,13 @@ export function ChatPanel({
                 aria-label="AI 코치 메시지 입력"
                 onCompositionStart={() => setIsComposingIme(true)}
                 onCompositionEnd={() => setIsComposingIme(false)}
+                onBlur={() => setIsComposingIme(false)}
+                onChange={(event) => {
+                  const native = event.nativeEvent as InputEvent | undefined;
+                  if (!native?.isComposing) {
+                    setIsComposingIme(false);
+                  }
+                }}
                 onKeyDown={handleComposerKeyDown}
                 className="min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1 text-[14px] leading-snug text-[#191F28] placeholder:text-[#8B95A1] focus:outline-none"
               />

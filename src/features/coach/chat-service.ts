@@ -642,7 +642,10 @@ export async function syncLocalHubChatAndV3State(
     const localProfile = useWorkoutStore.getState().dietProfile;
     if (
       !localProfile ||
-      v3State.dietProfile.updatedAt > localProfile.updatedAt
+      isIsoTimestampStrictlyNewer(
+        v3State.dietProfile.updatedAt,
+        localProfile.updatedAt,
+      )
     ) {
       store.setDietProfile(v3State.dietProfile);
     }
@@ -685,7 +688,10 @@ export async function syncLocalHubChatAndV3State(
             item.dateISO === record.dateISO &&
             item.recordedAt === record.recordedAt,
         );
-    if (!matched || record.recordedAt > matched.recordedAt) {
+    if (
+      !matched ||
+      isIsoTimestampStrictlyNewer(record.recordedAt, matched.recordedAt)
+    ) {
       store.saveDynamicRecord(record);
     }
   }
@@ -756,7 +762,10 @@ export async function syncLocalHubChatAndV3State(
     const localSummary = useWorkoutStore.getState().chatSessionSummary;
     if (
       !localSummary ||
-      v3State.chatSessionSummary.updatedAt > localSummary.updatedAt
+      isIsoTimestampStrictlyNewer(
+        v3State.chatSessionSummary.updatedAt,
+        localSummary.updatedAt,
+      )
     ) {
       store.setChatSessionSummary(v3State.chatSessionSummary);
     }
