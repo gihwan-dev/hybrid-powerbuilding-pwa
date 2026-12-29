@@ -30,20 +30,24 @@ const WORKSPACE_TSCONFIGS = [
   'tsconfig.node.json',
   'apps/hub/tsconfig.json',
   'apps/relay/tsconfig.json',
+  'apps/relay/tsconfig.test.json',
   'packages/sync-protocol/tsconfig.json',
 ];
 
 const RAW_OVERFLOW_CLASS_REGEX =
-  /(?:^|[\s"'`])(?:[a-z0-9[\]-]+:)*overflow-(?:x-|y-)?(?:auto|scroll)(?=$|[\s"'`])/;
+  /(?:^|[\s"'`])(?:[^\s"'`]+:)*overflow-(?:x-|y-)?(?:auto|scroll)(?=$|[\s"'`])/;
 
 const TRANSITION_ALL_REGEX =
-  /(?:^|[\s"'`])(?:[a-z0-9[\]-]+:)*transition-all(?=$|[\s"'`])/;
+  /(?:^|[\s"'`])(?:[^\s"'`]+:)*transition-all(?=$|[\s"'`])/;
 
 const BORDER_LEFT_REGEX =
-  /(?:^|[\s"'`])(?:[a-z0-9[\]-]+:)*border-l-[^\s"'`]+/;
+  /(?:^|[\s"'`])(?:[^\s"'`]+:)*border-l(?:-[^\s"'`]+)?(?=$|[\s"'`])/;
 
 const NARROW_MAX_WIDTH_REGEX =
-  /(?:^|\s)max-w-(?:md|lg|xl|2xl|3xl)(?=\s|$)/;
+  /(?:^|\s)max-w-(?:xs|sm|md|lg|xl|2xl|3xl)(?=\s|$)/;
+
+const DESKTOP_NARROW_MAX_WIDTH_REGEX =
+  /(?:^|\s)(?:lg|xl|2xl):max-w-(?:xs|sm|md|lg|xl|2xl|3xl)(?=\s|$)/;
 
 const DESKTOP_MAX_WIDTH_NONE_REGEX =
   /(?:^|\s)lg:max-w-none(?=\s|$)/;
@@ -57,10 +61,13 @@ const CLASS_HELPER_CALLS = new Set([
   'cva',
 ]);
 
+const COMPONENT_WRAPPERS = new Set(['memo', 'forwardRef']);
+
 // Construct forbidden tokens without embedding raw forbidden words directly.
-const FORBIDDEN_BRAND_KO = '\uD1A0\uC2A4';
+// Allow normal Korean word '\uD1A0\uC2A4\uD2B8' (toast) via negative lookahead (?!\uD2B8).
+const FORBIDDEN_BRAND_KO_REGEX = new RegExp('\uD1A0\uC2A4(?!\uD2B8)', 'g');
 const FORBIDDEN_BRAND_EN_REGEX = new RegExp(`\\b${'to'}${'ss'}\\b`, 'i');
-const FORBIDDEN_PROVIDER_REGEX = new RegExp(`\\b${'cl'}${'aude'}\\b`, 'i');
+const FORBIDDEN_PROVIDER_REGEX = new RegExp(`${'cl'}${'aude'}`, 'i');
 
 const SECRET_RULES = [
   {
@@ -81,7 +88,7 @@ const SECRET_RULES = [
   },
   {
     label: 'Secret API key',
-    regex: new RegExp(`\\b${'sk'}-[0-9A-Za-z]{20,}`),
+    regex: new RegExp(`\\b${'sk'}-[0-9A-Za-z_-]{20,}`),
   },
   {
     label: 'Private key block',
@@ -138,7 +145,122 @@ function isClassNameAttrName(name) {
   return name === 'className' || name === 'class' || name.endsWith('ClassName');
 }
 
-function collectClassNameStringChunks(node, out) {
+function unwrapExpression(expr) {
+  let current = expr;
+  while (
+    current &&
+    (ts.isParenthesizedExpression(current) ||
+      ts.isAsExpression(current) ||
+      ts.isSatisfiesExpression(current) ||
+      ts.isNonNullExpression(current))
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function getStaticStringValue(expr) {
+  const unwrapped = unwrapExpression(expr);
+  if (!unwrapped) return null;
+  if (
+    ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+  ) {
+    return unwrapped.text;
+  }
+  return null;
+}
+
+function getMemberChainKey(expr) {
+  const unwrapped = unwrapExpression(expr);
+  if (!unwrapped) return null;
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text;
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    const base = getMemberChainKey(unwrapped.expression);
+    return base ? `${base}.${unwrapped.name.text}` : null;
+  }
+  if (ts.isElementAccessExpression(unwrapped)) {
+    const base = getMemberChainKey(unwrapped.expression);
+    const key = getStaticStringValue(unwrapped.argumentExpression);
+    return base && key !== null ? `${base}.${key}` : null;
+  }
+  return null;
+}
+
+function indexSymbolBindings(sourceFile) {
+  const bindings = new Map();
+
+  function addBinding(key, expr) {
+    if (!key || !expr) return;
+    let list = bindings.get(key);
+    if (!list) {
+      list = [];
+      bindings.set(key, list);
+    }
+    list.push(expr);
+  }
+
+  function indexObjectProperties(prefix, expr) {
+    const unwrapped = unwrapExpression(expr);
+    if (!unwrapped || !ts.isObjectLiteralExpression(unwrapped)) return;
+    for (const prop of unwrapped.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        let propKey = null;
+        if (ts.isIdentifier(prop.name)) {
+          propKey = prop.name.text;
+        } else if (
+          ts.isStringLiteral(prop.name) ||
+          ts.isNoSubstitutionTemplateLiteral(prop.name)
+        ) {
+          propKey = prop.name.text;
+        } else if (ts.isComputedPropertyName(prop.name)) {
+          propKey = getStaticStringValue(prop.name.expression);
+        }
+        if (propKey !== null) {
+          const fullKey = `${prefix}.${propKey}`;
+          addBinding(fullKey, prop.initializer);
+          indexObjectProperties(fullKey, prop.initializer);
+        }
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        addBinding(`${prefix}.${prop.name.text}`, prop.name);
+      }
+    }
+  }
+
+  function walk(node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer
+    ) {
+      const varName = node.name.text;
+      addBinding(varName, node.initializer);
+      indexObjectProperties(varName, node.initializer);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const key = getMemberChainKey(node.left);
+      if (key) {
+        addBinding(key, node.right);
+        indexObjectProperties(key, node.right);
+      }
+    }
+    ts.forEachChild(node, walk);
+  }
+
+  walk(sourceFile);
+  return bindings;
+}
+
+function collectClassNameStringChunks(
+  node,
+  out,
+  symbolBindings = null,
+  visited = new Set(),
+) {
   if (!node) return;
 
   if (
@@ -151,7 +273,7 @@ function collectClassNameStringChunks(node, out) {
 
   if (ts.isJsxExpression(node)) {
     if (node.expression) {
-      collectClassNameStringChunks(node.expression, out);
+      collectClassNameStringChunks(node.expression, out, symbolBindings, visited);
     }
     return;
   }
@@ -161,7 +283,7 @@ function collectClassNameStringChunks(node, out) {
       out.push({ text: node.head.text, node: node.head });
     }
     for (const span of node.templateSpans) {
-      collectClassNameStringChunks(span.expression, out);
+      collectClassNameStringChunks(span.expression, out, symbolBindings, visited);
       if (span.literal.text) {
         out.push({ text: span.literal.text, node: span.literal });
       }
@@ -169,42 +291,93 @@ function collectClassNameStringChunks(node, out) {
     return;
   }
 
-  if (ts.isParenthesizedExpression(node)) {
-    collectClassNameStringChunks(node.expression, out);
+  if (
+    ts.isParenthesizedExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isNonNullExpression(node)
+  ) {
+    collectClassNameStringChunks(node.expression, out, symbolBindings, visited);
     return;
   }
 
-  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
-    collectClassNameStringChunks(node.expression, out);
+  if (ts.isIdentifier(node)) {
+    if (symbolBindings) {
+      const bound = symbolBindings.get(node.text);
+      if (bound && !visited.has(node.text)) {
+        visited.add(node.text);
+        for (const expr of bound) {
+          collectClassNameStringChunks(expr, out, symbolBindings, visited);
+        }
+        visited.delete(node.text);
+      }
+    }
+    return;
+  }
+
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    if (symbolBindings) {
+      const memberKey = getMemberChainKey(node);
+      if (memberKey) {
+        const bound = symbolBindings.get(memberKey);
+        if (bound && !visited.has(memberKey)) {
+          visited.add(memberKey);
+          for (const expr of bound) {
+            collectClassNameStringChunks(expr, out, symbolBindings, visited);
+          }
+          visited.delete(memberKey);
+          return;
+        }
+      } else if (ts.isElementAccessExpression(node)) {
+        // Dynamic property lookup such as STYLES[variant]
+        const baseKey = getMemberChainKey(node.expression);
+        if (baseKey && !visited.has(baseKey)) {
+          const bound = symbolBindings.get(baseKey);
+          if (bound) {
+            visited.add(baseKey);
+            for (const expr of bound) {
+              collectClassNameStringChunks(expr, out, symbolBindings, visited);
+            }
+            visited.delete(baseKey);
+            return;
+          }
+        }
+      }
+    }
     return;
   }
 
   if (ts.isConditionalExpression(node)) {
-    collectClassNameStringChunks(node.whenTrue, out);
-    collectClassNameStringChunks(node.whenFalse, out);
+    collectClassNameStringChunks(node.whenTrue, out, symbolBindings, visited);
+    collectClassNameStringChunks(node.whenFalse, out, symbolBindings, visited);
     return;
   }
 
   if (ts.isBinaryExpression(node)) {
-    collectClassNameStringChunks(node.left, out);
-    collectClassNameStringChunks(node.right, out);
+    collectClassNameStringChunks(node.left, out, symbolBindings, visited);
+    collectClassNameStringChunks(node.right, out, symbolBindings, visited);
     return;
   }
 
   if (ts.isCallExpression(node)) {
     // Handles `` `...`.trim() `` and `['a', 'b'].join(' ')` as well as `cn(...)`
     if (ts.isPropertyAccessExpression(node.expression)) {
-      collectClassNameStringChunks(node.expression.expression, out);
+      collectClassNameStringChunks(
+        node.expression.expression,
+        out,
+        symbolBindings,
+        visited,
+      );
     }
     for (const arg of node.arguments) {
-      collectClassNameStringChunks(arg, out);
+      collectClassNameStringChunks(arg, out, symbolBindings, visited);
     }
     return;
   }
 
   if (ts.isArrayLiteralExpression(node)) {
     for (const el of node.elements) {
-      collectClassNameStringChunks(el, out);
+      collectClassNameStringChunks(el, out, symbolBindings, visited);
     }
     return;
   }
@@ -212,14 +385,34 @@ function collectClassNameStringChunks(node, out) {
   if (ts.isObjectLiteralExpression(node)) {
     for (const prop of node.properties) {
       if (ts.isPropertyAssignment(prop)) {
-        if (ts.isStringLiteral(prop.name) || ts.isNoSubstitutionTemplateLiteral(prop.name)) {
+        if (
+          ts.isStringLiteral(prop.name) ||
+          ts.isNoSubstitutionTemplateLiteral(prop.name)
+        ) {
           out.push({ text: prop.name.text, node: prop.name });
         } else if (ts.isComputedPropertyName(prop.name)) {
-          collectClassNameStringChunks(prop.name.expression, out);
+          collectClassNameStringChunks(
+            prop.name.expression,
+            out,
+            symbolBindings,
+            visited,
+          );
         }
-        collectClassNameStringChunks(prop.initializer, out);
+        collectClassNameStringChunks(
+          prop.initializer,
+          out,
+          symbolBindings,
+          visited,
+        );
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        collectClassNameStringChunks(prop.name, out, symbolBindings, visited);
       } else if (ts.isSpreadAssignment(prop)) {
-        collectClassNameStringChunks(prop.expression, out);
+        collectClassNameStringChunks(
+          prop.expression,
+          out,
+          symbolBindings,
+          visited,
+        );
       }
     }
   }
@@ -227,19 +420,6 @@ function collectClassNameStringChunks(node, out) {
 
 function getJsxTagName(tagNameNode, sourceFile) {
   return tagNameNode.getText(sourceFile);
-}
-
-function unwrapExpression(expr) {
-  let current = expr;
-  while (
-    current &&
-    (ts.isParenthesizedExpression(current) ||
-      ts.isAsExpression(current) ||
-      ts.isSatisfiesExpression(current))
-  ) {
-    current = current.expression;
-  }
-  return current;
 }
 
 function extractRootJsxElements(expr, out) {
@@ -270,27 +450,45 @@ function extractRootJsxElements(expr, out) {
   }
 }
 
-function isExportedNode(node) {
-  const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
-  return Boolean(
-    modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
-  );
+function unwrapComponentFunction(expr) {
+  let current = unwrapExpression(expr);
+  while (current && ts.isCallExpression(current)) {
+    const callee = unwrapExpression(current.expression);
+    const isWrapper =
+      (ts.isIdentifier(callee) && COMPONENT_WRAPPERS.has(callee.text)) ||
+      (ts.isPropertyAccessExpression(callee) &&
+        COMPONENT_WRAPPERS.has(callee.name.text));
+    if (!isWrapper || current.arguments.length === 0) {
+      break;
+    }
+    current = unwrapExpression(current.arguments[0]);
+  }
+  if (
+    current &&
+    (ts.isArrowFunction(current) || ts.isFunctionExpression(current))
+  ) {
+    return current;
+  }
+  return null;
 }
 
 function isNumericLiteralValue(node, expected) {
-  if (!node) return false;
-  if (ts.isNumericLiteral(node)) {
-    return Number(node.text) === expected;
+  const unwrapped = unwrapExpression(node);
+  if (!unwrapped) return false;
+  if (ts.isNumericLiteral(unwrapped)) {
+    return Number(unwrapped.text) === expected;
   }
   return false;
 }
 
 function isToIsoStringCall(node) {
-  if (!node || !ts.isCallExpression(node)) return false;
+  const unwrapped = unwrapExpression(node);
+  if (!unwrapped || !ts.isCallExpression(unwrapped)) return false;
+  const callee = unwrapExpression(unwrapped.expression);
   if (
-    ts.isPropertyAccessExpression(node.expression) &&
-    node.expression.name.text === 'toISOString' &&
-    node.arguments.length === 0
+    ts.isPropertyAccessExpression(callee) &&
+    callee.name.text === 'toISOString' &&
+    unwrapped.arguments.length === 0
   ) {
     return true;
   }
@@ -298,8 +496,9 @@ function isToIsoStringCall(node) {
 }
 
 function isSliceOrSubstringZeroTen(callExpr) {
-  if (!ts.isPropertyAccessExpression(callExpr.expression)) return false;
-  const methodName = callExpr.expression.name.text;
+  const callee = unwrapExpression(callExpr.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  const methodName = callee.name.text;
   if (methodName !== 'slice' && methodName !== 'substring') return false;
   if (callExpr.arguments.length !== 2) return false;
   return (
@@ -308,16 +507,36 @@ function isSliceOrSubstringZeroTen(callExpr) {
   );
 }
 
-function isIndirectEvalCallee(expr) {
+function isSplitOnT(callExpr) {
+  const callee = unwrapExpression(callExpr.expression);
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  if (callee.name.text !== 'split') return false;
+  if (callExpr.arguments.length < 1) return false;
+  return getStaticStringValue(callExpr.arguments[0]) === 'T';
+}
+
+function isForbiddenEvalOrFunctionCallee(expr, allowEval) {
   const unwrapped = unwrapExpression(expr);
   if (!unwrapped) return false;
+
+  const isForbiddenName = (name) =>
+    allowEval ? name === 'eval' || name === 'Function' : name === 'Function';
+
+  if (ts.isIdentifier(unwrapped)) {
+    return isForbiddenName(unwrapped.text);
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    return isForbiddenName(unwrapped.name.text);
+  }
+  if (ts.isElementAccessExpression(unwrapped)) {
+    const key = getStaticStringValue(unwrapped.argumentExpression);
+    return key !== null && isForbiddenName(key);
+  }
   if (
     ts.isBinaryExpression(unwrapped) &&
-    unwrapped.operatorToken.kind === ts.SyntaxKind.CommaToken &&
-    ts.isIdentifier(unwrapped.right) &&
-    unwrapped.right.text === 'eval'
+    unwrapped.operatorToken.kind === ts.SyntaxKind.CommaToken
   ) {
-    return true;
+    return isForbiddenEvalOrFunctionCallee(unwrapped.right, allowEval);
   }
   return false;
 }
@@ -371,6 +590,9 @@ export function lintSourceText(filePath, content) {
     getScriptKind(normalizedPath),
   );
 
+  // Pre-pass: index local variable and object property bindings for className resolution (H2)
+  const symbolBindings = indexSymbolBindings(sourceFile);
+
   const violations = [];
   const reportedKeys = new Set();
 
@@ -408,16 +630,18 @@ export function lintSourceText(filePath, content) {
   }
 
   // Rule 7a: Forbidden brand references anywhere in production source text
+  // (Korean negative lookahead allows normal word 'toast')
   {
-    let idx = content.indexOf(FORBIDDEN_BRAND_KO);
-    while (idx !== -1) {
+    const koRegex = new RegExp(FORBIDDEN_BRAND_KO_REGEX.source, 'g');
+    let koMatch = koRegex.exec(content);
+    while (koMatch !== null) {
       addViolation(
         'no-forbidden-brand-or-provider',
-        getLineColFromOffset(content, idx),
+        getLineColFromOffset(content, koMatch.index),
         'Forbidden third-party brand name reference found in production code.',
         'Remove third-party brand naming and use LiftLog domain wording.',
       );
-      idx = content.indexOf(FORBIDDEN_BRAND_KO, idx + FORBIDDEN_BRAND_KO.length);
+      koMatch = koRegex.exec(content);
     }
 
     const enRegex = new RegExp(FORBIDDEN_BRAND_EN_REGEX.source, 'gi');
@@ -464,7 +688,7 @@ export function lintSourceText(filePath, content) {
       addViolation(
         'ast-no-banned-css',
         chunk.node.getStart(sourceFile),
-        'Banned CSS utility "border-l-*" found in JSX className.',
+        'Banned CSS utility "border-l" / "border-l-*" found in JSX className.',
         'Use card surface contrast, soft background tints, or uniform borders instead of left accent borders.',
       );
     }
@@ -478,9 +702,17 @@ export function lintSourceText(filePath, content) {
       if (attrName !== 'className' && attrName !== 'class') continue;
       if (!attr.initializer) continue;
       const chunks = [];
-      collectClassNameStringChunks(attr.initializer, chunks);
+      collectClassNameStringChunks(attr.initializer, chunks, symbolBindings);
       const combined = chunks.map((c) => c.text).join(' ');
-      if (
+
+      if (DESKTOP_NARROW_MAX_WIDTH_REGEX.test(combined)) {
+        addViolation(
+          'ast-full-height-page',
+          attr.getStart(sourceFile),
+          'Top-level view root traps desktop width with breakpoint-prefixed narrow max-w-* (lg/xl/2xl:max-w-*).',
+          'Remove desktop narrow max-w-* classes so <FullHeightPage> spans the full center column.',
+        );
+      } else if (
         NARROW_MAX_WIDTH_REGEX.test(combined) &&
         !DESKTOP_MAX_WIDTH_NONE_REGEX.test(combined)
       ) {
@@ -531,7 +763,7 @@ export function lintSourceText(filePath, content) {
   }
 
   function visit(node) {
-    // Track `const iso = date.toISOString()` for Rule 4
+    // Track `const iso = (date.toISOString())` and `iso = date.toISOString()` for Rule 4 (M3)
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
@@ -539,6 +771,14 @@ export function lintSourceText(filePath, content) {
       isToIsoStringCall(node.initializer)
     ) {
       isoStringVars.add(node.name.text);
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left) &&
+      isToIsoStringCall(node.right)
+    ) {
+      isoStringVars.add(node.left.text);
     }
 
     // Rule 7b: AI_PROVIDERS / AiProvider declarations must never include forbidden provider
@@ -557,7 +797,7 @@ export function lintSourceText(filePath, content) {
       visitNodeForProviderDeclaration(node.type);
     }
 
-    // Rule 1 & Rule 3: JSX className / *ClassName attributes
+    // Rule 1 & Rule 3: JSX className / *ClassName attributes (resolving variable/object bindings)
     if (ts.isJsxAttribute(node)) {
       const attrName = node.name.getText(sourceFile);
 
@@ -573,7 +813,7 @@ export function lintSourceText(filePath, content) {
 
       if (isClassNameAttrName(attrName) && node.initializer) {
         const chunks = [];
-        collectClassNameStringChunks(node.initializer, chunks);
+        collectClassNameStringChunks(node.initializer, chunks, symbolBindings);
         for (const chunk of chunks) {
           checkClassChunkForRules1And3(chunk);
         }
@@ -589,7 +829,7 @@ export function lintSourceText(filePath, content) {
     ) {
       const chunks = [];
       for (const arg of node.arguments) {
-        collectClassNameStringChunks(arg, chunks);
+        collectClassNameStringChunks(arg, chunks, symbolBindings);
       }
       for (const chunk of chunks) {
         checkClassChunkForRules1And3(chunk);
@@ -627,10 +867,14 @@ export function lintSourceText(filePath, content) {
       }
     }
 
-    // Rule 4: `*.toISOString().slice(0, 10)` / `*.toISOString().substring(0, 10)`
+    // Rule 4: `*.toISOString().slice/substring(0, 10)` and `*.toISOString().split('T')` (M3)
     if (isFrontendSrcFile && ts.isCallExpression(node)) {
-      if (isSliceOrSubstringZeroTen(node) && ts.isPropertyAccessExpression(node.expression)) {
-        const target = unwrapExpression(node.expression.expression);
+      const callee = unwrapExpression(node.expression);
+      if (
+        (isSliceOrSubstringZeroTen(node) || isSplitOnT(node)) &&
+        ts.isPropertyAccessExpression(callee)
+      ) {
+        const target = unwrapExpression(callee.expression);
         const isDirectUtcSlice = isToIsoStringCall(target);
         const isIndirectUtcSlice =
           Boolean(target) &&
@@ -641,22 +885,17 @@ export function lintSourceText(filePath, content) {
           addViolation(
             'ast-no-utc-date-slice',
             node.getStart(sourceFile),
-            'UTC toISOString().slice/substring(0, 10) causes date drift around KST 00:00-09:00.',
+            'UTC toISOString() date slicing/splitting causes date drift around KST 00:00-09:00.',
             'Use getLocalTodayIso() or toLocalDateIso() from src/domain/date-utils.ts instead.',
           );
         }
       }
     }
 
-    // Rule 5: `eval(...)`, `window.eval(...)`, `(0, eval)(...)`, `Function(...)`, `new Function(...)`
+    // Rule 5: `eval(...)`, `(eval)(...)`, `window['eval'](...)`, `Function(...)`, `new Function(...)` (H1)
     if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      if (
-        (ts.isIdentifier(callee) && (callee.text === 'eval' || callee.text === 'Function')) ||
-        (ts.isPropertyAccessExpression(callee) &&
-          (callee.name.text === 'eval' || callee.name.text === 'Function')) ||
-        isIndirectEvalCallee(callee)
-      ) {
+      const callee = unwrapExpression(node.expression);
+      if (isForbiddenEvalOrFunctionCallee(callee, true)) {
         addViolation(
           'ast-no-unsafe-dom-eval',
           node.getStart(sourceFile),
@@ -667,15 +906,12 @@ export function lintSourceText(filePath, content) {
     }
 
     if (ts.isNewExpression(node)) {
-      const callee = node.expression;
-      if (
-        (ts.isIdentifier(callee) && callee.text === 'Function') ||
-        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Function')
-      ) {
+      const callee = unwrapExpression(node.expression);
+      if (isForbiddenEvalOrFunctionCallee(callee, false)) {
         addViolation(
           'ast-no-unsafe-dom-eval',
           node.getStart(sourceFile),
-          'Dynamic code execution via new Function(...) is forbidden.',
+          `Dynamic code execution via new ${callee.getText(sourceFile)}(...) is forbidden.`,
           'Replace dynamic Function construction with explicit typed logic.',
         );
       }
@@ -694,9 +930,16 @@ export function lintSourceText(filePath, content) {
       checkStringForForbiddenProvider(node.text, node);
     }
 
-    // Rule 7b: Unquoted property keys like `{ claude: '...' }`
+    // Rule 7b: Unquoted property keys or identifiers like `{ claude_cli: '...' }` or `const claudeCode = ...`
     if (
       ts.isPropertyAssignment(node) &&
+      ts.isIdentifier(node.name) &&
+      FORBIDDEN_PROVIDER_REGEX.test(node.name.text)
+    ) {
+      checkStringForForbiddenProvider(node.name.text, node.name);
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
       FORBIDDEN_PROVIDER_REGEX.test(node.name.text)
     ) {
@@ -708,7 +951,7 @@ export function lintSourceText(filePath, content) {
 
   visit(sourceFile);
 
-  // Rule 2: Enforce `<FullHeightPage>` on every top-level tab view and every JSX return branch
+  // Rule 2: Enforce `<FullHeightPage>` on every top-level tab view and every JSX return branch (M4)
   if (isTopLevelTabView) {
     if (fullHeightPageCount === 0) {
       addViolation(
@@ -722,6 +965,29 @@ export function lintSourceText(filePath, content) {
     const expectedViewName = basename.replace(/\.tsx$/, '');
     const inspectComponentBody = (bodyNode) => {
       if (!bodyNode) return;
+      if (!ts.isBlock(bodyNode)) {
+        const roots = [];
+        extractRootJsxElements(bodyNode, roots);
+        if (roots.length > 0) {
+          let hasFullHeight = false;
+          for (const rootEl of roots) {
+            if (getJsxTagName(rootEl.tagName, sourceFile) === 'FullHeightPage') {
+              hasFullHeight = true;
+            }
+            checkRootElementMaxWidth(rootEl);
+          }
+          if (!hasFullHeight) {
+            addViolation(
+              'ast-full-height-page',
+              bodyNode.getStart(sourceFile),
+              `Top-level view "${expectedViewName}" must render <FullHeightPage>.`,
+              'Wrap the returned layout in <FullHeightPage header={...}>...</FullHeightPage>.',
+            );
+          }
+        }
+        return;
+      }
+
       const walkBody = (n) => {
         // Do not descend into nested helper functions or inline callbacks
         if (
@@ -762,49 +1028,88 @@ export function lintSourceText(filePath, content) {
     for (const stmt of sourceFile.statements) {
       if (
         ts.isFunctionDeclaration(stmt) &&
-        isExportedNode(stmt) &&
         (!stmt.name || stmt.name.text === expectedViewName)
       ) {
         inspectComponentBody(stmt.body);
-      } else if (ts.isVariableStatement(stmt) && isExportedNode(stmt)) {
+      } else if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
           if (
             ts.isIdentifier(decl.name) &&
             decl.name.text === expectedViewName &&
-            decl.initializer &&
-            (ts.isArrowFunction(decl.initializer) ||
-              ts.isFunctionExpression(decl.initializer))
+            decl.initializer
           ) {
-            if (ts.isBlock(decl.initializer.body)) {
-              inspectComponentBody(decl.initializer.body);
-            } else {
-              const roots = [];
-              extractRootJsxElements(decl.initializer.body, roots);
-              if (roots.length > 0) {
-                let hasFullHeight = false;
-                for (const rootEl of roots) {
-                  if (getJsxTagName(rootEl.tagName, sourceFile) === 'FullHeightPage') {
-                    hasFullHeight = true;
-                  }
-                  checkRootElementMaxWidth(rootEl);
-                }
-                if (!hasFullHeight) {
-                  addViolation(
-                    'ast-full-height-page',
-                    decl.initializer.body.getStart(sourceFile),
-                    `Top-level view "${expectedViewName}" must render <FullHeightPage>.`,
-                    'Wrap the returned layout in <FullHeightPage header={...}>...</FullHeightPage>.',
-                  );
-                }
-              }
+            const fn = unwrapComponentFunction(decl.initializer);
+            if (fn) {
+              inspectComponentBody(fn.body);
             }
           }
+        }
+      } else if (ts.isExportAssignment(stmt) && stmt.expression) {
+        const fn = unwrapComponentFunction(stmt.expression);
+        if (fn) {
+          inspectComponentBody(fn.body);
         }
       }
     }
   }
 
   return violations;
+}
+
+function stripYamlComments(content) {
+  return content
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trimStart();
+      if (trimmed.startsWith('#')) return '';
+      return line.replace(/\s+#.*$/, '');
+    })
+    .join('\n');
+}
+
+function readResolvedCompilerOptions(absConfigPath, visited = new Set()) {
+  const canonical = path.resolve(absConfigPath);
+  if (visited.has(canonical)) {
+    return { error: `Circular extends detected in ${absConfigPath}`, options: {} };
+  }
+  visited.add(canonical);
+
+  const parsed = ts.readConfigFile(canonical, (p) => fs.readFileSync(p, 'utf8'));
+  if (parsed.error) {
+    return {
+      error: ts.flattenDiagnosticMessageText(parsed.error.messageText, ' '),
+      options: {},
+    };
+  }
+
+  const config = parsed.config ?? {};
+  let inheritedOptions = {};
+
+  if (typeof config.extends === 'string') {
+    const extTarget = config.extends.endsWith('.json')
+      ? config.extends
+      : `${config.extends}.json`;
+    const parentPath = path.resolve(path.dirname(canonical), extTarget);
+    if (!fs.existsSync(parentPath)) {
+      return {
+        error: `Extended tsconfig "${config.extends}" not found`,
+        options: {},
+      };
+    }
+    const parentResult = readResolvedCompilerOptions(parentPath, visited);
+    if (parentResult.error) {
+      return parentResult;
+    }
+    inheritedOptions = parentResult.options;
+  }
+
+  return {
+    error: null,
+    options: {
+      ...inheritedOptions,
+      ...(config.compilerOptions ?? {}),
+    },
+  };
 }
 
 /**
@@ -828,7 +1133,8 @@ export function lintWorkspaceConfigs(rootDir) {
       ),
     );
   } else {
-    const workflowText = fs.readFileSync(workflowPath, 'utf8');
+    const rawWorkflowText = fs.readFileSync(workflowPath, 'utf8');
+    const workflowText = stripYamlComments(rawWorkflowText);
     if (!workflowText.includes('power-hybrid-release.apk')) {
       violations.push(
         createViolation(
@@ -892,22 +1198,22 @@ export function lintWorkspaceConfigs(rootDir) {
       continue;
     }
 
-    const parsed = ts.readConfigFile(absConfig, (p) => fs.readFileSync(p, 'utf8'));
-    if (parsed.error) {
+    const resolved = readResolvedCompilerOptions(absConfig);
+    if (resolved.error) {
       violations.push(
         createViolation(
           relConfig,
           1,
           1,
           'protected-apk-and-tsconfig',
-          `Failed to parse ${relConfig}: ${ts.flattenDiagnosticMessageText(parsed.error.messageText, ' ')}`,
-          `Fix JSON syntax in ${relConfig}.`,
+          `Failed to parse ${relConfig}: ${resolved.error}`,
+          `Fix JSON syntax or extends in ${relConfig}.`,
         ),
       );
       continue;
     }
 
-    const compilerOptions = parsed.config?.compilerOptions ?? {};
+    const compilerOptions = resolved.options;
     if (compilerOptions.strict !== true) {
       violations.push(
         createViolation(
@@ -998,11 +1304,22 @@ export function runHarnessLint(rootDir) {
   };
 }
 
-function isExecutedAsCli() {
-  if (!process.argv[1]) return false;
-  const selfPath = path.resolve(fileURLToPath(import.meta.url));
-  const invokedPath = path.resolve(process.argv[1]);
-  return selfPath === invokedPath;
+function resolveCanonicalPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export function isExecutedAsCli(
+  argv1 = process.argv[1],
+  metaUrl = import.meta.url,
+) {
+  if (!argv1) return false;
+  return (
+    resolveCanonicalPath(fileURLToPath(metaUrl)) === resolveCanonicalPath(argv1)
+  );
 }
 
 if (isExecutedAsCli()) {

@@ -49,7 +49,7 @@ export function FullHeightPage({
       data-layout-shell="full-height-page"
       data-testid={testId}
       aria-label={ariaLabel}
-      className={`mx-auto flex w-full min-h-full min-h-0 max-w-md flex-col gap-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] ${mobileBottomPaddingClass} lg:h-full lg:min-h-0 lg:max-w-none lg:gap-5 lg:overflow-hidden lg:px-7 lg:py-6 ${className}`.trim()}
+      className={`mx-auto flex w-full min-h-full max-w-md flex-col gap-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] ${mobileBottomPaddingClass} lg:h-full lg:min-h-0 lg:max-w-none lg:gap-5 lg:overflow-hidden lg:px-7 lg:py-6 ${className}`.trim()}
     >
       <div
         data-layout-slot="header"

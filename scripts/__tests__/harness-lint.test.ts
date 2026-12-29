@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   formatViolation,
+  isExecutedAsCli,
   lintSourceText,
   lintWorkspaceConfigs,
 } from '../harness-lint.mjs';
@@ -361,13 +362,31 @@ describe('scripts/harness-lint.mjs (9 AST & static defense rules)', () => {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, strictConfig);
       }
+      fs.writeFileSync(
+        path.join(validDir, 'apps/relay/tsconfig.test.json'),
+        JSON.stringify({
+          extends: './tsconfig.json',
+          compilerOptions: { types: ['vitest/globals'] },
+        }),
+      );
 
       expect(lintWorkspaceConfigs(validDir)).toEqual([]);
 
-      // Break APK filename and tsconfig strict option -> must detect both
+      // Break APK filename (even if kept in a YAML comment) and tsconfig strict option -> must detect all
       fs.writeFileSync(
         path.join(wfDir, 'deploy-and-apk.yml'),
-        'jobs:\n  test-and-typecheck:\n    steps:\n      - run: npm test\n  build-android-apk:\n    steps:\n      - run: cp app.apk renamed.apk\n',
+        [
+          'jobs:',
+          '  test-and-typecheck:',
+          '    steps:',
+          '      # - run: npm run lint:harness',
+          '      - run: npm test # npm run lint:harness',
+          '  build-android-apk:',
+          '    steps:',
+          '      # - run: node scripts/build-ota-bundle.mjs',
+          '      # power-hybrid-release.apk',
+          '      - run: cp app.apk renamed.apk',
+        ].join('\n'),
       );
       fs.writeFileSync(
         path.join(validDir, 'tsconfig.json'),
@@ -379,6 +398,13 @@ describe('scripts/harness-lint.mjs (9 AST & static defense rules)', () => {
           },
         }),
       );
+      fs.writeFileSync(
+        path.join(validDir, 'apps/relay/tsconfig.test.json'),
+        JSON.stringify({
+          extends: './tsconfig.json',
+          compilerOptions: { strict: false },
+        }),
+      );
 
       const broken = lintWorkspaceConfigs(validDir);
       expect(getRuleIds(broken)).toContain('protected-apk-and-tsconfig');
@@ -386,10 +412,16 @@ describe('scripts/harness-lint.mjs (9 AST & static defense rules)', () => {
         broken.some((v) => v.message.includes('power-hybrid-release.apk')),
       ).toBe(true);
       expect(
+        broken.some((v) => v.message.includes('scripts/build-ota-bundle.mjs')),
+      ).toBe(true);
+      expect(
         broken.some((v) => v.message.includes('npm run lint:harness')),
       ).toBe(true);
       expect(
         broken.some((v) => v.message.includes('strict mode is disabled')),
+      ).toBe(true);
+      expect(
+        broken.some((v) => v.file === 'apps/relay/tsconfig.test.json'),
       ).toBe(true);
       expect(
         broken.some((v) => v.message.includes('noFallthroughCasesInSwitch')),
@@ -401,5 +433,205 @@ describe('scripts/harness-lint.mjs (9 AST & static defense rules)', () => {
     // Actual workspace root must also pass once CI workflow is wired
     const repoResult = lintWorkspaceConfigs(REPO_ROOT);
     expect(repoResult).toEqual([]);
+  });
+
+  it('Adversarial review regressions (H1-H2, M1-M4, L1-L4)', () => {
+    // [H1] window['eval'], globalThis['Function'], (eval)(...), new (Function)(...)
+    const h1 = lintSourceText(
+      'src/features/demo/H1Bypass.ts',
+      `
+      export function bypass() {
+        const a = window['eval']('1+1');
+        const b = globalThis[\`Function\`]('return 2')();
+        const c = (eval)('3');
+        const d = new (globalThis['Function'])('return 4')();
+        const e = (0, window['eval'])('5');
+        return [a, b, c, d, e];
+      }
+      `,
+    );
+    expect(
+      h1.filter((v) => v.ruleId === 'ast-no-unsafe-dom-eval'),
+    ).toHaveLength(5);
+
+    // [H2] Variable/object indirection for banned CSS & width traps + lg:max-w-2xl / max-w-xs / max-w-sm + cycle safety
+    const h2Css = lintSourceText(
+      'src/components/ui/H2CssBypass.tsx',
+      `
+      const BAD_TRANSITION = 'transition-all duration-150';
+      const STYLES = {
+        panel: 'rounded-xl border-l-2',
+        bareBorder: 'border-l px-2',
+      };
+      const cyclicA = cyclicB;
+      const cyclicB = cyclicA;
+      export function H2CssBypass() {
+        return (
+          <div className={BAD_TRANSITION}>
+            <section className={STYLES.panel} />
+            <aside className={STYLES['bareBorder']} />
+            <span className={cyclicA} />
+          </div>
+        );
+      }
+      `,
+    );
+    expect(
+      h2Css.filter((v) => v.ruleId === 'ast-no-banned-css'),
+    ).toHaveLength(3);
+
+    const h2WidthTrap = lintSourceText(
+      'src/features/today/TodayView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      const ROOT_SM = 'max-w-sm';
+      const STYLES = { desktopTrap: 'max-w-md lg:max-w-none lg:max-w-2xl' };
+      export function TodayView({ alt }: { alt: boolean }) {
+        if (alt) {
+          return <FullHeightPage className={ROOT_SM} header={<h1>A</h1>}>A</FullHeightPage>;
+        }
+        return <FullHeightPage className={STYLES.desktopTrap} header={<h1>B</h1>}>B</FullHeightPage>;
+      }
+      `,
+    );
+    expect(
+      h2WidthTrap.filter((v) => v.ruleId === 'ast-full-height-page'),
+    ).toHaveLength(2);
+
+    const h2XsTrap = lintSourceText(
+      'src/features/diet/DietView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      export function DietView() {
+        return <FullHeightPage className="max-w-xs" header={<h1>Diet</h1>}>Body</FullHeightPage>;
+      }
+      `,
+    );
+    expect(getRuleIds(h2XsTrap)).toContain('ast-full-height-page');
+
+    // [M1] Symlink CLI execution detection
+    const symlinkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-link-'));
+    try {
+      const realScript = path.join(REPO_ROOT, 'scripts/harness-lint.mjs');
+      const linkedScript = path.join(symlinkDir, 'harness-lint-link.mjs');
+      fs.symlinkSync(realScript, linkedScript);
+      expect(isExecutedAsCli(linkedScript)).toBe(true);
+      expect(isExecutedAsCli(path.join(symlinkDir, 'other.mjs'))).toBe(false);
+    } finally {
+      fs.rmSync(symlinkDir, { recursive: true, force: true });
+    }
+
+    // [M2] Allow Korean '토스트' (toast) while blocking brand and claude_cli / claudeCode
+    const m2ToastAllowed = lintSourceText(
+      'src/features/diet/ToastMeal.tsx',
+      `export const MEAL = '통밀 토스트와 스크램블 에그';`,
+    );
+    expect(m2ToastAllowed).toEqual([]);
+
+    const forbiddenProvider = `${'cl'}${'aude'}`;
+    const m2ProviderVariants = lintSourceText(
+      'src/features/hub/SneakyProvider.tsx',
+      `
+      const ${forbiddenProvider}Code = 'enabled';
+      export const providers = ['${forbiddenProvider}_cli', '${forbiddenProvider}Code'];
+      export const map = { ${forbiddenProvider}_cli: true };
+      `,
+    );
+    expect(
+      m2ProviderVariants.filter(
+        (v) => v.ruleId === 'no-forbidden-brand-or-provider',
+      ).length,
+    ).toBeGreaterThanOrEqual(4);
+
+    // [M3] .toISOString().split('T')[0], parenthesized init, and reassigned var
+    const m3Utc = lintSourceText(
+      'src/features/today/M3UtcBypass.ts',
+      `
+      export function sneakyDates(now: Date) {
+        const a = now.toISOString().split('T')[0];
+        const b = (now.toISOString());
+        const bDate = b.slice(0, 10);
+        let c = '';
+        c = (now.toISOString());
+        const cDate = c.split('T')[0];
+        return [a, bDate, cDate];
+      }
+      `,
+    );
+    expect(
+      m3Utc.filter((v) => v.ruleId === 'ast-no-utc-date-slice'),
+    ).toHaveLength(3);
+
+    // [M4] Separate `export { View }` and `memo(forwardRef(...))` wrapped components
+    const m4SeparateExport = lintSourceText(
+      'src/features/hub/HubView.tsx',
+      `
+      import { FullHeightPage } from '../../components/ui';
+      function HubView({ offline }: { offline: boolean }) {
+        if (offline) {
+          return <main className="p-4">Offline</main>;
+        }
+        return <FullHeightPage header={<h1>Hub</h1>}>Online</FullHeightPage>;
+      }
+      export { HubView };
+      `,
+    );
+    expect(getRuleIds(m4SeparateExport)).toContain('ast-full-height-page');
+
+    const m4MemoForwardRef = lintSourceText(
+      'src/features/dashboard/DashboardView.tsx',
+      `
+      import { forwardRef, memo } from 'react';
+      import { FullHeightPage } from '../../components/ui';
+      const DashboardView = memo(forwardRef<HTMLDivElement, { empty: boolean }>(({ empty }) => {
+        if (empty) {
+          return <section className="max-w-md">Empty</section>;
+        }
+        return <FullHeightPage header={<h1>Dashboard</h1>}>Body</FullHeightPage>;
+      }));
+      export { DashboardView };
+      `,
+    );
+    expect(
+      m4MemoForwardRef.filter((v) => v.ruleId === 'ast-full-height-page')
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // [L1] FullHeightPage.tsx has no duplicate min-h-0 alongside min-h-full
+    const fullHeightSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/ui/FullHeightPage.tsx'),
+      'utf8',
+    );
+    expect(fullHeightSrc).not.toContain('min-h-full min-h-0');
+    expect(fullHeightSrc).toContain('min-h-full');
+    expect(fullHeightSrc).toContain('lg:h-full lg:min-h-0');
+
+    // [L2] Arbitrary variant overflow and bare border-l
+    const l2Arbitrary = lintSourceText(
+      'src/features/demo/L2Arbitrary.tsx',
+      `
+      export function L2Arbitrary() {
+        return (
+          <div className="[&>div]:overflow-y-auto">
+            <span className="lg:border-l border-[#E5E8EB]" />
+          </div>
+        );
+      }
+      `,
+    );
+    expect(getRuleIds(l2Arbitrary)).toContain('ast-overlay-scrollbar');
+    expect(getRuleIds(l2Arbitrary)).toContain('ast-no-banned-css');
+
+    // [L3] sk-proj- / sk-ant- secret detection
+    const l3Secrets = lintSourceText(
+      'src/services/l3-keys.ts',
+      `
+      export const k1 = '${'sk'}-proj-${'AbCdEf123456_7890-xyz'}';
+      export const k2 = '${'sk'}-ant-api03-${'AbCdEf123456_7890-xyz'}';
+      `,
+    );
+    expect(
+      l3Secrets.filter((v) => v.ruleId === 'no-hardcoded-secrets'),
+    ).toHaveLength(2);
   });
 });

@@ -14,7 +14,7 @@ LiftLog enforces layout, scrollbar, local date, security, and UI consistency inv
    - Blocks arbitrary strings or full UTC timestamps (`2026-12-29T00:00:00.000Z`) from mixing into local date keys at compile time while staying compatible with existing `string` callers.
 
 3. **Strict TypeScript Compiler Settings**
-   - All workspace `tsconfig` files (`tsconfig.json`, `tsconfig.node.json`, `apps/hub/tsconfig.json`, `apps/relay/tsconfig.json`, `packages/sync-protocol/tsconfig.json`) maintain `strict: true`, `noFallthroughCasesInSwitch: true`, and `noUncheckedIndexedAccess: true`.
+   - All workspace `tsconfig` files (`tsconfig.json`, `tsconfig.node.json`, `apps/hub/tsconfig.json`, `apps/relay/tsconfig.json`, `apps/relay/tsconfig.test.json`, `packages/sync-protocol/tsconfig.json`) maintain `strict: true`, `noFallthroughCasesInSwitch: true`, and `noUncheckedIndexedAccess: true` (including inherited `extends` chains).
 
 ## Layer 2: TypeScript Compiler AST Static Analyzer (`scripts/harness-lint.mjs`)
 
@@ -23,10 +23,10 @@ Uses the TypeScript Compiler API (`ts.createSourceFile`, AST traversal, and `ts.
 | Rule ID | Scope | Enforced Invariant |
 | --- | --- | --- |
 | `ast-overlay-scrollbar` | `src/` production `.ts`/`.tsx` (excluding `OverlayScrollArea.tsx`) | Forbids raw `overflow-(x-\|y-)?(auto\|scroll)` classes; requires `OverlayScrollArea`. |
-| `ast-full-height-page` | 5 top-level tab views | Requires `<FullHeightPage>` on every JSX return branch and forbids narrow root `max-w-md`..`max-w-3xl` without `lg:max-w-none`. |
-| `ast-no-banned-css` | `src/` production `.ts`/`.tsx` | Forbids `transition-all` and `border-l-*` utilities in JSX `className` AST. |
-| `ast-no-utc-date-slice` | `src/` production `.ts`/`.tsx` | Blocks `*.toISOString().slice(0, 10)` and `*.toISOString().substring(0, 10)` (direct or via local variable); requires `getLocalTodayIso()`. |
-| `ast-no-unsafe-dom-eval` | `src/`, `apps/`, `packages/` | Blocks `dangerouslySetInnerHTML`, `eval(...)`, `Function(...)`, and `new Function(...)`. |
+| `ast-full-height-page` | 5 top-level tab views | Requires `<FullHeightPage>` on every JSX return branch (including separated exports and `memo`/`forwardRef` wrappers) and forbids narrow root `max-w-xs`..`max-w-3xl` without `lg:max-w-none` or desktop-prefixed `lg/xl/2xl:max-w-*`. |
+| `ast-no-banned-css` | `src/` production `.ts`/`.tsx` | Forbids `transition-all` and `border-l` / `border-l-*` utilities in JSX `className` AST (including variable and object indirection). |
+| `ast-no-utc-date-slice` | `src/` production `.ts`/`.tsx` | Blocks `*.toISOString().slice(0, 10)`, `*.toISOString().substring(0, 10)`, and `*.toISOString().split('T')` (direct, parenthesized, or via local variables); requires `getLocalTodayIso()`. |
+| `ast-no-unsafe-dom-eval` | `src/`, `apps/`, `packages/` | Blocks `dangerouslySetInnerHTML`, `eval(...)`, `Function(...)`, `new Function(...)`, and bracket/parenthesized forms (`window['eval']`, `globalThis['Function']`, `(eval)(...)`). |
 | `no-forbidden-punctuation` | `src/`, `apps/`, `packages/` | Blocks literal middle dot (`U+00B7`) and em dash (`U+2014`) in production code. |
 | `no-forbidden-brand-or-provider` | `src/`, `apps/`, `packages/` | Blocks third-party brand references and company-account CLI provider entries in `AI_PROVIDERS` or UI code. |
 | `no-hardcoded-secrets` | `src/`, `apps/`, `packages/` | Blocks hardcoded token and private key strings (`github_pat_`, `ghp_`, `gho_`, Google API keys, `sk-` keys, `PRIVATE KEY`) while ignoring regex sanitizers and comments. |
