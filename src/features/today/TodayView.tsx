@@ -3,6 +3,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Dumbbell,
+  Loader2,
   Plus,
   Settings,
   Sparkles,
@@ -12,6 +13,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import {
   BottomSheet,
+  OverlayScrollArea,
   SparklineChart,
   triggerHapticLight,
   triggerHapticSuccess,
@@ -22,8 +24,11 @@ import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import {
   CycleConsultView,
+  cancelAiGenerationTask,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
+  useAiGenerationStore,
+  useElapsedSeconds,
 } from '../coach';
 import {
   MEAL_SLOT_STATUS_LABELS,
@@ -67,6 +72,7 @@ export function TodayView({
   const dietProfile = useWorkoutStore((s) => s.dietProfile);
   const activeCycle = useWorkoutStore((s) => s.activeCycle);
   const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
+  const weightLogs = useWorkoutStore((s) => s.weightLogs);
   const upsertDailyWorkoutPlan = useWorkoutStore(
     (s) => s.upsertDailyWorkoutPlan,
   );
@@ -79,7 +85,19 @@ export function TodayView({
   const todayWorkoutPlan = dailyWorkoutPlans[todayISO] ?? null;
   const todayMealTimeline = dailyMealTimelines[todayISO] ?? null;
 
+  const workoutTask = useAiGenerationStore((s) => s.workout);
+  const mealTask = useAiGenerationStore((s) => s.meal);
+  const isGeneratingWorkout = Boolean(workoutTask?.active);
+  const isGeneratingMeal = Boolean(mealTask?.active);
+  const workoutElapsed = useElapsedSeconds(
+    isGeneratingWorkout && workoutTask ? workoutTask.startedAtMs : null,
+  );
+  const mealElapsed = useElapsedSeconds(
+    isGeneratingMeal && mealTask ? mealTask.startedAtMs : null,
+  );
+
   const [quickPrompt, setQuickPrompt] = useState('');
+  const [isSendingQuickPrompt, setIsSendingQuickPrompt] = useState(false);
   const [isCycleConsultOpen, setIsCycleConsultOpen] = useState(false);
 
   const [mealAdjustState, setMealAdjustState] = useState<{
@@ -129,19 +147,57 @@ export function TodayView({
       }));
   }, [bodyCheckInLogs]);
 
+  const latestCompletedWorkout = useMemo(() => {
+    if (weightLogs.length === 0) return null;
+    const sorted = [...weightLogs].sort((a, b) =>
+      b.dateISO.localeCompare(a.dateISO),
+    );
+    return sorted[0] ?? null;
+  }, [weightLogs]);
+
+  const recentJointSummary = useMemo(() => {
+    const logs = Object.values(bodyCheckInLogs)
+      .sort((a, b) => b.dateISO.localeCompare(a.dateISO))
+      .slice(0, 7);
+    let maxPain = 0;
+    let maxAreaLabel = '';
+    const areaLabels: Record<string, string> = {
+      knee: '무릎',
+      lower_back: '허리',
+      shoulder: '어깨',
+      elbow: '팔꿈치',
+      wrist: '손목',
+      hip: '고관절',
+    };
+    for (const log of logs) {
+      for (const entry of log.jointPain) {
+        if (entry.score > maxPain) {
+          maxPain = entry.score;
+          maxAreaLabel = areaLabels[entry.area] ?? entry.area;
+        }
+      }
+    }
+    return maxPain > 0 ? `${maxAreaLabel} NRS ${maxPain}` : '통증 없음 (안전)';
+  }, [bodyCheckInLogs]);
+
   const handleQuickPromptSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = quickPrompt.trim();
-    if (!trimmed) return;
+    if (!trimmed || isSendingQuickPrompt) return;
     triggerHapticLight();
-    const sent = await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
-    if (!sent) {
-      return;
-    }
-    setQuickPrompt('');
-    toast.success('AI 코치에게 요청을 보냈어요');
-    if (!isDesktop) {
-      onNavigateCoach?.();
+    setIsSendingQuickPrompt(true);
+    try {
+      const sent = await sendCoachChatMessage({ text: trimmed, dateISO: todayISO });
+      if (!sent) {
+        return;
+      }
+      setQuickPrompt('');
+      toast.success('AI 코치에게 요청을 보냈어요');
+      if (!isDesktop) {
+        onNavigateCoach?.();
+      }
+    } finally {
+      setIsSendingQuickPrompt(false);
     }
   };
 
@@ -223,8 +279,8 @@ export function TodayView({
 
   return (
     <>
-      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-none lg:space-y-5 lg:px-7 lg:py-6">
-        <header className="flex items-start justify-between gap-3">
+      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
+        <header className="flex shrink-0 items-start justify-between gap-3">
           <div className="space-y-1.5">
             <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
               {formatTodayHeading(todayISO)}
@@ -244,11 +300,26 @@ export function TodayView({
           {isDesktop ? (
             <button
               type="button"
+              disabled={isGeneratingWorkout}
               onClick={() => void handleGenerateWorkout()}
-              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
             >
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
-              <span>오늘 운동 새로 생성</span>
+              {isGeneratingWorkout ? (
+                <>
+                  <Loader2
+                    className="h-4 w-4 shrink-0 animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span className="tabular-nums">
+                    AI가 오늘 운동을 만들고 있어요 ({workoutElapsed}초)
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <span>오늘 운동 새로 생성</span>
+                </>
+              )}
             </button>
           ) : (
             <button
@@ -262,25 +333,30 @@ export function TodayView({
           )}
         </header>
 
-        <A2UISurfaceSlot
-          surfaceId="today_top"
-          dateISO={todayISO}
-          onSendChatIntent={(text) => {
-            void sendCoachChatMessage({ text, dateISO: todayISO });
-            if (!isDesktop) onNavigateCoach?.();
-          }}
-        />
+        <OverlayScrollArea
+          orientation="vertical"
+          className="lg:min-h-0 lg:flex-1"
+          contentClassName="flex flex-col gap-4 lg:min-h-full lg:gap-5 xl:h-full"
+        >
+          <A2UISurfaceSlot
+            surfaceId="today_top"
+            dateISO={todayISO}
+            onSendChatIntent={(text) => {
+              void sendCoachChatMessage({ text, dateISO: todayISO });
+              if (!isDesktop) onNavigateCoach?.();
+            }}
+          />
 
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-          {/* Hero Card 1: 오늘의 AI 운동 */}
-          <section
-            aria-label="오늘의 AI 운동"
-            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
-          >
+          <div className="grid grid-cols-1 gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-2 xl:gap-5">
+            {/* Hero Card 1: 오늘의 AI 운동 */}
+            <section
+              aria-label="오늘의 AI 운동"
+              className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:h-full xl:min-h-0 xl:gap-4 xl:space-y-0"
+            >
             {todayWorkoutPlan ? (
               <>
-                <div className="space-y-3">
-                  <div className="flex items-center gap-1.5">
+                <div className="flex flex-col space-y-3 lg:min-h-0 lg:flex-1">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     <Dumbbell
                       className="h-4 w-4 text-[#0064FF]"
                       aria-hidden="true"
@@ -290,7 +366,39 @@ export function TodayView({
                     </span>
                   </div>
 
-                  <div className="space-y-1">
+                  {isGeneratingWorkout ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="shrink-0 space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-3.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[13px] font-bold text-[#0064FF]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate tabular-nums">
+                            {workoutTask?.message ?? 'AI가 오늘 운동을 만들고 있어요'} (
+                            {workoutElapsed}초)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelAiGenerationTask('workout')}
+                          className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                        >
+                          취소
+                        </button>
+                      </div>
+                      <div aria-hidden="true" className="space-y-2">
+                        <div className="h-3 w-3/4 animate-pulse rounded-full bg-[#0064FF]/15" />
+                        <div className="h-3 w-1/2 animate-pulse rounded-full bg-[#0064FF]/10" />
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="shrink-0 space-y-1">
                     <h2 className="text-[19px] font-bold tracking-tight text-[#191F28]">
                       {todayWorkoutPlan.title}
                     </h2>
@@ -299,7 +407,7 @@ export function TodayView({
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex shrink-0 flex-wrap gap-1.5">
                     <span className="inline-flex items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] tabular-nums">
                       예상 {todayWorkoutPlan.estimatedMinutes}분
                     </span>
@@ -317,28 +425,33 @@ export function TodayView({
                   </div>
 
                   {todayWorkoutPlan.exercises.length > 0 ? (
-                    <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
-                      {todayWorkoutPlan.exercises.slice(0, 5).map((ex) => (
-                        <li
-                          key={ex.exerciseId}
-                          className="flex items-center justify-between gap-2 py-2"
-                        >
-                          <span className="truncate font-semibold text-[#191F28]">
-                            {ex.name}
-                          </span>
-                          <span className="shrink-0 whitespace-nowrap text-[12px] font-medium text-[#6B7684] tabular-nums">
-                            {ex.suggestedWeightKg
-                              ? `${ex.suggestedWeightKg}kg `
-                              : ''}
-                            {ex.sets}세트 {ex.repsRange}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
+                    <OverlayScrollArea
+                      orientation="vertical"
+                      className="xl:min-h-0 xl:flex-1"
+                    >
+                      <ul className="divide-y divide-[#F2F4F6] rounded-[14px] bg-[#F8FAFC] px-3.5 py-1 text-[13px]">
+                        {todayWorkoutPlan.exercises.map((ex) => (
+                          <li
+                            key={ex.exerciseId}
+                            className="flex items-center justify-between gap-2 py-2"
+                          >
+                            <span className="truncate font-semibold text-[#191F28]">
+                              {ex.name}
+                            </span>
+                            <span className="shrink-0 whitespace-nowrap text-[12px] font-medium text-[#6B7684] tabular-nums">
+                              {ex.suggestedWeightKg
+                                ? `${ex.suggestedWeightKg}kg `
+                                : ''}
+                              {ex.sets}세트 {ex.repsRange}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </OverlayScrollArea>
                   ) : null}
                 </div>
 
-                <div className="space-y-2 pt-1">
+                <div className="shrink-0 space-y-2 pt-1">
                   <button
                     type="button"
                     onClick={() => {
@@ -353,40 +466,137 @@ export function TodayView({
                   </button>
                   <button
                     type="button"
+                    disabled={isGeneratingWorkout}
                     onClick={() => void handleGenerateWorkout()}
-                    className="flex min-h-10 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-[12px] bg-transparent px-4 text-[13px] font-bold text-[#6B7684] transition-colors hover:bg-[#F2F4F6] hover:text-[#191F28]"
+                    className="flex min-h-10 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[12px] bg-transparent px-4 text-[13px] font-bold text-[#6B7684] transition-colors hover:bg-[#F2F4F6] hover:text-[#191F28] disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    AI와 다시 짜기
+                    {isGeneratingWorkout ? (
+                      <>
+                        <Loader2
+                          className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0064FF]"
+                          aria-hidden="true"
+                        />
+                        <span className="text-[#0064FF] tabular-nums">
+                          AI가 오늘 운동을 만들고 있어요 ({workoutElapsed}초)
+                        </span>
+                      </>
+                    ) : (
+                      <span>AI와 다시 짜기</span>
+                    )}
                   </button>
                 </div>
               </>
             ) : (
-              <div className="space-y-4">
-                <div className="flex items-center gap-1.5">
-                  <Dumbbell
-                    className="h-4 w-4 text-[#0064FF]"
-                    aria-hidden="true"
-                  />
-                  <span className="text-[13px] font-bold text-[#0064FF]">
-                    오늘의 AI 운동
-                  </span>
+              <div className="flex flex-1 flex-col justify-between gap-4">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-1.5">
+                    <Dumbbell
+                      className="h-4 w-4 text-[#0064FF]"
+                      aria-hidden="true"
+                    />
+                    <span className="text-[13px] font-bold text-[#0064FF]">
+                      오늘의 AI 운동
+                    </span>
+                  </div>
+                  {isGeneratingWorkout ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-4"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[14px] font-bold text-[#0064FF]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate tabular-nums">
+                            {workoutTask?.message ?? 'AI가 오늘 운동을 만들고 있어요'} (
+                            {workoutElapsed}초)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelAiGenerationTask('workout')}
+                          className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                        >
+                          취소
+                        </button>
+                      </div>
+                      <p className="text-[12px] font-medium text-[#4E5968]">
+                        컨디션과 최근 기록을 반영해 맞춤 루틴을 구성하고 있어요
+                      </p>
+                      <div aria-hidden="true" className="space-y-2 pt-1">
+                        <div className="h-3.5 w-4/5 animate-pulse rounded-full bg-[#0064FF]/15" />
+                        <div className="h-3.5 w-3/5 animate-pulse rounded-full bg-[#0064FF]/10" />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <h2 className="text-[18px] font-bold text-[#191F28]">
+                        아직 오늘 운동이 준비되지 않았어요
+                      </h2>
+                      <p className="text-[14px] leading-relaxed text-[#6B7684]">
+                        현재 컨디션과 최근 관절 상태를 반영해 AI 코치가 오늘 루틴을 바로 만들어 드려요.
+                      </p>
+                    </div>
+                  )}
                 </div>
-                <div className="space-y-1">
-                  <h2 className="text-[18px] font-bold text-[#191F28]">
-                    아직 오늘 운동이 준비되지 않았어요
-                  </h2>
-                  <p className="text-[14px] leading-relaxed text-[#6B7684]">
-                    현재 컨디션과 최근 관절 상태를 반영해 AI 코치가 오늘 루틴을 바로 만들어 드려요.
-                  </p>
+
+                <div className="grid grid-cols-2 gap-2.5 rounded-[16px] bg-[#F8FAFC] p-3.5">
+                  <div className="space-y-0.5">
+                    <p className="text-[11px] font-semibold text-[#6B7684]">
+                      누적 운동 기록
+                    </p>
+                    <p className="truncate text-[13px] font-bold text-[#191F28] tabular-nums">
+                      {weightLogs.length > 0
+                        ? `총 ${weightLogs.length}회 완료`
+                        : '첫 운동 준비 중'}
+                    </p>
+                  </div>
+                  <div className="space-y-0.5">
+                    <p className="text-[11px] font-semibold text-[#6B7684]">
+                      관절 컨디션
+                    </p>
+                    <p className="truncate text-[13px] font-bold text-[#0064FF]">
+                      {recentJointSummary}
+                    </p>
+                  </div>
+                  <div className="col-span-2 space-y-0.5 border-t border-[#E5E8EB]/70 pt-2">
+                    <p className="text-[11px] font-semibold text-[#6B7684]">
+                      최근 완료한 운동
+                    </p>
+                    <p className="truncate text-[13px] font-semibold text-[#4E5968] tabular-nums">
+                      {latestCompletedWorkout
+                        ? `${latestCompletedWorkout.dateISO} ${latestCompletedWorkout.title}`
+                        : '아직 완료한 기록이 없어요'}
+                    </p>
+                  </div>
                 </div>
-                <div className="flex flex-col gap-2">
+
+                <div className="flex shrink-0 flex-col gap-2">
                   <button
                     type="button"
+                    disabled={isGeneratingWorkout}
                     onClick={() => void handleGenerateWorkout()}
-                    className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+                    className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
                   >
-                    <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>AI로 오늘 운동 생성</span>
+                    {isGeneratingWorkout ? (
+                      <>
+                        <Loader2
+                          className="h-4 w-4 shrink-0 animate-spin"
+                          aria-hidden="true"
+                        />
+                        <span className="tabular-nums">
+                          AI가 오늘 운동을 만들고 있어요 ({workoutElapsed}초)
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        <span>AI로 오늘 운동 생성</span>
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -407,11 +617,11 @@ export function TodayView({
           {/* Hero Card 2: 오늘의 식단 시간표 */}
           <section
             aria-label="오늘의 식단 시간표"
-            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+            className="flex flex-col justify-between space-y-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:h-full xl:min-h-0 xl:gap-4 xl:space-y-0"
           >
             {todayMealTimeline && mealSummary ? (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col space-y-4 lg:min-h-0 lg:flex-1">
+                <div className="flex shrink-0 items-center justify-between gap-2">
                   <h2 className="text-[18px] font-bold text-[#191F28]">
                     오늘의 식단 시간표
                   </h2>
@@ -426,7 +636,39 @@ export function TodayView({
                   ) : null}
                 </div>
 
-                <div className="space-y-3 rounded-[16px] bg-[#F2F4F6] p-4">
+                {isGeneratingMeal ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="shrink-0 space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[13px] font-bold text-[#0064FF]">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Loader2
+                          className="h-4 w-4 shrink-0 animate-spin"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate tabular-nums">
+                          {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                          {mealElapsed}초)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => cancelAiGenerationTask('meal')}
+                        className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                      >
+                        취소
+                      </button>
+                    </div>
+                    <div aria-hidden="true" className="space-y-2">
+                      <div className="h-3 w-3/4 animate-pulse rounded-full bg-[#0064FF]/15" />
+                      <div className="h-3 w-1/2 animate-pulse rounded-full bg-[#0064FF]/10" />
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="shrink-0 space-y-3 rounded-[16px] bg-[#F2F4F6] p-4">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684]">
                       남은 열량
@@ -495,7 +737,11 @@ export function TodayView({
                   </div>
                 </div>
 
-                <div className="space-y-2.5">
+                <OverlayScrollArea
+                  orientation="vertical"
+                  className="xl:min-h-0 xl:flex-1"
+                  contentClassName="space-y-2.5"
+                >
                   {sortedSlots.map((slot) => {
                     const totals = sumSlotItems(slot.items);
                     const isCompleted = slot.status === 'completed';
@@ -581,35 +827,112 @@ export function TodayView({
                       </div>
                     );
                   })}
-                </div>
+                </OverlayScrollArea>
               </div>
             ) : (
-              <div className="space-y-4">
-                <div className="flex items-center gap-1.5">
-                  <UtensilsCrossed
-                    className="h-4 w-4 text-[#0064FF]"
-                    aria-hidden="true"
-                  />
-                  <span className="text-[13px] font-bold text-[#0064FF]">
-                    오늘의 식단 시간표
-                  </span>
+              <div className="flex flex-1 flex-col justify-between gap-4">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-1.5">
+                    <UtensilsCrossed
+                      className="h-4 w-4 text-[#0064FF]"
+                      aria-hidden="true"
+                    />
+                    <span className="text-[13px] font-bold text-[#0064FF]">
+                      오늘의 식단 시간표
+                    </span>
+                  </div>
+                  {isGeneratingMeal ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="space-y-2.5 rounded-[16px] bg-[#E8F3FF] p-4"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[14px] font-bold text-[#0064FF]">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate tabular-nums">
+                            {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                            {mealElapsed}초)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => cancelAiGenerationTask('meal')}
+                          className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                        >
+                          취소
+                        </button>
+                      </div>
+                      <p className="text-[12px] font-medium text-[#4E5968]">
+                        목표와 식사 패턴에 맞춰 시간대별 식단을 만들고 있어요
+                      </p>
+                      <div aria-hidden="true" className="space-y-2 pt-1">
+                        <div className="h-3.5 w-4/5 animate-pulse rounded-full bg-[#0064FF]/15" />
+                        <div className="h-3.5 w-3/5 animate-pulse rounded-full bg-[#0064FF]/10" />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <h2 className="text-[18px] font-bold text-[#191F28]">
+                        아직 오늘 식단 시간표가 없어요
+                      </h2>
+                      <p className="text-[14px] leading-relaxed text-[#6B7684]">
+                        칼로리 계산이 어려워도 괜찮아요. 목표와 평소 식사 패턴을 말해주면 AI가 시간표를 짜드려요.
+                      </p>
+                    </div>
+                  )}
                 </div>
-                <div className="space-y-1">
-                  <h2 className="text-[18px] font-bold text-[#191F28]">
-                    아직 오늘 식단 시간표가 없어요
-                  </h2>
-                  <p className="text-[14px] leading-relaxed text-[#6B7684]">
-                    칼로리 계산이 어려워도 괜찮아요. 목표와 평소 식사 패턴을 말해주면 AI가 시간표를 짜드려요.
-                  </p>
+
+                <div className="grid grid-cols-2 gap-2.5 rounded-[16px] bg-[#F8FAFC] p-3.5">
+                  <div className="space-y-0.5">
+                    <p className="text-[11px] font-semibold text-[#6B7684]">
+                      일일 목표 열량
+                    </p>
+                    <p className="truncate text-[13px] font-bold text-[#191F28] tabular-nums">
+                      {dietProfile
+                        ? `${Math.round(dietProfile.dailyCalories).toLocaleString()} kcal`
+                        : 'AI 맞춤 계산 가능'}
+                    </p>
+                  </div>
+                  <div className="space-y-0.5">
+                    <p className="text-[11px] font-semibold text-[#6B7684]">
+                      목표 탄단지
+                    </p>
+                    <p className="truncate text-[13px] font-bold text-[#0064FF] tabular-nums">
+                      {dietProfile
+                        ? `탄 ${Math.round(dietProfile.carbsG)}g 단 ${Math.round(dietProfile.proteinG)}g 지 ${Math.round(dietProfile.fatG)}g`
+                        : '식사 패턴 기반 추천'}
+                    </p>
+                  </div>
                 </div>
-                <div className="flex flex-col gap-2">
+
+                <div className="flex shrink-0 flex-col gap-2">
                   <button
                     type="button"
+                    disabled={isGeneratingMeal}
                     onClick={() => void handleGenerateMeal()}
-                    className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+                    className="flex min-h-12 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
                   >
-                    <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>AI와 식단 시간표 만들기</span>
+                    {isGeneratingMeal ? (
+                      <>
+                        <Loader2
+                          className="h-4 w-4 shrink-0 animate-spin"
+                          aria-hidden="true"
+                        />
+                        <span className="tabular-nums">
+                          {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                          {mealElapsed}초)
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        <span>AI와 식단 시간표 만들기</span>
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -635,7 +958,7 @@ export function TodayView({
         {isDesktop ? (
           <section
             aria-label="체중과 탄단지 준수 추세"
-            className="space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+            className="shrink-0 space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:min-h-[148px]"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -660,6 +983,7 @@ export function TodayView({
             />
           </section>
         ) : null}
+        </OverlayScrollArea>
       </main>
 
       {!isDesktop && !isWorkoutOverlayActive ? (
@@ -679,11 +1003,18 @@ export function TodayView({
               />
               <button
                 type="submit"
-                disabled={!quickPrompt.trim()}
+                disabled={!quickPrompt.trim() || isSendingQuickPrompt}
                 aria-label="AI에게 보내기"
                 className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0064FF] text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-40"
               >
-                <ArrowUp className="h-4 w-4" aria-hidden="true" />
+                {isSendingQuickPrompt ? (
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
+                )}
               </button>
             </form>
           </div>

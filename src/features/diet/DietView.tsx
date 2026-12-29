@@ -2,6 +2,7 @@ import type { MealSlot } from '@liftlog/sync-protocol';
 import {
   CheckCircle2,
   Clock,
+  Loader2,
   Plus,
   Settings,
   Sparkles,
@@ -11,6 +12,7 @@ import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   AnimatedTabs,
+  OverlayScrollArea,
   triggerHapticLight,
   triggerHapticSuccess,
 } from '../../components/ui';
@@ -19,8 +21,11 @@ import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
 import {
+  cancelAiGenerationTask,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
+  useAiGenerationStore,
+  useElapsedSeconds,
 } from '../coach/chat-service';
 import { MealAdjustSheet } from './MealAdjustSheet';
 import {
@@ -63,6 +68,11 @@ export function DietView({
     (s) => s.upsertDailyMealTimeline,
   );
   const isDesktop = useIsDesktop();
+  const mealTask = useAiGenerationStore((s) => s.meal);
+  const isGeneratingMeal = Boolean(mealTask?.active);
+  const mealElapsed = useElapsedSeconds(
+    isGeneratingMeal && mealTask ? mealTask.startedAtMs : null,
+  );
 
   const todayISO = getLocalTodayIso();
   const [dayOffset, setDayOffset] = useState<DayOffset>('today');
@@ -121,290 +131,424 @@ export function DietView({
   const targetFat = timeline?.targetFatG ?? dietProfile?.fatG ?? 0;
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-4xl lg:space-y-5 lg:px-7 lg:py-6">
-      <header className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <UtensilsCrossed
-            className="h-5 w-5 shrink-0 text-[#0064FF]"
-            aria-hidden="true"
+    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
+      <div className="shrink-0 space-y-3 lg:flex lg:items-center lg:justify-between lg:gap-4 lg:space-y-0">
+        <header className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <UtensilsCrossed
+              className="h-5 w-5 shrink-0 text-[#0064FF]"
+              aria-hidden="true"
+            />
+            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+              오늘 식단 시간표
+            </h1>
+          </div>
+
+          {!isDesktop ? (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="설정 열기"
+              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] hover:bg-[#E5E8EB]/60"
+            >
+              <Settings className="h-5 w-5" aria-hidden="true" />
+            </button>
+          ) : null}
+        </header>
+
+        <div className="lg:w-72 lg:shrink-0">
+          <AnimatedTabs
+            ariaLabel="식단 날짜 선택"
+            layoutGroupId="diet-day-tabs"
+            value={dayOffset}
+            onChange={setDayOffset}
+            items={[
+              { value: 'yesterday', label: '어제' },
+              { value: 'today', label: '오늘' },
+              { value: 'tomorrow', label: '내일' },
+            ]}
           />
-          <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-            오늘 식단 시간표
-          </h1>
         </div>
+      </div>
 
-        {!isDesktop ? (
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="설정 열기"
-            className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] hover:bg-[#E5E8EB]/60"
-          >
-            <Settings className="h-5 w-5" aria-hidden="true" />
-          </button>
-        ) : null}
-      </header>
-
-      <AnimatedTabs
-        ariaLabel="식단 날짜 선택"
-        layoutGroupId="diet-day-tabs"
-        value={dayOffset}
-        onChange={setDayOffset}
-        items={[
-          { value: 'yesterday', label: '어제' },
-          { value: 'today', label: '오늘' },
-          { value: 'tomorrow', label: '내일' },
-        ]}
-      />
-
-      <A2UISurfaceSlot
-        surfaceId="meal_timeline_top"
-        dateISO={selectedDateISO}
-        onSendChatIntent={(text) => {
-          void sendCoachChatMessage({ text, dateISO: selectedDateISO });
-          if (!isDesktop) onNavigateCoach?.();
-        }}
-      />
-
-      <section
-        aria-label="남은 열량과 탄단지 요약"
-        className="space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+      <OverlayScrollArea
+        orientation="vertical"
+        className="lg:min-h-0 lg:flex-1"
+        contentClassName="flex flex-col gap-4 lg:min-h-full xl:h-full"
       >
-        <div className="flex items-baseline justify-between gap-2">
-          <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684]">
-            남은 열량
-          </span>
-          <span className="whitespace-nowrap text-[24px] font-bold tracking-tight text-[#191F28] tabular-nums">
-            {summary
-              ? `${summary.remaining.calories.toLocaleString()} kcal`
-              : targetCal > 0
-                ? `${Math.round(targetCal).toLocaleString()} kcal`
-                : '목표 미설정'}
-          </span>
-        </div>
+        <div className="space-y-4 xl:grid xl:min-h-0 xl:flex-1 xl:grid-cols-12 xl:gap-5 xl:space-y-0">
+          <OverlayScrollArea
+            orientation="vertical"
+            className="xl:col-span-5 xl:h-full xl:min-h-0"
+            contentClassName="flex flex-col gap-4 xl:min-h-full"
+          >
+            <A2UISurfaceSlot
+              surfaceId="meal_timeline_top"
+              dateISO={selectedDateISO}
+              onSendChatIntent={(text) => {
+                void sendCoachChatMessage({ text, dateISO: selectedDateISO });
+                if (!isDesktop) onNavigateCoach?.();
+              }}
+            />
 
-        <div className="grid grid-cols-3 gap-2">
-          {[
-            {
-              label: '탄수',
-              remaining: summary?.remaining.carbsG ?? Math.round(targetCarbs),
-              consumed: summary?.consumed.carbsG ?? 0,
-              target: Math.max(1, targetCarbs),
-              barClass: 'bg-[#3182F6]',
-            },
-            {
-              label: '단백질',
-              remaining:
-                summary?.remaining.proteinG ?? Math.round(targetProtein),
-              consumed: summary?.consumed.proteinG ?? 0,
-              target: Math.max(1, targetProtein),
-              barClass: 'bg-[#0064FF]',
-            },
-            {
-              label: '지방',
-              remaining: summary?.remaining.fatG ?? Math.round(targetFat),
-              consumed: summary?.consumed.fatG ?? 0,
-              target: Math.max(1, targetFat),
-              barClass: 'bg-[#FF9F0A]',
-            },
-          ].map((macro) => {
-            const pct =
-              targetCal > 0
-                ? Math.min(100, Math.round((macro.consumed / macro.target) * 100))
-                : 0;
-            return (
-              <div
-                key={macro.label}
-                className="min-w-0 space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-2.5 py-2.5"
-              >
-                <div className="flex flex-col gap-0.5">
-                  <span className="whitespace-nowrap text-[11px] font-semibold text-[#6B7684]">
-                    {macro.label}
-                  </span>
-                  <span className="whitespace-nowrap text-[13px] font-bold text-[#191F28] tabular-nums">
-                    {macro.remaining}g 남음
-                  </span>
-                </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E8F3FF]">
+            <section
+              aria-label="남은 열량과 탄단지 요약"
+              className="shrink-0 space-y-3 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+            >
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="whitespace-nowrap text-[13px] font-semibold text-[#6B7684]">
+                남은 열량
+              </span>
+              <span className="whitespace-nowrap text-[24px] font-bold tracking-tight text-[#191F28] tabular-nums">
+                {summary
+                  ? `${summary.remaining.calories.toLocaleString()} kcal`
+                  : targetCal > 0
+                    ? `${Math.round(targetCal).toLocaleString()} kcal`
+                    : '목표 미설정'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {[
+                {
+                  label: '탄수',
+                  remaining:
+                    summary?.remaining.carbsG ?? Math.round(targetCarbs),
+                  consumed: summary?.consumed.carbsG ?? 0,
+                  target: Math.max(1, targetCarbs),
+                  barClass: 'bg-[#3182F6]',
+                },
+                {
+                  label: '단백질',
+                  remaining:
+                    summary?.remaining.proteinG ?? Math.round(targetProtein),
+                  consumed: summary?.consumed.proteinG ?? 0,
+                  target: Math.max(1, targetProtein),
+                  barClass: 'bg-[#0064FF]',
+                },
+                {
+                  label: '지방',
+                  remaining: summary?.remaining.fatG ?? Math.round(targetFat),
+                  consumed: summary?.consumed.fatG ?? 0,
+                  target: Math.max(1, targetFat),
+                  barClass: 'bg-[#FF9F0A]',
+                },
+              ].map((macro) => {
+                const pct =
+                  targetCal > 0
+                    ? Math.min(
+                        100,
+                        Math.round((macro.consumed / macro.target) * 100),
+                      )
+                    : 0;
+                return (
                   <div
-                    className={`h-full rounded-full ${macro.barClass}`}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F4F6] pt-3">
-          <div className="min-w-0">
-            <span className="inline-flex items-center rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
-              식단 프로필
-            </span>
-            <p className="mt-1 truncate text-[13px] font-semibold text-[#4E5968]">
-              {dietProfile
-                ? `${dietProfile.goalSummary} (${Math.round(dietProfile.dailyCalories)} kcal)`
-                : 'AI와 대화해 나에게 맞는 식단 프로필을 만들어 보세요'}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleAiRedesign()}
-            className="inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[12px] bg-[#E8F3FF] px-3 text-[13px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
-          >
-            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>AI와 식단 재설계</span>
-          </button>
-        </div>
-      </section>
-
-      <section aria-label="시간대별 식단 타임라인" className="space-y-3">
-        <div className="flex items-center justify-between gap-2 px-1">
-          <h2 className="text-[16px] font-bold text-[#191F28]">
-            시간표 ({sortedSlots.length}개 슬롯)
-          </h2>
-          <button
-            type="button"
-            onClick={() => {
-              triggerHapticLight();
-              setAdjustTarget({ open: true, slot: null, defaultTab: 'manual' });
-            }}
-            className="inline-flex min-h-10 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-white px-3.5 text-[13px] font-bold text-[#0064FF] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E8F3FF]"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>시간 슬롯 추가</span>
-          </button>
-        </div>
-
-        {sortedSlots.length === 0 ? (
-          <div className="space-y-4 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)]">
-            <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-[16px] bg-[#E8F3FF] text-[#0064FF]">
-              <Clock className="h-6 w-6" aria-hidden="true" />
-            </div>
-            <div className="space-y-1">
-              <h3 className="text-[16px] font-bold text-[#191F28]">
-                아직 이 날의 식단 시간표가 없어요
-              </h3>
-              <p className="text-[13px] leading-relaxed text-[#6B7684]">
-                선호하는 음식과 식사 시간을 AI 코치에게 알려주거나, 직접 시간 슬롯을 추가해 보세요.
-              </p>
-            </div>
-            <div className="flex flex-wrap justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleAiRedesign()}
-                className="min-h-11 flex-1 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
-              >
-                AI와 식단 시간표 만들기
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setAdjustTarget({
-                    open: true,
-                    slot: null,
-                    defaultTab: 'manual',
-                  })
-                }
-                className="min-h-11 flex-1 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
-              >
-                직접 슬롯 추가
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {sortedSlots.map((slot) => {
-              const totals = sumSlotItems(slot.items);
-              const isCompleted = slot.status === 'completed';
-              const isActive = slot.slotId === activeSlotId;
-              const statusLabel = isActive && slot.status === 'upcoming'
-                ? '지금 식사'
-                : MEAL_SLOT_STATUS_LABELS[slot.status];
-
-              return (
-                <article
-                  key={slot.slotId}
-                  aria-label={`${slot.timeHHMM} ${slot.label}`}
-                  className={`space-y-3 rounded-[20px] p-4 shadow-[0_2px_10px_rgba(25,31,40,0.04)] ${
-                    isActive
-                      ? 'border border-[#0064FF] bg-[#E8F3FF]/30'
-                      : 'border border-[#E5E8EB]/70 bg-white'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={`min-w-0 truncate text-[14px] font-bold tabular-nums ${
-                          isActive ? 'text-[#0064FF]' : 'text-[#191F28]'
-                        }`}
-                      >
-                        {slot.timeHHMM} {slot.label}
+                    key={macro.label}
+                    className="min-w-0 space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-2.5 py-2.5"
+                  >
+                    <div className="flex flex-col gap-0.5">
+                      <span className="whitespace-nowrap text-[11px] font-semibold text-[#6B7684]">
+                        {macro.label}
                       </span>
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-bold ${getStatusBadgeClass(slot.status)}`}
-                      >
-                        {isCompleted ? (
-                          <CheckCircle2
-                            className="h-3.5 w-3.5"
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                        <span>{statusLabel}</span>
+                      <span className="whitespace-nowrap text-[13px] font-bold text-[#191F28] tabular-nums">
+                        {macro.remaining}g 남음
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E8F3FF]">
+                      <div
+                        className={`h-full rounded-full ${macro.barClass}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section
+            aria-label="식단 프로필과 AI 재설계"
+            className="flex flex-col justify-between gap-4 rounded-[20px] bg-white p-5 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:min-h-0 xl:flex-1"
+          >
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <span className="inline-flex items-center rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
+                  식단 프로필
+                </span>
+                <p className="text-[14px] font-bold leading-relaxed text-[#191F28]">
+                  {dietProfile
+                    ? `${dietProfile.goalSummary} (${Math.round(dietProfile.dailyCalories)} kcal)`
+                    : 'AI와 대화해 나에게 맞는 식단 프로필을 만들어 보세요'}
+                </p>
+              </div>
+
+              {dietProfile ? (
+                <div className="space-y-2.5 rounded-[16px] bg-[#F8FAFC] p-3.5 text-[12px]">
+                  {dietProfile.mealTimes.length > 0 ? (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[#6B7684]">
+                        기본 식사 시간
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 tabular-nums">
+                        {dietProfile.mealTimes.map((time) => (
+                          <span
+                            key={time}
+                            className="rounded-full bg-white px-2.5 py-0.5 font-bold text-[#4E5968]"
+                          >
+                            {time}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                  {dietProfile.preferredFoods.length > 0 ? (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[#6B7684]">선호 음식</p>
+                      <p className="font-medium leading-relaxed text-[#4E5968]">
+                        {dietProfile.preferredFoods.join(', ')}
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="rounded-[16px] bg-[#F8FAFC] p-3.5 text-[13px] leading-relaxed text-[#6B7684]">
+                  칼로리와 탄단지를 직접 계산하지 않아도 괜찮아요. 평소 자주 먹는 음식과 식사 시간만 알려주면 AI가 자동으로 시간표를 구성해 드려요.
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={isGeneratingMeal}
+              onClick={() => void handleAiRedesign()}
+              className="inline-flex min-h-11 w-full shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[13px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF] disabled:cursor-not-allowed disabled:opacity-70"
+            >
+              {isGeneratingMeal ? (
+                <>
+                  <Loader2
+                    className="h-3.5 w-3.5 shrink-0 animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span className="tabular-nums">
+                    {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                    {mealElapsed}초)
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>AI와 식단 재설계</span>
+                </>
+              )}
+            </button>
+          </section>
+        </OverlayScrollArea>
+
+        <section
+          aria-label="시간대별 식단 타임라인"
+          className="space-y-3 xl:col-span-7 xl:flex xl:h-full xl:min-h-0 xl:flex-col xl:gap-4 xl:space-y-0 xl:rounded-[20px] xl:bg-white xl:p-5 xl:shadow-[0_2px_10px_rgba(25,31,40,0.04)]"
+        >
+          <div className="flex shrink-0 items-center justify-between gap-2 px-1 xl:px-0">
+            <h2 className="text-[16px] font-bold text-[#191F28] lg:text-[18px]">
+              시간표 ({sortedSlots.length}개 슬롯)
+            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                triggerHapticLight();
+                setAdjustTarget({ open: true, slot: null, defaultTab: 'manual' });
+              }}
+              className="inline-flex min-h-10 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-white px-3.5 text-[13px] font-bold text-[#0064FF] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E8F3FF] xl:bg-[#E8F3FF] xl:shadow-none xl:hover:bg-[#D5E8FF]"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>시간 슬롯 추가</span>
+            </button>
+          </div>
+
+          {isGeneratingMeal ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="shrink-0 space-y-2.5 rounded-[20px] bg-[#E8F3FF] p-4"
+            >
+              <div className="flex items-center justify-between gap-2 text-[14px] font-bold text-[#0064FF]">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Loader2
+                    className="h-4 w-4 shrink-0 animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate tabular-nums">
+                    {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                    {mealElapsed}초)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => cancelAiGenerationTask('meal')}
+                  className="shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-bold text-[#4E5968] transition-colors hover:bg-white hover:text-[#191F28]"
+                >
+                  취소
+                </button>
+              </div>
+              <div aria-hidden="true" className="space-y-2">
+                <div className="h-3.5 w-3/4 animate-pulse rounded-full bg-[#0064FF]/15" />
+                <div className="h-3.5 w-1/2 animate-pulse rounded-full bg-[#0064FF]/10" />
+              </div>
+            </div>
+          ) : null}
+
+          {sortedSlots.length === 0 ? (
+            <div className="space-y-4 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:flex xl:flex-1 xl:flex-col xl:items-center xl:justify-center xl:bg-[#F8FAFC] xl:shadow-none">
+              <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-[16px] bg-[#E8F3FF] text-[#0064FF]">
+                <Clock className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-[16px] font-bold text-[#191F28]">
+                  아직 이 날의 식단 시간표가 없어요
+                </h3>
+                <p className="text-[13px] leading-relaxed text-[#6B7684]">
+                  선호하는 음식과 식사 시간을 AI 코치에게 알려주거나, 직접 시간 슬롯을 추가해 보세요.
+                </p>
+              </div>
+              <div className="flex w-full max-w-sm flex-wrap justify-center gap-2">
+                <button
+                  type="button"
+                  disabled={isGeneratingMeal}
+                  onClick={() => void handleAiRedesign()}
+                  className="inline-flex min-h-11 flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
+                >
+                  {isGeneratingMeal ? (
+                    <>
+                      <Loader2
+                        className="h-4 w-4 shrink-0 animate-spin"
+                        aria-hidden="true"
+                      />
+                      <span className="tabular-nums">
+                        {mealTask?.message ?? 'AI가 식단 시간표를 만들고 있어요'} (
+                        {mealElapsed}초)
+                      </span>
+                    </>
+                  ) : (
+                    <span>AI와 식단 시간표 만들기</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAdjustTarget({
+                      open: true,
+                      slot: null,
+                      defaultTab: 'manual',
+                    })
+                  }
+                  className="min-h-11 flex-1 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB] lg:bg-white"
+                >
+                  직접 슬롯 추가
+                </button>
+              </div>
+            </div>
+          ) : (
+            <OverlayScrollArea
+              orientation="vertical"
+              className="xl:min-h-0 xl:flex-1"
+              contentClassName="space-y-3"
+            >
+              {sortedSlots.map((slot) => {
+                const totals = sumSlotItems(slot.items);
+                const isCompleted = slot.status === 'completed';
+                const isActive = slot.slotId === activeSlotId;
+                const statusLabel =
+                  isActive && slot.status === 'upcoming'
+                    ? '지금 식사'
+                    : MEAL_SLOT_STATUS_LABELS[slot.status];
+
+                return (
+                  <article
+                    key={slot.slotId}
+                    aria-label={`${slot.timeHHMM} ${slot.label}`}
+                    className={`space-y-3 rounded-[20px] p-4 shadow-[0_2px_10px_rgba(25,31,40,0.04)] xl:shadow-none ${
+                      isActive
+                        ? 'border border-[#0064FF] bg-[#E8F3FF]/30'
+                        : 'border border-[#E5E8EB]/70 bg-white xl:bg-[#F8FAFC]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`min-w-0 truncate text-[14px] font-bold tabular-nums ${
+                            isActive ? 'text-[#0064FF]' : 'text-[#191F28]'
+                          }`}
+                        >
+                          {slot.timeHHMM} {slot.label}
+                        </span>
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-bold ${getStatusBadgeClass(slot.status)}`}
+                        >
+                          {isCompleted ? (
+                            <CheckCircle2
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                          <span>{statusLabel}</span>
+                        </span>
+                      </div>
+
+                      <span className="shrink-0 whitespace-nowrap text-[13px] font-bold text-[#191F28] tabular-nums">
+                        {slot.status === 'skipped'
+                          ? '0 kcal'
+                          : `${totals.calories} kcal`}
                       </span>
                     </div>
 
-                    <span className="shrink-0 whitespace-nowrap text-[13px] font-bold text-[#191F28] tabular-nums">
-                      {slot.status === 'skipped' ? '0 kcal' : `${totals.calories} kcal`}
-                    </span>
-                  </div>
-
-                  <div className="space-y-1">
-                    <p className="text-[14px] leading-relaxed text-[#4E5968]">
-                      {formatSlotItemsSummary(slot)}
-                    </p>
-                    {slot.status !== 'skipped' ? (
-                      <p className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
-                        탄수 {totals.carbsG}g, 단백질 {totals.proteinG}g, 지방{' '}
-                        {totals.fatG}g
+                    <div className="space-y-1">
+                      <p className="text-[14px] leading-relaxed text-[#4E5968]">
+                        {formatSlotItemsSummary(slot)}
                       </p>
-                    ) : null}
-                  </div>
+                      {slot.status !== 'skipped' ? (
+                        <p className="text-[12px] font-semibold text-[#6B7684] tabular-nums">
+                          탄수 {totals.carbsG}g, 단백질 {totals.proteinG}g, 지방{' '}
+                          {totals.fatG}g
+                        </p>
+                      ) : null}
+                    </div>
 
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <button
-                      type="button"
-                      aria-pressed={isCompleted}
-                      onClick={() => handleToggleDone(slot)}
-                      className={`min-h-10 flex-1 cursor-pointer whitespace-nowrap rounded-[12px] px-3 text-[13px] font-bold transition-colors active:scale-[0.98] ${
-                        isCompleted
-                          ? 'bg-[#E8F8F0] text-[#03B26C]'
-                          : 'bg-[#0064FF] text-white hover:bg-[#1B64DA]'
-                      }`}
-                    >
-                      {isCompleted ? '먹었어요 완료' : '먹었어요'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        triggerHapticLight();
-                        setAdjustTarget({
-                          open: true,
-                          slot,
-                          defaultTab: 'ai',
-                        });
-                      }}
-                      className="min-h-10 flex-1 cursor-pointer whitespace-nowrap rounded-[12px] border border-[#E5E8EB] bg-white px-3 text-[13px] font-bold text-[#0064FF] transition-colors hover:bg-[#E8F3FF]/50 active:scale-[0.98]"
-                    >
-                      조정하기
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        aria-pressed={isCompleted}
+                        onClick={() => handleToggleDone(slot)}
+                        className={`min-h-10 flex-1 cursor-pointer whitespace-nowrap rounded-[12px] px-3 text-[13px] font-bold transition-colors active:scale-[0.98] ${
+                          isCompleted
+                            ? 'bg-[#E8F8F0] text-[#03B26C]'
+                            : 'bg-[#0064FF] text-white hover:bg-[#1B64DA]'
+                        }`}
+                      >
+                        {isCompleted ? '먹었어요 완료' : '먹었어요'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHapticLight();
+                          setAdjustTarget({
+                            open: true,
+                            slot,
+                            defaultTab: 'ai',
+                          });
+                        }}
+                        className="min-h-10 flex-1 cursor-pointer whitespace-nowrap rounded-[12px] border border-[#E5E8EB] bg-white px-3 text-[13px] font-bold text-[#0064FF] transition-colors hover:bg-[#E8F3FF]/50 active:scale-[0.98]"
+                      >
+                        조정하기
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </OverlayScrollArea>
+          )}
+        </section>
+      </div>
+      </OverlayScrollArea>
 
       <MealAdjustSheet
         open={adjustTarget.open}

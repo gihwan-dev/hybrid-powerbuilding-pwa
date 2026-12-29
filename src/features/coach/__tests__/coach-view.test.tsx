@@ -79,7 +79,18 @@ describe('Liftlog v3 AI CoachView & ChatPanel UI', () => {
     );
     expect(screen.getByText('답변 준비 중')).toBeInTheDocument();
 
-    // Send typed message
+    // While waiting for AI reply, quick chips and send button are disabled to prevent duplicate pending sends
+    expect(
+      screen.getByRole('button', { name: '오늘 운동 새로 짜줘' }),
+    ).toBeDisabled();
+    const chatSection = screen.getByRole('region', { name: 'AI 코치 채팅' });
+    fireEvent.click(
+      within(within(chatSection).getByRole('status')).getByRole('button', {
+        name: '취소',
+      }),
+    );
+
+    // Send typed message after clearing previous wait
     fireEvent.change(screen.getByLabelText('AI 코치 메시지 입력'), {
       target: { value: '점심을 건너뛰었어 저녁 다시 짜줘' },
     });

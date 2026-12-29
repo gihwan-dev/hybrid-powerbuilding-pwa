@@ -1,5 +1,6 @@
 import { Calendar, Clock, Dumbbell } from 'lucide-react';
 import { useMemo } from 'react';
+import { OverlayScrollArea } from '../../components/ui';
 import { useWorkoutStore } from '../../store/workout-store';
 
 export interface WorkoutHistoryViewProps {
@@ -15,8 +16,8 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
   );
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-5 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:max-w-4xl lg:px-7 lg:py-6">
-      <header className="flex items-center justify-between gap-2">
+    <main className="mx-auto w-full max-w-md space-y-5 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
+      <header className="flex shrink-0 items-center justify-between gap-2">
         <div>
           <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
             운동 기록
@@ -35,7 +36,7 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
       </header>
 
       {sortedLogs.length === 0 ? (
-        <section className="space-y-3 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)]">
+        <section className="space-y-3 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:flex lg:flex-1 lg:flex-col lg:items-center lg:justify-center">
           <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-[16px] bg-[#E8F3FF] text-[#0064FF]">
             <Dumbbell className="h-6 w-6" aria-hidden="true" />
           </div>
@@ -47,7 +48,11 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
           </p>
         </section>
       ) : (
-        <div className="space-y-3">
+        <OverlayScrollArea
+          orientation="vertical"
+          className="lg:min-h-0 lg:flex-1"
+          contentClassName="grid grid-cols-1 gap-3 xl:grid-cols-2"
+        >
           {sortedLogs.slice(0, 20).map((log) => {
             const totalSets = log.exercises.reduce(
               (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
@@ -115,7 +120,7 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
               </article>
             );
           })}
-        </div>
+        </OverlayScrollArea>
       )}
     </main>
   );
