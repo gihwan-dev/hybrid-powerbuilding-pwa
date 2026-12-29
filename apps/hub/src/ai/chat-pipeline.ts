@@ -966,18 +966,24 @@ export function buildChatRetryPrompt(
 
 function nextMonotonicIsoTimestampHub(
   baseIso: string,
-  ...previousTimestamps: Array<string | null | undefined>
+  existingTs: string | undefined,
+  incomingTs: string | undefined,
 ): string {
   const baseMs = Date.parse(baseIso);
-  let maxMs = Number.isFinite(baseMs) ? baseMs : Date.now();
-  for (const ts of previousTimestamps) {
-    if (!ts) continue;
-    const parsed = Date.parse(ts);
-    if (Number.isFinite(parsed) && parsed >= maxMs) {
-      maxMs = parsed + 1;
+  let targetMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  if (incomingTs) {
+    const incomingMs = Date.parse(incomingTs);
+    if (Number.isFinite(incomingMs) && incomingMs > targetMs) {
+      targetMs = incomingMs;
     }
   }
-  return new Date(maxMs).toISOString();
+  if (existingTs) {
+    const existingMs = Date.parse(existingTs);
+    if (Number.isFinite(existingMs) && existingMs >= targetMs) {
+      targetMs = existingMs + 1;
+    }
+  }
+  return new Date(targetMs).toISOString();
 }
 
 function getSnapshotRevision(
@@ -1047,6 +1053,30 @@ export function normalizeChatProposalsForReply(
     }
   }
 
+  // Also include historical & dismissed cycle proposalIds from profile_snapshot
+  const profileSnap = db.getSnapshot('profile_snapshot', 'current');
+  if (profileSnap && !profileSnap.deleted && profileSnap.payload) {
+    const rawHistory = profileSnap.payload.cycleHistory;
+    if (Array.isArray(rawHistory)) {
+      for (const entry of rawHistory) {
+        if (entry && typeof entry === 'object') {
+          const pid = (entry as Record<string, unknown>).proposalId;
+          if (typeof pid === 'string' && pid.trim()) {
+            usedProposalIds.add(pid.trim());
+          }
+        }
+      }
+    }
+    const rawDismissed = profileSnap.payload.dismissedCycleProposalIds;
+    if (Array.isArray(rawDismissed)) {
+      for (const pid of rawDismissed) {
+        if (typeof pid === 'string' && pid.trim()) {
+          usedProposalIds.add(pid.trim());
+        }
+      }
+    }
+  }
+
   return proposals.map((proposal): ChatProposal => {
     const uniqueProposalId = deduplicateProposalId(
       proposal.proposalId,
@@ -1064,13 +1094,11 @@ export function normalizeChatProposalsForReply(
           plan: {
             ...proposal.plan,
             revision: Math.max(proposal.plan.revision, existingRev + 1),
-            generatedAt: existingTs
-              ? nextMonotonicIsoTimestampHub(
-                  finishedAt,
-                  existingTs,
-                  proposal.plan.generatedAt,
-                )
-              : proposal.plan.generatedAt,
+            generatedAt: nextMonotonicIsoTimestampHub(
+              finishedAt,
+              existingTs,
+              proposal.plan.generatedAt,
+            ),
           },
         };
       }
@@ -1087,13 +1115,11 @@ export function normalizeChatProposalsForReply(
           timeline: {
             ...proposal.timeline,
             revision: Math.max(proposal.timeline.revision, existingRev + 1),
-            updatedAt: existingTs
-              ? nextMonotonicIsoTimestampHub(
-                  finishedAt,
-                  existingTs,
-                  proposal.timeline.updatedAt,
-                )
-              : proposal.timeline.updatedAt,
+            updatedAt: nextMonotonicIsoTimestampHub(
+              finishedAt,
+              existingTs,
+              proposal.timeline.updatedAt,
+            ),
           },
         };
       }
@@ -1105,13 +1131,11 @@ export function normalizeChatProposalsForReply(
           proposalId: uniqueProposalId,
           profile: {
             ...proposal.profile,
-            updatedAt: existingTs
-              ? nextMonotonicIsoTimestampHub(
-                  finishedAt,
-                  existingTs,
-                  proposal.profile.updatedAt,
-                )
-              : proposal.profile.updatedAt,
+            updatedAt: nextMonotonicIsoTimestampHub(
+              finishedAt,
+              existingTs,
+              proposal.profile.updatedAt,
+            ),
           },
         };
       }
@@ -1152,13 +1176,11 @@ export function normalizeChatProposalsForReply(
           schema: {
             ...proposal.schema,
             version: Math.max(proposal.schema.version, existingVer + 1),
-            updatedAt: existingTs
-              ? nextMonotonicIsoTimestampHub(
-                  finishedAt,
-                  existingTs,
-                  proposal.schema.updatedAt,
-                )
-              : proposal.schema.updatedAt,
+            updatedAt: nextMonotonicIsoTimestampHub(
+              finishedAt,
+              existingTs,
+              proposal.schema.updatedAt,
+            ),
           },
         };
       }
@@ -1172,13 +1194,11 @@ export function normalizeChatProposalsForReply(
           surface: {
             ...proposal.surface,
             revision: Math.max(proposal.surface.revision, existingRev + 1),
-            updatedAt: existingTs
-              ? nextMonotonicIsoTimestampHub(
-                  finishedAt,
-                  existingTs,
-                  proposal.surface.updatedAt,
-                )
-              : proposal.surface.updatedAt,
+            updatedAt: nextMonotonicIsoTimestampHub(
+              finishedAt,
+              existingTs,
+              proposal.surface.updatedAt,
+            ),
           },
         };
       }

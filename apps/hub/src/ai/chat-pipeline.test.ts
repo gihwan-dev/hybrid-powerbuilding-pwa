@@ -1629,6 +1629,118 @@ process.stdout.write(JSON.stringify({
       );
     }
 
+    // H3: also normalizes stale timestamps even without an existing snapshot and deduplicates cycleHistory proposalIds
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_profile_cycle_hist',
+        entityType: 'profile_snapshot',
+        entityKey: 'current',
+        payload: {
+          cycleHistory: [
+            {
+              id: 'cyc_old_1',
+              phase: 'cut_retention',
+              startDateISO: '2026-11-01',
+              endDateISO: '2026-12-01',
+              plannedWeeks: 4,
+              completedWeeks: 4,
+              startedBy: 'ai_proposal',
+              proposalId: 'cycle_prop_reused',
+              reason: '이전 사이클',
+            },
+          ],
+        },
+        clientUpdatedAt: '2026-12-29T07:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-29T07:00:00.000Z',
+    );
+
+    const userMsg2: ChatMessage = {
+      messageId: 'msg_user_norm_2',
+      role: 'user',
+      text: '새 식단 목표와 다음 사이클 방향 제안해줘',
+      createdAt: '2026-12-29T08:10:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg2);
+
+    const chatPipeline2 = new AiChatPipeline({
+      db,
+      now: () => new Date('2026-12-29T08:11:00.000Z'),
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          replyText: '새 식단 목표와 사이클 방향을 준비했어요.',
+          proposals: [
+            {
+              kind: 'diet_profile',
+              proposalId: 'prop_diet_fresh_1',
+              summary: '신규 식단 목표',
+              profile: {
+                goalSummary: '유지 및 근비대',
+                dailyCalories: 2350,
+                carbsG: 260,
+                proteinG: 165,
+                fatG: 65,
+                preferredFoods: ['현미밥'],
+                avoidedFoods: [],
+                mealTimes: ['08:00', '12:30', '19:30'],
+                updatedAt: '2025-01-01T00:00:00.000Z', // Stale LLM timestamp with NO existing diet_profile snapshot
+              },
+            },
+            {
+              kind: 'cycle_direction',
+              proposalId: 'prop_cycle_card_1',
+              summary: '근비대 사이클 제안',
+              proposal: {
+                proposalId: 'cycle_prop_reused', // Collides with profile_snapshot.cycleHistory!
+                createdAt: '2026-12-29T08:11:00.000Z',
+                recommendedPhase: 'hypertrophy',
+                plannedWeeks: 5,
+                title: '근비대 5주 블록',
+                rationaleMetrics: ['회복 양호'],
+                weeklyAdjustments: {
+                  repRange: '8~12회',
+                  rirTarget: 'RIR 2',
+                  volumeBand: '주 12~16세트',
+                  hiitPerWeek: '주 1회',
+                  dietAlignment: '2350 kcal 유지',
+                },
+                alternatives: [],
+                expiresAt: '2027-01-05',
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 10,
+      }),
+    });
+
+    const result2 = await chatPipeline2.replyToUserMessage(userMsg2.messageId, {
+      dateISO: '2026-12-29',
+    });
+    expect(result2.ok).toBe(true);
+    const dietProp = result2.assistantMessage?.proposals?.[0];
+    const cycleProp = result2.assistantMessage?.proposals?.[1];
+    expect(dietProp?.kind).toBe('diet_profile');
+    if (dietProp?.kind === 'diet_profile') {
+      expect(Date.parse(dietProp.profile.updatedAt)).toBeGreaterThanOrEqual(
+        Date.parse('2026-12-29T08:11:00.000Z'),
+      );
+    }
+    expect(cycleProp?.kind).toBe('cycle_direction');
+    if (cycleProp?.kind === 'cycle_direction') {
+      expect(cycleProp.proposal.proposalId).not.toBe('cycle_prop_reused');
+      expect(
+        cycleProp.proposal.proposalId.startsWith('cycle_prop_reused_'),
+      ).toBe(true);
+    }
+
     db.close();
   });
 });

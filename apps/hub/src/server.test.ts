@@ -1088,6 +1088,134 @@ process.stdout.write(JSON.stringify({
         dailyMealTimelines: Record<string, unknown>;
       };
       expect(v3AfterDelBody.dailyMealTimelines['2026-12-29']).toBeUndefined();
+
+      // 5. H1 LWW guard: stale upsert after newer delete is ignored and does not resurrect or append sync_events
+      const countBeforeStale = db.countAllSyncEvents();
+      const staleUpsertRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: '2026-12-29',
+          payload: mealPayload, // updatedAt 09:00 < deletedAt 09:05
+        }),
+      });
+      expect(staleUpsertRes.status).toBe(200);
+      const staleUpsertBody = (await staleUpsertRes.json()) as {
+        ok: boolean;
+        ignored: boolean;
+        reason?: string;
+      };
+      expect(staleUpsertBody.ignored).toBe(true);
+      expect(staleUpsertBody.reason).toBe('stale_write');
+      expect(db.countAllSyncEvents()).toBe(countBeforeStale);
+
+      const v3AfterStaleRes = await fetch(`${addr.url}/api/v3/state`);
+      const v3AfterStaleBody = (await v3AfterStaleRes.json()) as {
+        dailyMealTimelines: Record<string, unknown>;
+      };
+      expect(v3AfterStaleBody.dailyMealTimelines['2026-12-29']).toBeUndefined();
+
+      // Same-timestamp lower revision upsert is also ignored by LWW guard
+      const newerMealPayload = {
+        ...mealPayload,
+        revision: 6,
+        updatedAt: '2026-12-29T09:10:00.000Z',
+      };
+      const upNewerRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: '2026-12-29',
+          payload: newerMealPayload,
+        }),
+      });
+      expect(upNewerRes.status).toBe(200);
+
+      const lowerRevSameTsRes = await fetch(
+        `${addr.url}/api/v3/entities/upsert`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            entityType: 'daily_meal_timeline',
+            entityKey: '2026-12-29',
+            payload: {
+              ...newerMealPayload,
+              revision: 5,
+            },
+          }),
+        },
+      );
+      expect(lowerRevSameTsRes.status).toBe(200);
+      expect(((await lowerRevSameTsRes.json()) as { ignored: boolean }).ignored).toBe(
+        true,
+      );
+
+      // Stale delete with older deletedAt is also ignored
+      const staleDeleteRes = await fetch(`${addr.url}/api/v3/entities/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: '2026-12-29',
+          deletedAt: '2026-12-29T09:05:00.000Z',
+        }),
+      });
+      expect(staleDeleteRes.status).toBe(200);
+      expect(((await staleDeleteRes.json()) as { ignored: boolean }).ignored).toBe(
+        true,
+      );
+
+      // 6. M2 validation: dynamic_record key mismatch & /delete key format + secret guard
+      const badDynRecRes = await fetch(`${addr.url}/api/v3/entities/upsert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'dynamic_record',
+          entityKey: 'wrong_key',
+          payload: {
+            recordId: 'rec_123',
+            schemaId: 'wrist_checkin',
+            schemaVersion: 1,
+            dateISO: '2026-12-29',
+            recordedAt: '2026-12-29T09:10:00.000Z',
+            values: { wristPain: 2 },
+          },
+        }),
+      });
+      expect(badDynRecRes.status).toBe(400);
+
+      const badDelKeyRes = await fetch(`${addr.url}/api/v3/entities/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'daily_meal_timeline',
+          entityKey: 'not-a-date',
+        }),
+      });
+      expect(badDelKeyRes.status).toBe(400);
+
+      const badSurfaceDelRes = await fetch(`${addr.url}/api/v3/entities/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'a2ui_surface',
+          entityKey: 'unknown_surface',
+        }),
+      });
+      expect(badSurfaceDelRes.status).toBe(400);
+
+      const secretDelRes = await fetch(`${addr.url}/api/v3/entities/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entityType: 'dynamic_record',
+          entityKey: 'sk' + '-1234567890abcdefghij123456',
+        }),
+      });
+      expect(secretDelRes.status).toBe(400);
     } finally {
       await server.close();
       await aiQueue.stopAndWait();

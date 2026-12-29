@@ -76,11 +76,201 @@ const locallyDeletedMemoryTimestamps = new Map<string, string>();
  */
 const locallyDeletedV3EntityTimestamps = new Map<string, string>();
 
+const PENDING_LOCAL_HUB_V3_OPS_STORAGE_KEY =
+  'liftlog-hub-local-pending-v3-ops-v1';
+
+interface PendingLocalHubV3Op {
+  opId: string;
+  kind: 'upsert' | 'delete';
+  entityType: LocalHubWritableV3EntityType;
+  entityKey: string;
+  payload?: Record<string, unknown>;
+  timestamp: string;
+}
+
+let pendingLocalHubV3OpsLoaded = false;
+const pendingLocalHubV3Ops = new Map<string, PendingLocalHubV3Op>();
+const inFlightLocalHubV3Flushes = new Map<string, Promise<void>>();
+let localHubV3OpCounter = 0;
+
+function createLocalHubV3OpId(): string {
+  localHubV3OpCounter += 1;
+  return `hub_v3_op_${Date.now()}_${localHubV3OpCounter}`;
+}
+
 function makeLocalV3EntityKey(
   entityType: LocalHubWritableV3EntityType,
   entityKey: string,
 ): string {
   return `${entityType}:${entityKey}`;
+}
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function ensurePendingLocalHubV3OpsLoaded(): void {
+  if (pendingLocalHubV3OpsLoaded) return;
+  pendingLocalHubV3OpsLoaded = true;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    const raw = storage.getItem(PENDING_LOCAL_HUB_V3_OPS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    for (const [compositeKey, value] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const rec = value as Record<string, unknown>;
+      if (
+        typeof rec.opId === 'string' &&
+        (rec.kind === 'upsert' || rec.kind === 'delete') &&
+        typeof rec.entityType === 'string' &&
+        typeof rec.entityKey === 'string' &&
+        typeof rec.timestamp === 'string'
+      ) {
+        pendingLocalHubV3Ops.set(compositeKey, {
+          opId: rec.opId,
+          kind: rec.kind,
+          entityType: rec.entityType as LocalHubWritableV3EntityType,
+          entityKey: rec.entityKey,
+          ...(rec.kind === 'upsert' &&
+          rec.payload &&
+          typeof rec.payload === 'object' &&
+          !Array.isArray(rec.payload)
+            ? { payload: rec.payload as Record<string, unknown> }
+            : {}),
+          timestamp: rec.timestamp,
+        });
+      }
+    }
+  } catch {
+    // Ignore corrupted storage entries
+  }
+}
+
+function savePendingLocalHubV3OpsToStorage(): void {
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    if (pendingLocalHubV3Ops.size === 0) {
+      storage.removeItem(PENDING_LOCAL_HUB_V3_OPS_STORAGE_KEY);
+      return;
+    }
+    const serialized: Record<string, PendingLocalHubV3Op> = {};
+    for (const [key, op] of pendingLocalHubV3Ops.entries()) {
+      serialized[key] = op;
+    }
+    storage.setItem(
+      PENDING_LOCAL_HUB_V3_OPS_STORAGE_KEY,
+      JSON.stringify(serialized),
+    );
+  } catch {
+    // Ignore quota/private browsing errors
+  }
+}
+
+function setPendingLocalHubV3Op(
+  compositeKey: string,
+  op: PendingLocalHubV3Op,
+): void {
+  ensurePendingLocalHubV3OpsLoaded();
+  pendingLocalHubV3Ops.set(compositeKey, op);
+  savePendingLocalHubV3OpsToStorage();
+}
+
+function clearPendingLocalHubV3OpIfMatching(
+  compositeKey: string,
+  opId: string,
+): void {
+  const current = pendingLocalHubV3Ops.get(compositeKey);
+  if (current && current.opId === opId) {
+    pendingLocalHubV3Ops.delete(compositeKey);
+    savePendingLocalHubV3OpsToStorage();
+  }
+}
+
+function scheduleSerializedLocalHubV3Flush(
+  baseUrl: string,
+  compositeKey: string,
+): Promise<void> {
+  const existing = inFlightLocalHubV3Flushes.get(compositeKey);
+  if (existing) {
+    return existing;
+  }
+
+  const run = (async () => {
+    while (true) {
+      ensurePendingLocalHubV3OpsLoaded();
+      const op = pendingLocalHubV3Ops.get(compositeKey);
+      if (!op) break;
+
+      try {
+        if (op.kind === 'upsert' && op.payload) {
+          await hubLocalClient.upsertV3Entity(baseUrl, {
+            entityType: op.entityType,
+            entityKey: op.entityKey,
+            payload: op.payload,
+            clientUpdatedAt: op.timestamp,
+          });
+        } else if (op.kind === 'delete') {
+          await hubLocalClient.deleteV3Entity(baseUrl, {
+            entityType: op.entityType,
+            entityKey: op.entityKey,
+            deletedAt: op.timestamp,
+          });
+        }
+        const latest = pendingLocalHubV3Ops.get(compositeKey);
+        if (!latest || latest.opId === op.opId) {
+          clearPendingLocalHubV3OpIfMatching(compositeKey, op.opId);
+          break;
+        }
+        // A newer coalesced op arrived while in flight; continue flushing sequentially
+      } catch {
+        // Retain pending op in memory + localStorage for retry on next syncLocalHubChatAndV3State
+        break;
+      }
+    }
+  })();
+
+  const tracked = run.finally(() => {
+    if (inFlightLocalHubV3Flushes.get(compositeKey) === tracked) {
+      inFlightLocalHubV3Flushes.delete(compositeKey);
+    }
+  });
+  inFlightLocalHubV3Flushes.set(compositeKey, tracked);
+  return tracked;
+}
+
+export async function flushPendingLocalHubV3Ops(
+  baseUrl: string,
+): Promise<void> {
+  ensurePendingLocalHubV3OpsLoaded();
+  const keys = new Set<string>([
+    ...pendingLocalHubV3Ops.keys(),
+    ...inFlightLocalHubV3Flushes.keys(),
+  ]);
+  if (keys.size === 0) return;
+  await Promise.all(
+    Array.from(keys).map(async (compositeKey) => {
+      const existing = inFlightLocalHubV3Flushes.get(compositeKey);
+      if (existing) {
+        await existing;
+      }
+      if (pendingLocalHubV3Ops.has(compositeKey)) {
+        await scheduleSerializedLocalHubV3Flush(baseUrl, compositeKey);
+      }
+    }),
+  );
 }
 
 export function persistV3EntityToLocalHub(
@@ -91,19 +281,33 @@ export function persistV3EntityToLocalHub(
 ): void {
   const trimmedKey = entityKey.trim();
   if (!trimmedKey || !payload || typeof payload !== 'object') return;
-  locallyDeletedV3EntityTimestamps.delete(
-    makeLocalV3EntityKey(entityType, trimmedKey),
-  );
+  const compositeKey = makeLocalV3EntityKey(entityType, trimmedKey);
+  locallyDeletedV3EntityTimestamps.delete(compositeKey);
+
   const { detected, baseUrl } = useHubDetectionStore.getState();
   if (!detected || !baseUrl) return;
-  void hubLocalClient
-    .upsertV3Entity(baseUrl, {
-      entityType,
-      entityKey: trimmedKey,
-      payload: payload as Record<string, unknown>,
-      ...(clientUpdatedAt ? { clientUpdatedAt } : {}),
-    })
-    .catch(() => {});
+
+  const recordPayload = payload as Record<string, unknown>;
+  const resolvedTimestamp =
+    clientUpdatedAt ??
+    (typeof recordPayload.updatedAt === 'string'
+      ? recordPayload.updatedAt
+      : typeof recordPayload.generatedAt === 'string'
+        ? recordPayload.generatedAt
+        : typeof recordPayload.recordedAt === 'string'
+          ? recordPayload.recordedAt
+          : new Date().toISOString());
+
+  setPendingLocalHubV3Op(compositeKey, {
+    opId: createLocalHubV3OpId(),
+    kind: 'upsert',
+    entityType,
+    entityKey: trimmedKey,
+    payload: recordPayload,
+    timestamp: resolvedTimestamp,
+  });
+
+  void scheduleSerializedLocalHubV3Flush(baseUrl, compositeKey);
 }
 
 export function deleteV3EntityFromLocalHub(
@@ -113,38 +317,56 @@ export function deleteV3EntityFromLocalHub(
 ): void {
   const trimmedKey = entityKey.trim();
   if (!trimmedKey) return;
-  locallyDeletedV3EntityTimestamps.set(
-    makeLocalV3EntityKey(entityType, trimmedKey),
-    deletedAt,
-  );
+  const compositeKey = makeLocalV3EntityKey(entityType, trimmedKey);
+  locallyDeletedV3EntityTimestamps.set(compositeKey, deletedAt);
+
   const { detected, baseUrl } = useHubDetectionStore.getState();
   if (!detected || !baseUrl) return;
-  void hubLocalClient
-    .deleteV3Entity(baseUrl, {
-      entityType,
-      entityKey: trimmedKey,
-      deletedAt,
-    })
-    .catch(() => {});
+
+  setPendingLocalHubV3Op(compositeKey, {
+    opId: createLocalHubV3OpId(),
+    kind: 'delete',
+    entityType,
+    entityKey: trimmedKey,
+    timestamp: deletedAt,
+  });
+
+  void scheduleSerializedLocalHubV3Flush(baseUrl, compositeKey);
 }
 
 export function resetV3EntityDeletionCache(): void {
   locallyDeletedV3EntityTimestamps.clear();
+  pendingLocalHubV3Ops.clear();
+  inFlightLocalHubV3Flushes.clear();
+  pendingLocalHubV3OpsLoaded = false;
+  const storage = getSafeLocalStorage();
+  try {
+    storage?.removeItem(PENDING_LOCAL_HUB_V3_OPS_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
-function isBlockedByLocalV3EntityDeletion(
+function isBlockedByLocalV3EntityState(
   entityType: LocalHubWritableV3EntityType,
   entityKey: string,
   remoteUpdatedAt: string,
 ): boolean {
-  const localDelTs = locallyDeletedV3EntityTimestamps.get(
-    makeLocalV3EntityKey(entityType, entityKey),
-  );
+  ensurePendingLocalHubV3OpsLoaded();
+  const compositeKey = makeLocalV3EntityKey(entityType, entityKey);
+
+  // Protect unflushed pending local writes or deletions (including after page reload)
+  const pendingOp = pendingLocalHubV3Ops.get(compositeKey);
+  if (pendingOp) {
+    if (!isIsoTimestampStrictlyNewer(remoteUpdatedAt, pendingOp.timestamp)) {
+      return true;
+    }
+  }
+
+  const localDelTs = locallyDeletedV3EntityTimestamps.get(compositeKey);
   if (!localDelTs) return false;
   if (isIsoTimestampStrictlyNewer(remoteUpdatedAt, localDelTs)) {
-    locallyDeletedV3EntityTimestamps.delete(
-      makeLocalV3EntityKey(entityType, entityKey),
-    );
+    locallyDeletedV3EntityTimestamps.delete(compositeKey);
     return false;
   }
   return true;
@@ -683,6 +905,9 @@ export async function syncActiveAiRunFromHub(baseUrl: string): Promise<void> {
 export async function syncLocalHubChatAndV3State(
   baseUrl: string,
 ): Promise<void> {
+  // Flush any pending/failed local Hub v3 mutations before pulling server state
+  await flushPendingLocalHubV3Ops(baseUrl);
+
   const [chatRes, v3State] = await Promise.all([
     hubLocalClient.getChatMessages(baseUrl, 80),
     hubLocalClient.getV3State(baseUrl, 50),
@@ -695,7 +920,7 @@ export async function syncLocalHubChatAndV3State(
   }
   for (const plan of Object.values(v3State.dailyWorkoutPlans)) {
     if (
-      isBlockedByLocalV3EntityDeletion(
+      isBlockedByLocalV3EntityState(
         'daily_workout_plan',
         plan.dateISO,
         plan.generatedAt,
@@ -717,7 +942,7 @@ export async function syncLocalHubChatAndV3State(
   }
   for (const timeline of Object.values(v3State.dailyMealTimelines)) {
     if (
-      isBlockedByLocalV3EntityDeletion(
+      isBlockedByLocalV3EntityState(
         'daily_meal_timeline',
         timeline.dateISO,
         timeline.updatedAt,
@@ -740,7 +965,7 @@ export async function syncLocalHubChatAndV3State(
   }
   if (v3State.dietProfile) {
     if (
-      !isBlockedByLocalV3EntityDeletion(
+      !isBlockedByLocalV3EntityState(
         'diet_profile',
         'current',
         v3State.dietProfile.updatedAt,
@@ -760,7 +985,7 @@ export async function syncLocalHubChatAndV3State(
   }
   for (const schema of Object.values(v3State.dynamicFormSchemas)) {
     if (
-      isBlockedByLocalV3EntityDeletion(
+      isBlockedByLocalV3EntityState(
         'dynamic_form_schema',
         schema.schemaId,
         schema.updatedAt,
@@ -783,7 +1008,7 @@ export async function syncLocalHubChatAndV3State(
   }
   for (const surface of Object.values(v3State.a2uiSurfaces)) {
     if (
-      isBlockedByLocalV3EntityDeletion(
+      isBlockedByLocalV3EntityState(
         'a2ui_surface',
         surface.surfaceId,
         surface.updatedAt,
@@ -1050,47 +1275,92 @@ function startHubGeneratePollingForScope(params: {
         if (generation !== activeGeneratePollGenerations[params.scope]) return;
         const store = useWorkoutStore.getState();
 
-        if (params.scope === 'workout') {
-          const nextWorkout = v3State.dailyWorkoutPlans[params.dateISO];
-          const ready =
-            nextWorkout !== undefined &&
-            (nextWorkout.revision > params.prevRev ||
-              (params.prevTimestamp !== undefined &&
-                nextWorkout.generatedAt > params.prevTimestamp));
-          if (nextWorkout && ready) {
-            store.upsertDailyWorkoutPlan(nextWorkout);
-            stopHubGeneratePolling('workout');
-            useAiGenerationStore.getState().finishTask('workout');
-            toast.success('오늘의 맞춤 운동이 준비됐어요');
-            return;
-          }
-        } else {
-          const nextMeal = v3State.dailyMealTimelines[params.dateISO];
-          const ready =
-            nextMeal !== undefined &&
-            (nextMeal.revision > params.prevRev ||
-              (params.prevTimestamp !== undefined &&
-                nextMeal.updatedAt > params.prevTimestamp));
-          if (nextMeal && ready) {
-            store.upsertDailyMealTimeline(nextMeal);
-            stopHubGeneratePolling('meal');
-            useAiGenerationStore.getState().finishTask('meal');
-            toast.success('오늘의 식단 시간표가 준비됐어요');
-            return;
+        if (status) {
+          useHubDetectionStore.getState().setCachedStatus(status);
+        }
+
+        const activeMatches =
+          status !== null &&
+          status.activeAiRun !== null &&
+          status.activeAiRun.status === 'running' &&
+          matchesTodayPlanTrigger(
+            status.activeAiRun.trigger,
+            params.scope,
+            params.dateISO,
+          );
+
+        // Do not misinterpret a manual local edit (e.g. tapping '먹었어요') synced to Hub
+        // as AI completion while the Hub's today_plans AI run is still actively running.
+        if (!activeMatches) {
+          if (params.scope === 'workout') {
+            const nextWorkout = v3State.dailyWorkoutPlans[params.dateISO];
+            const ready =
+              nextWorkout !== undefined &&
+              (nextWorkout.revision > params.prevRev ||
+                (params.prevTimestamp !== undefined &&
+                  isIsoTimestampStrictlyNewer(
+                    nextWorkout.generatedAt,
+                    params.prevTimestamp,
+                  )));
+            if (nextWorkout && ready) {
+              const localWorkout = store.dailyWorkoutPlans[params.dateISO];
+              if (
+                !isBlockedByLocalV3EntityState(
+                  'daily_workout_plan',
+                  nextWorkout.dateISO,
+                  nextWorkout.generatedAt,
+                ) &&
+                isNewerRevision(
+                  nextWorkout.revision,
+                  nextWorkout.generatedAt,
+                  localWorkout?.revision,
+                  localWorkout?.generatedAt,
+                )
+              ) {
+                store.upsertDailyWorkoutPlan(nextWorkout);
+              }
+              stopHubGeneratePolling('workout');
+              useAiGenerationStore.getState().finishTask('workout');
+              toast.success('오늘의 맞춤 운동이 준비됐어요');
+              return;
+            }
+          } else {
+            const nextMeal = v3State.dailyMealTimelines[params.dateISO];
+            const ready =
+              nextMeal !== undefined &&
+              (nextMeal.revision > params.prevRev ||
+                (params.prevTimestamp !== undefined &&
+                  isIsoTimestampStrictlyNewer(
+                    nextMeal.updatedAt,
+                    params.prevTimestamp,
+                  )));
+            if (nextMeal && ready) {
+              const localMeal = store.dailyMealTimelines[params.dateISO];
+              if (
+                !isBlockedByLocalV3EntityState(
+                  'daily_meal_timeline',
+                  nextMeal.dateISO,
+                  nextMeal.updatedAt,
+                ) &&
+                isNewerRevision(
+                  nextMeal.revision,
+                  nextMeal.updatedAt,
+                  localMeal?.revision,
+                  localMeal?.updatedAt,
+                )
+              ) {
+                store.upsertDailyMealTimeline(nextMeal);
+              }
+              stopHubGeneratePolling('meal');
+              useAiGenerationStore.getState().finishTask('meal');
+              toast.success('오늘의 식단 시간표가 준비됐어요');
+              return;
+            }
           }
         }
 
         // Detect early Hub failure only for a NEW run (never a stale previous failed run)
         if (status) {
-          useHubDetectionStore.getState().setCachedStatus(status);
-          const activeMatches =
-            status.activeAiRun !== null &&
-            status.activeAiRun.status === 'running' &&
-            matchesTodayPlanTrigger(
-              status.activeAiRun.trigger,
-              params.scope,
-              params.dateISO,
-            );
           const failedRun =
             !activeMatches &&
             status.lastAiRun !== null &&

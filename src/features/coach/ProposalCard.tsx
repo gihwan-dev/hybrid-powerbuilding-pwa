@@ -376,7 +376,6 @@ export function ProposalCard({
         const prevSchema =
           stateBefore.dynamicFormSchemas[proposal.schema.schemaId];
         const targetSurfaceId = proposal.schema.targetSurfaceId;
-        const prevSurface = stateBefore.a2uiSurfaces[targetSurfaceId];
 
         const preparedSchema = prepareDynamicFormSchemaForApply(
           prevSchema,
@@ -391,15 +390,20 @@ export function ProposalCard({
         const companionSurfaceProposal = siblingProposals.find(
           (item): item is Extract<ChatProposal, { kind: 'a2ui_surface' }> =>
             item.kind === 'a2ui_surface' &&
-            item.surface.schemaId === proposal.schema.schemaId,
+            item.surface.schemaId === proposal.schema.schemaId &&
+            item.surface.surfaceId === proposal.schema.targetSurfaceId,
         );
+        const effectiveSurfaceId: A2UISurfaceId =
+          companionSurfaceProposal?.surface.surfaceId ?? targetSurfaceId;
+        const effectivePrevSurface = stateBefore.a2uiSurfaces[effectiveSurfaceId];
         const rawSurfaceToApply = companionSurfaceProposal
           ? companionSurfaceProposal.surface
-          : !prevSurface || prevSurface.schemaId !== savedSchema.schemaId
+          : !effectivePrevSurface ||
+              effectivePrevSurface.schemaId !== savedSchema.schemaId
             ? buildDefaultSurfaceForSchema(savedSchema)
             : null;
         const surfaceToApply = rawSurfaceToApply
-          ? prepareA2uiSurfaceForApply(prevSurface, rawSurfaceToApply)
+          ? prepareA2uiSurfaceForApply(effectivePrevSurface, rawSurfaceToApply)
           : null;
 
         let savedSurface: A2UISurface | null = null;
@@ -416,6 +420,9 @@ export function ProposalCard({
             return;
           }
         }
+
+        const resolvedSurfaceId: A2UISurfaceId =
+          savedSurface?.surfaceId ?? effectiveSurfaceId;
 
         recordAppliedProposal({
           proposalId: proposal.proposalId,
@@ -458,8 +465,8 @@ export function ProposalCard({
         triggerHapticSuccess();
         toast.success(
           savedSurface
-            ? `${SURFACE_LABELS[targetSurfaceId]}에 항목을 추가했어요`
-            : `${SURFACE_LABELS[targetSurfaceId]} 폼 정의를 업데이트했어요 (기존 화면 구성 유지)`,
+            ? `${SURFACE_LABELS[resolvedSurfaceId]}에 항목을 추가했어요`
+            : `${SURFACE_LABELS[resolvedSurfaceId]} 폼 정의를 업데이트했어요 (기존 화면 구성 유지)`,
           {
             action: {
               label: '되돌리기',
@@ -467,7 +474,7 @@ export function ProposalCard({
                 const nowState = useWorkoutStore.getState();
                 const currentSchema =
                   nowState.dynamicFormSchemas[savedSchema.schemaId];
-                const currentSurface = nowState.a2uiSurfaces[targetSurfaceId];
+                const currentSurface = nowState.a2uiSurfaces[resolvedSurfaceId];
                 const schemaChanged =
                   !currentSchema ||
                   currentSchema.version !== savedSchema.version ||
@@ -509,13 +516,13 @@ export function ProposalCard({
                 }
 
                 if (savedSurface && currentSurface) {
-                  if (prevSurface) {
+                  if (effectivePrevSurface) {
                     const restoredSurface = upsertA2uiSurface({
-                      ...prevSurface,
+                      ...effectivePrevSurface,
                       revision: currentSurface.revision + 1,
                       updatedAt: nextMonotonicIsoTimestamp(
                         currentSurface.updatedAt,
-                        prevSurface.updatedAt,
+                        effectivePrevSurface.updatedAt,
                       ),
                     });
                     if (restoredSurface) {
@@ -527,10 +534,10 @@ export function ProposalCard({
                       );
                     }
                   } else {
-                    removeA2uiSurface(targetSurfaceId);
+                    removeA2uiSurface(resolvedSurfaceId);
                     deleteV3EntityFromLocalHub(
                       'a2ui_surface',
-                      targetSurfaceId,
+                      resolvedSurfaceId,
                       nextMonotonicIsoTimestamp(currentSurface.updatedAt),
                     );
                   }

@@ -1310,7 +1310,10 @@ export interface WorkoutStoreActions {
     updater: (state: PersistedAppState) => Partial<PersistedAppState> | null,
   ) => void;
   upsertA2uiSurface: (surface: A2UISurface) => A2UISurface | null;
-  revertA2uiSurface: (surfaceId: A2UISurfaceId) => A2UISurface | null;
+  revertA2uiSurface: (
+    surfaceId: A2UISurfaceId,
+    options?: { bumpRevision?: boolean },
+  ) => A2UISurface | null;
   removeA2uiSurface: (surfaceId: A2UISurfaceId) => void;
   toggleHideA2uiSurface: (surfaceId: A2UISurfaceId, hidden?: boolean) => void;
   upsertDynamicFormSchema: (
@@ -3046,7 +3049,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         return cloneDeep(storedSurface);
       },
 
-      revertA2uiSurface: (surfaceId) => {
+      revertA2uiSurface: (surfaceId, options) => {
         const parsedId = A2UISurfaceIdSchema.safeParse(surfaceId);
         if (!parsedId.success) return null;
         let restored: A2UISurface | null = null;
@@ -3054,7 +3057,24 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           const history = state.a2uiSurfaceHistory[parsedId.data] ?? [];
           const [previous, ...remaining] = history;
           if (!previous) return null;
+          const current = state.a2uiSurfaces[parsedId.data];
           const clonedPrevious = cloneDeep(previous);
+          if (options?.bumpRevision) {
+            const currentRev = current?.revision ?? 0;
+            clonedPrevious.revision = Math.max(
+              clonedPrevious.revision,
+              currentRev + 1,
+            );
+            let nextMs = Date.now();
+            for (const ts of [current?.updatedAt, clonedPrevious.updatedAt]) {
+              if (!ts) continue;
+              const parsedMs = Date.parse(ts);
+              if (Number.isFinite(parsedMs) && parsedMs >= nextMs) {
+                nextMs = parsedMs + 1;
+              }
+            }
+            clonedPrevious.updatedAt = new Date(nextMs).toISOString();
+          }
           restored = clonedPrevious;
           return {
             a2uiSurfaces: {

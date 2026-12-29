@@ -171,6 +171,8 @@ export interface HubV3EntityUpsertRequest {
 
 export interface HubV3EntityUpsertResponse {
   ok: boolean;
+  ignored?: boolean;
+  reason?: string;
   entityType: LocalHubWritableV3EntityType;
   entityKey: string;
   updatedAt: string;
@@ -184,6 +186,8 @@ export interface HubV3EntityDeleteRequest {
 
 export interface HubV3EntityDeleteResponse {
   ok: boolean;
+  ignored?: boolean;
+  reason?: string;
   entityType: LocalHubWritableV3EntityType;
   entityKey: string;
   deletedAt: string;

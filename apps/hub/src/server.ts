@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
+  A2UISurfaceIdSchema,
   A2UISurfaceSchema,
   ActiveMesocycleSchema,
   ChatMessageSchema,
@@ -12,6 +13,7 @@ import {
   DeviceRevokeRequestSchema,
   DietProfileSchema,
   DynamicFormSchemaDefSchema,
+  DynamicFormSchemaIdSchema,
   DynamicRecordSchema,
   IsoDateSchema,
   IsoTimestampSchema,
@@ -136,6 +138,187 @@ const DeleteV3EntityBodySchema = z
   })
   .strict();
 
+const DYNAMIC_RECORD_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+function validateV3EntityKeyFormat(
+  entityType: LocalHubWritableV3EntityType,
+  entityKey: string,
+): { ok: true } | { ok: false; error: string } {
+  if (isForbiddenPrototypeKey(entityKey)) {
+    return { ok: false, error: `Forbidden entityKey "${entityKey}"` };
+  }
+  switch (entityType) {
+    case 'daily_workout_plan':
+    case 'daily_meal_timeline': {
+      if (!IsoDateSchema.safeParse(entityKey).success) {
+        return {
+          ok: false,
+          error: `${entityType} entityKey must be a valid YYYY-MM-DD date`,
+        };
+      }
+      return { ok: true };
+    }
+    case 'diet_profile':
+    case 'active_cycle': {
+      if (entityKey !== 'current') {
+        return {
+          ok: false,
+          error: `${entityType} entityKey must be "current"`,
+        };
+      }
+      return { ok: true };
+    }
+    case 'a2ui_surface': {
+      if (!A2UISurfaceIdSchema.safeParse(entityKey).success) {
+        return {
+          ok: false,
+          error: `Invalid a2ui_surface entityKey "${entityKey}"`,
+        };
+      }
+      return { ok: true };
+    }
+    case 'dynamic_form_schema': {
+      if (!DynamicFormSchemaIdSchema.safeParse(entityKey).success) {
+        return {
+          ok: false,
+          error: `Invalid dynamic_form_schema entityKey "${entityKey}"`,
+        };
+      }
+      return { ok: true };
+    }
+    case 'dynamic_record': {
+      if (entityKey.includes(':')) {
+        const parts = entityKey.split(':');
+        if (
+          parts.length === 2 &&
+          DynamicFormSchemaIdSchema.safeParse(parts[0]).success &&
+          IsoDateSchema.safeParse(parts[1]).success
+        ) {
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          error: `Invalid dynamic_record composite entityKey "${entityKey}"`,
+        };
+      }
+      if (!DYNAMIC_RECORD_ID_REGEX.test(entityKey)) {
+        return {
+          ok: false,
+          error: `Invalid dynamic_record entityKey "${entityKey}"`,
+        };
+      }
+      return { ok: true };
+    }
+  }
+}
+
+function extractRevisionFromPayload(
+  entityType: LocalHubWritableV3EntityType,
+  payload: Record<string, unknown> | null,
+): number | null {
+  if (!payload) return null;
+  if (
+    entityType === 'daily_workout_plan' ||
+    entityType === 'daily_meal_timeline' ||
+    entityType === 'a2ui_surface'
+  ) {
+    const rev = payload.revision;
+    return typeof rev === 'number' && Number.isFinite(rev) ? rev : null;
+  }
+  if (entityType === 'dynamic_form_schema') {
+    const ver = payload.version;
+    return typeof ver === 'number' && Number.isFinite(ver) ? ver : null;
+  }
+  return null;
+}
+
+function extractIntrinsicTimestampFromPayload(
+  entityType: LocalHubWritableV3EntityType,
+  payload: Record<string, unknown> | null,
+): string | undefined {
+  if (!payload) return undefined;
+  const field =
+    entityType === 'daily_workout_plan'
+      ? 'generatedAt'
+      : entityType === 'dynamic_record'
+        ? 'recordedAt'
+        : 'updatedAt';
+  const raw = payload[field];
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw : undefined;
+}
+
+function resolveSnapshotEffectiveTimestamp(
+  entityType: LocalHubWritableV3EntityType,
+  existing: {
+    deleted: boolean;
+    updatedAt: string;
+    payload: Record<string, unknown> | null;
+  },
+): string {
+  if (existing.deleted) return existing.updatedAt;
+  const intrinsic = extractIntrinsicTimestampFromPayload(
+    entityType,
+    existing.payload,
+  );
+  if (!intrinsic) return existing.updatedAt;
+  const intrinsicMs = Date.parse(intrinsic);
+  const rowMs = Date.parse(existing.updatedAt);
+  if (Number.isFinite(intrinsicMs) && Number.isFinite(rowMs)) {
+    return intrinsicMs >= rowMs ? intrinsic : existing.updatedAt;
+  }
+  return intrinsic > existing.updatedAt ? intrinsic : existing.updatedAt;
+}
+
+function isIncomingV3WriteStale(params: {
+  entityType: LocalHubWritableV3EntityType;
+  existing: {
+    deleted: boolean;
+    updatedAt: string;
+    payload: Record<string, unknown> | null;
+  } | null;
+  incomingTimestamp: string;
+  incomingRevision: number | null;
+  isDelete: boolean;
+}): { stale: boolean; existingTimestamp?: string } {
+  const { entityType, existing, incomingTimestamp, incomingRevision, isDelete } =
+    params;
+  if (!existing) return { stale: false };
+
+  const existingTimestamp = resolveSnapshotEffectiveTimestamp(
+    entityType,
+    existing,
+  );
+  const incomingMs = Date.parse(incomingTimestamp);
+  const existingMs = Date.parse(existingTimestamp);
+
+  if (Number.isFinite(incomingMs) && Number.isFinite(existingMs)) {
+    if (incomingMs < existingMs) {
+      return { stale: true, existingTimestamp };
+    }
+    if (incomingMs === existingMs) {
+      if (existing.deleted) {
+        // Equal-or-older write/delete cannot supersede an existing tombstone at the same timestamp
+        return { stale: true, existingTimestamp };
+      }
+      if (!isDelete && incomingRevision !== null) {
+        const existingRevision = extractRevisionFromPayload(
+          entityType,
+          existing.payload,
+        );
+        if (existingRevision !== null && incomingRevision < existingRevision) {
+          return { stale: true, existingTimestamp };
+        }
+      }
+    }
+    return { stale: false, existingTimestamp };
+  }
+
+  if (incomingTimestamp < existingTimestamp) {
+    return { stale: true, existingTimestamp };
+  }
+  return { stale: false, existingTimestamp };
+}
+
 function validateAndExtractV3Entity(
   entityType: LocalHubWritableV3EntityType,
   entityKey: string,
@@ -147,8 +330,14 @@ function validateAndExtractV3Entity(
       ok: true;
       data: Record<string, unknown>;
       clientUpdatedAt: string;
+      revision: number | null;
     }
   | { ok: false; error: string; details?: unknown } {
+  const keyFormatCheck = validateV3EntityKeyFormat(entityType, entityKey);
+  if (!keyFormatCheck.ok) {
+    return keyFormatCheck;
+  }
+
   switch (entityType) {
     case 'daily_workout_plan': {
       const parsed = DailyWorkoutPlanSchema.safeParse(payload);
@@ -169,6 +358,7 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.generatedAt,
+        revision: parsed.data.revision,
       };
     }
     case 'daily_meal_timeline': {
@@ -190,15 +380,10 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+        revision: parsed.data.revision,
       };
     }
     case 'diet_profile': {
-      if (entityKey !== 'current') {
-        return {
-          ok: false,
-          error: 'diet_profile entityKey must be "current"',
-        };
-      }
       const parsed = DietProfileSchema.safeParse(payload);
       if (!parsed.success) {
         return {
@@ -211,15 +396,10 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+        revision: null,
       };
     }
     case 'active_cycle': {
-      if (entityKey !== 'current') {
-        return {
-          ok: false,
-          error: 'active_cycle entityKey must be "current"',
-        };
-      }
       const parsed = ActiveMesocycleSchema.safeParse(payload);
       if (!parsed.success) {
         return {
@@ -232,6 +412,7 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? fallbackNowIso,
+        revision: null,
       };
     }
     case 'a2ui_surface': {
@@ -253,6 +434,7 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+        revision: parsed.data.revision,
       };
     }
     case 'dynamic_form_schema': {
@@ -274,6 +456,7 @@ function validateAndExtractV3Entity(
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.updatedAt,
+        revision: parsed.data.version,
       };
     }
     case 'dynamic_record': {
@@ -285,10 +468,19 @@ function validateAndExtractV3Entity(
           details: parsed.error.flatten(),
         };
       }
+      const expectedKey =
+        parsed.data.recordId ?? `${parsed.data.schemaId}:${parsed.data.dateISO}`;
+      if (entityKey !== expectedKey) {
+        return {
+          ok: false,
+          error: `entityKey "${entityKey}" must match dynamic_record key "${expectedKey}"`,
+        };
+      }
       return {
         ok: true,
         data: parsed.data as unknown as Record<string, unknown>,
         clientUpdatedAt: explicitClientUpdatedAt ?? parsed.data.recordedAt,
+        revision: null,
       };
     }
   }
@@ -1606,6 +1798,34 @@ export class HubHttpServer {
           );
           return;
         }
+        const existingSnap = this.db.getSnapshot(
+          parsed.data.entityType,
+          parsed.data.entityKey,
+        );
+        const lwwCheck = isIncomingV3WriteStale({
+          entityType: parsed.data.entityType,
+          existing: existingSnap,
+          incomingTimestamp: validatedEntity.clientUpdatedAt,
+          incomingRevision: validatedEntity.revision,
+          isDelete: false,
+        });
+        if (lwwCheck.stale) {
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              ignored: true,
+              reason: 'stale_write',
+              entityType: parsed.data.entityType,
+              entityKey: parsed.data.entityKey,
+              updatedAt:
+                lwwCheck.existingTimestamp ?? validatedEntity.clientUpdatedAt,
+            },
+            cors.headers,
+          );
+          return;
+        }
         this.db.recordLocalEvent(
           {
             eventId: `evt_local_v3_up_${crypto.randomUUID()}`,
@@ -1625,6 +1845,7 @@ export class HubHttpServer {
           200,
           {
             ok: true,
+            ignored: false,
             entityType: parsed.data.entityType,
             entityKey: parsed.data.entityKey,
             updatedAt: validatedEntity.clientUpdatedAt,
@@ -1653,6 +1874,34 @@ export class HubHttpServer {
           );
           return;
         }
+        if (
+          findPrototypePollutionPaths(bodyResult.data, 'v3_entity_delete')
+            .length > 0
+        ) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Forbidden prototype pollution key in v3 entity delete request',
+            cors.headers,
+          );
+          return;
+        }
+        try {
+          assertNoSecretKeysInPayload(bodyResult.data, 'v3_entity_delete');
+        } catch (error) {
+          if (error instanceof SecretPayloadError) {
+            sendError(
+              res,
+              400,
+              'secret_payload_blocked',
+              'Sensitive keys or token values are not allowed in v3 entity delete requests',
+              cors.headers,
+            );
+            return;
+          }
+          throw error;
+        }
         const parsed = DeleteV3EntityBodySchema.safeParse(bodyResult.data);
         if (!parsed.success) {
           sendError(
@@ -1665,7 +1914,48 @@ export class HubHttpServer {
           );
           return;
         }
+        const keyCheck = validateV3EntityKeyFormat(
+          parsed.data.entityType,
+          parsed.data.entityKey,
+        );
+        if (!keyCheck.ok) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            keyCheck.error,
+            cors.headers,
+          );
+          return;
+        }
         const nowIso = parsed.data.deletedAt ?? this.now().toISOString();
+        const existingSnap = this.db.getSnapshot(
+          parsed.data.entityType,
+          parsed.data.entityKey,
+        );
+        const lwwCheck = isIncomingV3WriteStale({
+          entityType: parsed.data.entityType,
+          existing: existingSnap,
+          incomingTimestamp: nowIso,
+          incomingRevision: null,
+          isDelete: true,
+        });
+        if (lwwCheck.stale) {
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              ignored: true,
+              reason: 'stale_write',
+              entityType: parsed.data.entityType,
+              entityKey: parsed.data.entityKey,
+              deletedAt: lwwCheck.existingTimestamp ?? nowIso,
+            },
+            cors.headers,
+          );
+          return;
+        }
         this.db.recordLocalEvent(
           {
             eventId: `evt_local_v3_del_${crypto.randomUUID()}`,
@@ -1686,6 +1976,7 @@ export class HubHttpServer {
           200,
           {
             ok: true,
+            ignored: false,
             entityType: parsed.data.entityType,
             entityKey: parsed.data.entityKey,
             deletedAt: nowIso,

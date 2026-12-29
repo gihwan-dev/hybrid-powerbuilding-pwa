@@ -1,12 +1,13 @@
 import '@testing-library/jest-dom/vitest';
-import type {
-  A2UISurface,
-  ChatProposal,
-  DailyMealTimeline,
-  DailyWorkoutPlan,
-  DietProfile,
-  DynamicFormSchemaDef,
-  SyncEventInput,
+import {
+  DailyMealTimelineSchema,
+  type A2UISurface,
+  type ChatProposal,
+  type DailyMealTimeline,
+  type DailyWorkoutPlan,
+  type DietProfile,
+  type DynamicFormSchemaDef,
+  type SyncEventInput,
 } from '@liftlog/sync-protocol';
 import {
   act,
@@ -26,13 +27,23 @@ import {
 import { createRelaySyncManager } from '../../../services/relay-sync-manager';
 import { saveRelaySyncConfig, saveRelaySyncMeta } from '../../../services/relay-sync-storage';
 import { useWorkoutStore } from '../../../store/workout-store';
+import { A2UISurfaceSlot } from '../../a2ui/A2UISurfaceSlot';
 import { DietView } from '../../diet/DietView';
 import { ProposalCard } from '../ProposalCard';
 import {
+  ensureHubActiveRunPolling,
+  flushPendingLocalHubV3Ops,
+  persistV3EntityToLocalHub,
+  deleteV3EntityFromLocalHub,
   resetV3EntityDeletionCache,
   stopAllHubPolling,
   syncLocalHubChatAndV3State,
 } from '../chat-service';
+import {
+  extractMealCategoryTag,
+  prepareMealTimelineForApply,
+  resolveProposalApplyStatus,
+} from '../proposal-apply';
 
 const TEST_DATE = '2026-12-29';
 
@@ -983,6 +994,580 @@ describe('ProposalCard apply, superseded detection, eaten-meal preservation, and
     const saved = useWorkoutStore.getState().dailyMealTimelines[todayISO]!;
     expect(saved.slots.find((s) => s.slotId === 'breakfast')?.status).toBe(
       'completed',
+    );
+  });
+
+  it('H1: serializes rapid local Hub writes per entity key, persists failed deletes across syncs, and flushes pending ops before pulling', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    const callLog: string[] = [];
+    let releaseFirstUpsert!: () => void;
+    let firstUpsertStarted = false;
+
+    const upsertSpy = vi
+      .spyOn(hubLocalClient, 'upsertV3Entity')
+      .mockImplementation(async (_baseUrl, req) => {
+        const rev = (req.payload as { revision?: number }).revision ?? 0;
+        callLog.push(`upsert:start:r${rev}`);
+        if (!firstUpsertStarted) {
+          firstUpsertStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseFirstUpsert = resolve;
+          });
+        }
+        callLog.push(`upsert:end:r${rev}`);
+        return {
+          ok: true,
+          ignored: false,
+          entityType: req.entityType,
+          entityKey: req.entityKey,
+          updatedAt: req.clientUpdatedAt ?? '2026-12-29T10:00:00.000Z',
+        };
+      });
+
+    let remainingDeleteFailures = 2;
+    const deleteSpy = vi
+      .spyOn(hubLocalClient, 'deleteV3Entity')
+      .mockImplementation(async (_baseUrl, req) => {
+        const shouldFail = remainingDeleteFailures > 0;
+        if (shouldFail) {
+          remainingDeleteFailures -= 1;
+        }
+        callLog.push(`delete:attempt:${shouldFail ? 'fail' : 'ok'}`);
+        if (shouldFail) {
+          throw new Error('temporary network outage');
+        }
+        return {
+          ok: true,
+          ignored: false,
+          entityType: req.entityType,
+          entityKey: req.entityKey,
+          deletedAt: req.deletedAt ?? '2026-12-29T10:01:00.000Z',
+        };
+      });
+
+    // Fire 3 rapid ops on the same entity: upsert r1 -> upsert r2 -> delete
+    persistV3EntityToLocalHub(
+      'daily_meal_timeline',
+      TEST_DATE,
+      buildMealTimeline({ revision: 1, updatedAt: '2026-12-29T10:00:00.000Z' }),
+      '2026-12-29T10:00:00.000Z',
+    );
+    persistV3EntityToLocalHub(
+      'daily_meal_timeline',
+      TEST_DATE,
+      buildMealTimeline({ revision: 2, updatedAt: '2026-12-29T10:00:05.000Z' }),
+      '2026-12-29T10:00:05.000Z',
+    );
+    deleteV3EntityFromLocalHub(
+      'daily_meal_timeline',
+      TEST_DATE,
+      '2026-12-29T10:00:10.000Z',
+    );
+
+    // Only the first upsert is in flight; later ops are coalesced to the latest delete
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledTimes(0);
+
+    releaseFirstUpsert();
+    await flushPendingLocalHubV3Ops('http://127.0.0.1:4318');
+
+    // First upsert finished, intermediate r2 was coalesced, then delete failed & stayed persisted in localStorage
+    expect(callLog).toEqual([
+      'upsert:start:r1',
+      'upsert:end:r1',
+      'delete:attempt:fail',
+      'delete:attempt:fail',
+    ]);
+    expect(localStorage.getItem('liftlog-hub-local-pending-v3-ops-v1')).toContain(
+      'daily_meal_timeline',
+    );
+
+    // Next syncLocalHubChatAndV3State flushes the persisted delete BEFORE pulling,
+    // and even if server returns the stale timeline, it is NOT resurrected
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {
+        [TEST_DATE]: buildMealTimeline({
+          revision: 1,
+          updatedAt: '2026-12-29T10:00:00.000Z',
+        }),
+      },
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 5,
+    });
+
+    await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+
+    expect(deleteSpy).toHaveBeenCalledTimes(3);
+    expect(
+      useWorkoutStore.getState().dailyMealTimelines[TEST_DATE],
+    ).toBeUndefined();
+    expect(localStorage.getItem('liftlog-hub-local-pending-v3-ops-v1')).toBeNull();
+  });
+
+  it('H2 & L1: avoids cross-category slot mis-matching, preserves omitted manual skipped slots, and enforces the 12-slot cap', () => {
+    // Word-boundary & category separation checks
+    expect(extractMealCategoryTag('오후 간식')).toBe('snack');
+    expect(extractMealCategoryTag('운동 전 식사')).toBe('pre_workout');
+    expect(extractMealCategoryTag('Express Protein Bowl')).toBeNull();
+
+    // Existing has completed pre_workout (17:00), completed post_workout (20:00), and manually skipped morning snack (10:30)
+    const existing = buildMealTimeline({
+      revision: 3,
+      updatedAt: '2026-12-29T20:05:00.000Z',
+      slots: [
+        {
+          slotId: 'morning_snack',
+          timeHHMM: '10:30',
+          label: '오전 간식',
+          status: 'skipped',
+          adjustedBy: 'manual',
+          note: '직접 건너뜀',
+          items: [],
+        },
+        {
+          slotId: 'pre_wk',
+          timeHHMM: '17:00',
+          label: '운동 전',
+          status: 'completed',
+          items: [
+            {
+              name: '바나나',
+              amountText: '1개',
+              calories: 105,
+              carbsG: 27,
+              proteinG: 1,
+              fatG: 0,
+            },
+          ],
+        },
+        {
+          slotId: 'post_wk',
+          timeHHMM: '20:00',
+          label: '운동 후',
+          status: 'completed',
+          items: [
+            {
+              name: '유청 단백질',
+              amountText: '1스쿱',
+              calories: 120,
+              carbsG: 3,
+              proteinG: 24,
+              fatG: 1,
+            },
+          ],
+        },
+      ],
+    });
+
+    // Incoming adds a brand-new '간식' at 16:30 (30 min from pre_workout!) and '저녁' at 20:30 (30 min from post_workout!),
+    // while omitting 'morning_snack'. Neither new slot may mis-match onto the completed slots!
+    const incoming = buildMealTimeline({
+      revision: 2,
+      updatedAt: '2026-12-29T20:00:00.000Z',
+      slots: [
+        {
+          slotId: 'new_snack',
+          timeHHMM: '16:30',
+          label: '오후 간식',
+          status: 'upcoming',
+          items: [
+            {
+              name: '견과류 한 줌',
+              amountText: '20g',
+              calories: 130,
+              carbsG: 4,
+              proteinG: 5,
+              fatG: 11,
+            },
+          ],
+        },
+        {
+          slotId: 'new_dinner',
+          timeHHMM: '20:30',
+          label: '저녁 식사',
+          status: 'upcoming',
+          items: [
+            {
+              name: '귀리 오트밀',
+              amountText: '50g',
+              calories: 190,
+              carbsG: 34,
+              proteinG: 7,
+              fatG: 3,
+            },
+          ],
+        },
+      ],
+    });
+
+    const merged = prepareMealTimelineForApply(existing, incoming);
+    const ids = merged.slots.map((s) => s.slotId);
+    expect(ids).toEqual([
+      'morning_snack',
+      'new_snack',
+      'pre_wk',
+      'post_wk',
+      'new_dinner',
+    ]);
+    expect(merged.slots.find((s) => s.slotId === 'morning_snack')?.status).toBe(
+      'skipped',
+    );
+    expect(merged.slots.find((s) => s.slotId === 'pre_wk')?.status).toBe(
+      'completed',
+    );
+    expect(merged.slots.find((s) => s.slotId === 'post_wk')?.status).toBe(
+      'completed',
+    );
+    expect(
+      merged.slots.find((s) => s.slotId === 'new_dinner')?.items[0]?.name,
+    ).toBe('귀리 오트밀');
+
+    // L1: 12-slot cap protects schema validity and prioritizes completed slots
+    const existingWith3Completed = buildMealTimeline({
+      revision: 1,
+      slots: [0, 1, 2].map((i) => ({
+        slotId: `done_${i}`,
+        timeHHMM: `0${7 + i}:00`,
+        label: `${i + 1}끼 아침`,
+        status: 'completed' as const,
+        items: [
+          {
+            name: `완료 음식 ${i}`,
+            amountText: '1회',
+            calories: 200,
+            carbsG: 20,
+            proteinG: 20,
+            fatG: 5,
+          },
+        ],
+      })),
+    });
+    const incoming11Slots = buildMealTimeline({
+      revision: 1,
+      slots: Array.from({ length: 11 }, (_, idx) => ({
+        slotId: `inc_${idx}`,
+        timeHHMM: `${String(11 + idx).padStart(2, '0')}:00`,
+        label: `식사 ${idx + 4}`,
+        status: 'upcoming' as const,
+        items: [
+          {
+            name: `메뉴 ${idx}`,
+            amountText: '1회',
+            calories: 150,
+            carbsG: 15,
+            proteinG: 15,
+            fatG: 3,
+          },
+        ],
+      })),
+    });
+
+    const capped = prepareMealTimelineForApply(
+      existingWith3Completed,
+      incoming11Slots,
+    );
+    expect(capped.slots).toHaveLength(12);
+    expect(DailyMealTimelineSchema.safeParse(capped).success).toBe(true);
+    expect(capped.slots.filter((s) => s.status === 'completed')).toHaveLength(3);
+  });
+
+  it('H3: legacy status fallback requires core content equality so metadata collisions never falsely lock a never-applied proposal', () => {
+    const currentMeal = buildMealTimeline({
+      revision: 3,
+      updatedAt: '2026-12-29T08:00:00.000Z',
+    });
+    const differentContentSameMetaMeal: Extract<
+      ChatProposal,
+      { kind: 'meal_timeline' }
+    > = {
+      kind: 'meal_timeline',
+      proposalId: 'prop_never_applied_same_meta',
+      summary: '같은 리비전과 시각이지만 내용이 다른 새 제안',
+      timeline: buildMealTimeline({
+        revision: 3,
+        updatedAt: '2026-12-29T08:00:00.000Z',
+        slots: [
+          {
+            slotId: 'dinner',
+            timeHHMM: '21:00',
+            label: '4끼 저녁',
+            status: 'upcoming',
+            items: [
+              {
+                name: '전혀 다른 새 저녁',
+                amountText: '1식',
+                calories: 500,
+                carbsG: 50,
+                proteinG: 40,
+                fatG: 12,
+              },
+            ],
+          },
+        ],
+      }),
+    };
+
+    const status = resolveProposalApplyStatus(differentContentSameMetaMeal, {
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: { [TEST_DATE]: currentMeal },
+      dietProfile: null,
+      activeCycle: null,
+      cycleHistory: [],
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      appliedProposals: {},
+    });
+    expect(status).toBe('available');
+  });
+
+  it('M1: ignores sibling a2ui_surface whose surfaceId mismatches dynamic_form_schema targetSurfaceId on apply and undo', async () => {
+    const schemaProp: Extract<ChatProposal, { kind: 'dynamic_form_schema' }> = {
+      kind: 'dynamic_form_schema',
+      proposalId: 'prop_m1_schema',
+      summary: '손목 체크인 스키마',
+      schema: buildSchema({
+        schemaId: 'wrist_checkin',
+        targetSurfaceId: 'checkin_form',
+      }),
+    };
+    const mismatchedSurfaceProp: Extract<
+      ChatProposal,
+      { kind: 'a2ui_surface' }
+    > = {
+      kind: 'a2ui_surface',
+      proposalId: 'prop_m1_wrong_surface',
+      summary: '다른 영역 서피스',
+      surface: buildSurface({
+        surfaceId: 'today_top',
+        schemaId: 'wrist_checkin',
+        title: '잘못된 영역 서피스',
+      }),
+    };
+
+    render(
+      <>
+        <AppToaster />
+        <ProposalCard
+          proposal={schemaProp}
+          siblingProposals={[schemaProp, mismatchedSurfaceProp]}
+        />
+      </>,
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', { name: '화면에 바로 추가하기' }),
+    );
+
+    // Must apply to targetSurfaceId ('checkin_form'), NOT 'today_top'
+    expect(useWorkoutStore.getState().a2uiSurfaces.checkin_form?.schemaId).toBe(
+      'wrist_checkin',
+    );
+    expect(useWorkoutStore.getState().a2uiSurfaces.today_top).toBeUndefined();
+
+    const undoBtn = await screen.findByRole('button', { name: '되돌리기' });
+    fireEvent.click(undoBtn);
+
+    await waitFor(() => {
+      expect(
+        useWorkoutStore.getState().a2uiSurfaces.checkin_form,
+      ).toBeUndefined();
+      expect(
+        useWorkoutStore.getState().dynamicFormSchemas.wrist_checkin,
+      ).toBeUndefined();
+    });
+  });
+
+  it('M3: does not finish today_plans polling early on manual revision bump while Hub activeAiRun is still running', async () => {
+    vi.useFakeTimers();
+    try {
+      useHubDetectionStore.getState().setDetection({
+        detected: true,
+        baseUrl: 'http://127.0.0.1:4318',
+      });
+      useWorkoutStore
+        .getState()
+        .upsertDailyMealTimeline(
+          buildMealTimeline({
+            revision: 2,
+            updatedAt: '2026-12-29T08:00:00.000Z',
+          }),
+        );
+
+      let aiStillRunning = true;
+      let hubRevision = 3; // Manual check-off bumped revision to 3 while AI is still running
+
+      vi.spyOn(hubLocalClient, 'getV3State').mockImplementation(async () => ({
+        dailyWorkoutPlans: {},
+        dailyMealTimelines: {
+          [TEST_DATE]: buildMealTimeline({
+            revision: hubRevision,
+            targetCalories: aiStillRunning ? 2200 : 2080,
+            updatedAt: aiStillRunning
+              ? '2026-12-29T08:05:00.000Z'
+              : '2026-12-29T08:06:00.000Z',
+          }),
+        },
+        dietProfile: null,
+        a2uiSurfaces: {},
+        dynamicFormSchemas: {},
+        recentDynamicRecords: [],
+        lastPulledSeq: 10,
+      }));
+      vi.spyOn(hubLocalClient, 'getStatus').mockImplementation(async () => ({
+        relayUrl: null,
+        relayConnected: false,
+        relayState: 'unconfigured',
+        relayAuthError: null,
+        lastSyncAt: null,
+        lastSyncError: null,
+        lastPulledSeq: 10,
+        hubDeviceId: 'hub_1',
+        aiConfig: {
+          provider: 'agy',
+          model: null,
+          customCommand: null,
+          autoAiEnabled: true,
+          debounceMs: 3000,
+        },
+        availableProviders: [],
+        activeAiRun: aiStillRunning
+          ? {
+              id: 'run_meal_1',
+              trigger: `today_plans:meal:${TEST_DATE}`,
+              provider: 'agy',
+              status: 'running',
+              startedAt: '2026-12-29T08:04:00.000Z',
+              finishedAt: null,
+              basedOnSeq: 9,
+              producedPlanRevision: null,
+              producedCoachRevision: null,
+              errorMessage: null,
+              summary: null,
+            }
+          : null,
+        lastAiRun: null,
+        pendingOutboundCount: 0,
+      }));
+
+      ensureHubActiveRunPolling('http://127.0.0.1:4318', {
+        id: 'run_meal_1',
+        trigger: `today_plans:meal:${TEST_DATE}`,
+        provider: 'agy',
+        status: 'running',
+        startedAt: '2026-12-29T08:04:00.000Z',
+        finishedAt: null,
+        basedOnSeq: 9,
+        producedPlanRevision: null,
+        producedCoachRevision: null,
+        errorMessage: null,
+        summary: null,
+      });
+
+      // Poll #1 while AI is still running -> must NOT prematurely adopt rev 3 or stop polling
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(
+        useWorkoutStore.getState().dailyMealTimelines[TEST_DATE]?.revision,
+      ).toBe(2);
+
+      // Now AI finishes with revision 4 and 2080 kcal
+      aiStillRunning = false;
+      hubRevision = 4;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(
+        useWorkoutStore.getState().dailyMealTimelines[TEST_DATE]?.revision,
+      ).toBe(4);
+      expect(
+        useWorkoutStore.getState().dailyMealTimelines[TEST_DATE]
+          ?.targetCalories,
+      ).toBe(2080);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('L2: A2UISurfaceSlot handleRevert bumps revision and updatedAt monotonically and persists to local Hub', async () => {
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    const v1 = buildSurface({
+      surfaceId: 'today_top',
+      revision: 1,
+      title: '이전 카드 v1',
+      updatedAt: '2026-12-29T08:00:00.000Z',
+    });
+    const v2 = buildSurface({
+      surfaceId: 'today_top',
+      revision: 2,
+      title: '새 카드 v2',
+      updatedAt: '2026-12-29T09:00:00.000Z',
+    });
+    useWorkoutStore.getState().upsertA2uiSurface(v1);
+    useWorkoutStore.getState().upsertA2uiSurface(v2);
+
+    const upsertSpy = vi
+      .spyOn(hubLocalClient, 'upsertV3Entity')
+      .mockResolvedValue({
+        ok: true,
+        ignored: false,
+        entityType: 'a2ui_surface',
+        entityKey: 'today_top',
+        updatedAt: '2026-12-29T09:01:00.000Z',
+      });
+
+    render(<A2UISurfaceSlot surfaceId="today_top" dateISO={TEST_DATE} />);
+    fireEvent.click(screen.getByRole('button', { name: '되돌리기' }));
+
+    const reverted = useWorkoutStore.getState().a2uiSurfaces.today_top!;
+    expect(reverted.title).toBe('이전 카드 v1');
+    expect(reverted.revision).toBe(3);
+    expect(Date.parse(reverted.updatedAt)).toBeGreaterThan(
+      Date.parse(v2.updatedAt),
+    );
+    expect(upsertSpy).toHaveBeenCalledWith(
+      'http://127.0.0.1:4318',
+      expect.objectContaining({
+        entityType: 'a2ui_surface',
+        entityKey: 'today_top',
+        payload: expect.objectContaining({
+          title: '이전 카드 v1',
+          revision: 3,
+        }),
+      }),
+    );
+
+    // Subsequent stale Hub poll returning v2 must NOT roll back the revert
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: { today_top: v2 },
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      lastPulledSeq: 12,
+    });
+    await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+    expect(useWorkoutStore.getState().a2uiSurfaces.today_top?.title).toBe(
+      '이전 카드 v1',
     );
   });
 });

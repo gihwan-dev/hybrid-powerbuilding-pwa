@@ -118,8 +118,14 @@ export function A2UISurfaceSlot({
   };
 
   const handleRevert = (id: A2UISurfaceId) => {
-    const restored = revertA2uiSurface(id);
+    const restored = revertA2uiSurface(id, { bumpRevision: true });
     if (restored) {
+      persistV3EntityToLocalHub(
+        'a2ui_surface',
+        restored.surfaceId,
+        restored,
+        restored.updatedAt,
+      );
       toast.success('이전 구성으로 되돌렸어요');
     }
   };

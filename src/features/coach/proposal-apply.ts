@@ -25,10 +25,12 @@ export interface ProposalStatusContext {
   appliedProposals: Record<string, AppliedProposalRecord>;
 }
 
+const MAX_MEAL_SLOTS = 12;
+
 /**
  * Produces an ISO timestamp strictly greater than every valid previous timestamp
- * and at least `nowIso` (or `Date.now()`). This prevents Hub polling or Relay LWW
- * sync from rolling back a freshly applied proposal or undo.
+ * and at least `Date.now()`. This prevents Hub polling or Relay LWW sync from
+ * rolling back a freshly applied proposal or undo.
  */
 export function nextMonotonicIsoTimestamp(
   ...previousTimestamps: Array<string | null | undefined>
@@ -53,86 +55,233 @@ function parseTimeMinutes(timeHHMM: string): number | null {
   return hh * 60 + mm;
 }
 
-function extractMealOrderTag(label: string): string | null {
+function normalizeMealLabel(label: string): string {
+  return label.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function extractMealOrderNumber(label: string): number | null {
+  const match = label.trim().match(/(\d+)\s*끼/);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+/**
+ * Extracts a precise meal category tag so distinct meal types (e.g. `snack` vs
+ * `pre_workout` vs `post_workout` vs `dinner`) never cross-match.
+ * Word-boundary regexes prevent false English substring matches (`pre` in `prepare`).
+ */
+export function extractMealCategoryTag(label: string): string | null {
   const normalized = label.trim().toLowerCase();
-  const numMatch = normalized.match(/(\d+)\s*끼/);
-  if (numMatch) return `meal_${numMatch[1]}`;
-  if (normalized.includes('아침') || normalized.includes('breakfast')) {
+  if (normalized.includes('아침') || /\bbreakfast\b/.test(normalized)) {
     return 'breakfast';
   }
-  if (normalized.includes('점심') || normalized.includes('lunch')) {
+  if (normalized.includes('점심') || /\blunch\b/.test(normalized)) {
     return 'lunch';
   }
   if (
-    normalized.includes('운동 전') ||
-    normalized.includes('pre') ||
-    normalized.includes('간식')
+    /운동\s*전/.test(normalized) ||
+    /\bpre(?:[\s_-]?workout)?\b/.test(normalized)
   ) {
     return 'pre_workout';
   }
-  if (normalized.includes('운동 후') || normalized.includes('post')) {
+  if (
+    /운동\s*후/.test(normalized) ||
+    /\bpost(?:[\s_-]?workout)?\b/.test(normalized)
+  ) {
     return 'post_workout';
   }
-  if (normalized.includes('저녁') || normalized.includes('dinner')) {
+  if (normalized.includes('야식') || /\blate[\s_-]?snack\b/.test(normalized)) {
+    return 'late_snack';
+  }
+  if (normalized.includes('간식') || /\bsnack\b/.test(normalized)) {
+    return 'snack';
+  }
+  if (normalized.includes('저녁') || /\bdinner\b/.test(normalized)) {
     return 'dinner';
+  }
+  const orderNum = extractMealOrderNumber(normalized);
+  if (orderNum !== null) {
+    return `meal_${orderNum}`;
   }
   return null;
 }
 
-function findMatchingExistingSlotIndex(
+function areOrderNumbersCompatible(
+  a: number | null,
+  b: number | null,
+): boolean {
+  return a === null || b === null || a === b;
+}
+
+/**
+ * Performs global 4-pass matching across all incoming slots against existing slots:
+ *   Pass 1: Exact `slotId` match
+ *   Pass 2: Exact normalized label match
+ *   Pass 3: Precise meal category tag match (with compatible meal order numbers)
+ *   Pass 4: Time proximity within 60 minutes (forbidding cross-category mismatches)
+ *
+ * Global multi-pass prevents an earlier incoming slot from stealing an exact
+ * `slotId` or label match that belongs to a later incoming slot.
+ */
+function matchIncomingSlotsGlobally(
   existingSlots: readonly MealSlot[],
-  usedExistingIndices: ReadonlySet<number>,
-  incomingSlot: MealSlot,
-): number {
-  // 1. Exact slotId match
-  for (let i = 0; i < existingSlots.length; i += 1) {
-    if (usedExistingIndices.has(i)) continue;
-    if (existingSlots[i]!.slotId === incomingSlot.slotId) {
-      return i;
-    }
-  }
+  incomingSlots: readonly MealSlot[],
+): {
+  matchedExistingByIncoming: number[];
+  usedExistingIndices: Set<number>;
+} {
+  const matchedExistingByIncoming = new Array<number>(incomingSlots.length).fill(
+    -1,
+  );
+  const usedExistingIndices = new Set<number>();
 
-  // 2. Exact trimmed label match or meal order/category tag match (e.g. 1끼 / 아침)
-  const incomingLabel = incomingSlot.label.trim().toLowerCase();
-  const incomingTag = extractMealOrderTag(incomingSlot.label);
-  for (let i = 0; i < existingSlots.length; i += 1) {
-    if (usedExistingIndices.has(i)) continue;
-    const candidate = existingSlots[i]!;
-    if (candidate.label.trim().toLowerCase() === incomingLabel) {
-      return i;
-    }
-    if (incomingTag && extractMealOrderTag(candidate.label) === incomingTag) {
-      return i;
-    }
-  }
+  const existingMeta = existingSlots.map((slot) => ({
+    slotId: slot.slotId,
+    normLabel: normalizeMealLabel(slot.label),
+    category: extractMealCategoryTag(slot.label),
+    orderNum: extractMealOrderNumber(slot.label),
+    minutes: parseTimeMinutes(slot.timeHHMM),
+  }));
 
-  // 3. Closest timeHHMM within 60 minutes
-  const incomingMin = parseTimeMinutes(incomingSlot.timeHHMM);
-  if (incomingMin !== null) {
-    let bestIdx = -1;
-    let bestDiff = 61;
-    for (let i = 0; i < existingSlots.length; i += 1) {
-      if (usedExistingIndices.has(i)) continue;
-      const candMin = parseTimeMinutes(existingSlots[i]!.timeHHMM);
-      if (candMin === null) continue;
-      const diff = Math.abs(candMin - incomingMin);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestIdx = i;
+  const incomingMeta = incomingSlots.map((slot) => ({
+    slotId: slot.slotId,
+    normLabel: normalizeMealLabel(slot.label),
+    category: extractMealCategoryTag(slot.label),
+    orderNum: extractMealOrderNumber(slot.label),
+    minutes: parseTimeMinutes(slot.timeHHMM),
+  }));
+
+  // Pass 1: Exact slotId
+  for (let inIdx = 0; inIdx < incomingSlots.length; inIdx += 1) {
+    const targetId = incomingMeta[inIdx]!.slotId;
+    for (let exIdx = 0; exIdx < existingSlots.length; exIdx += 1) {
+      if (usedExistingIndices.has(exIdx)) continue;
+      if (existingMeta[exIdx]!.slotId === targetId) {
+        matchedExistingByIncoming[inIdx] = exIdx;
+        usedExistingIndices.add(exIdx);
+        break;
       }
     }
-    if (bestIdx >= 0) return bestIdx;
   }
 
-  return -1;
+  // Pass 2: Exact normalized label
+  for (let inIdx = 0; inIdx < incomingSlots.length; inIdx += 1) {
+    if (matchedExistingByIncoming[inIdx] !== -1) continue;
+    const targetLabel = incomingMeta[inIdx]!.normLabel;
+    for (let exIdx = 0; exIdx < existingSlots.length; exIdx += 1) {
+      if (usedExistingIndices.has(exIdx)) continue;
+      if (existingMeta[exIdx]!.normLabel === targetLabel) {
+        matchedExistingByIncoming[inIdx] = exIdx;
+        usedExistingIndices.add(exIdx);
+        break;
+      }
+    }
+  }
+
+  // Pass 3: Precise category tag (prefer closest timeHHMM within category window so e.g. 10:30 morning snack does not match 16:30 afternoon snack)
+  for (let inIdx = 0; inIdx < incomingSlots.length; inIdx += 1) {
+    if (matchedExistingByIncoming[inIdx] !== -1) continue;
+    const inM = incomingMeta[inIdx]!;
+    if (!inM.category) continue;
+
+    const maxCategoryTimeDiff =
+      inM.category === 'snack' || inM.category === 'late_snack' ? 120 : 180;
+    let bestExIdx = -1;
+    let bestTimeDiff = maxCategoryTimeDiff + 1;
+    for (let exIdx = 0; exIdx < existingSlots.length; exIdx += 1) {
+      if (usedExistingIndices.has(exIdx)) continue;
+      const exM = existingMeta[exIdx]!;
+      if (exM.category !== inM.category) continue;
+      if (!areOrderNumbersCompatible(inM.orderNum, exM.orderNum)) continue;
+      const diff =
+        inM.minutes !== null && exM.minutes !== null
+          ? Math.abs(inM.minutes - exM.minutes)
+          : 0;
+      if (diff < bestTimeDiff) {
+        bestTimeDiff = diff;
+        bestExIdx = exIdx;
+      }
+    }
+    if (bestExIdx !== -1) {
+      matchedExistingByIncoming[inIdx] = bestExIdx;
+      usedExistingIndices.add(bestExIdx);
+    }
+  }
+
+  // Pass 4: Time proximity within 60 minutes (forbidding different explicit categories or order numbers)
+  const proximityCandidates: Array<{
+    inIdx: number;
+    exIdx: number;
+    diff: number;
+  }> = [];
+  for (let inIdx = 0; inIdx < incomingSlots.length; inIdx += 1) {
+    if (matchedExistingByIncoming[inIdx] !== -1) continue;
+    const inM = incomingMeta[inIdx]!;
+    if (inM.minutes === null) continue;
+
+    for (let exIdx = 0; exIdx < existingSlots.length; exIdx += 1) {
+      if (usedExistingIndices.has(exIdx)) continue;
+      const exM = existingMeta[exIdx]!;
+      if (exM.minutes === null) continue;
+      if (
+        inM.category !== null &&
+        exM.category !== null &&
+        inM.category !== exM.category
+      ) {
+        continue;
+      }
+      if (!areOrderNumbersCompatible(inM.orderNum, exM.orderNum)) continue;
+      const diff = Math.abs(inM.minutes - exM.minutes);
+      if (diff <= 60) {
+        proximityCandidates.push({ inIdx, exIdx, diff });
+      }
+    }
+  }
+
+  proximityCandidates.sort(
+    (a, b) => a.diff - b.diff || a.inIdx - b.inIdx || a.exIdx - b.exIdx,
+  );
+  for (const cand of proximityCandidates) {
+    if (matchedExistingByIncoming[cand.inIdx] !== -1) continue;
+    if (usedExistingIndices.has(cand.exIdx)) continue;
+    matchedExistingByIncoming[cand.inIdx] = cand.exIdx;
+    usedExistingIndices.add(cand.exIdx);
+  }
+
+  return { matchedExistingByIncoming, usedExistingIndices };
+}
+
+function capMealSlotsToLimit(
+  slots: readonly MealSlot[],
+  maxSlots: number = MAX_MEAL_SLOTS,
+): MealSlot[] {
+  const sorted = sortMealSlots(slots);
+  if (sorted.length <= maxSlots) return sorted;
+
+  const getPriority = (slot: MealSlot): number => {
+    if (slot.status === 'completed') return 3;
+    if (slot.status === 'skipped' && slot.adjustedBy === 'manual') return 2;
+    if (slot.adjustedBy === 'manual') return 1;
+    return 0;
+  };
+
+  const indexed = sorted.map((slot, index) => ({
+    slot,
+    index,
+    priority: getPriority(slot),
+  }));
+  indexed.sort((a, b) => b.priority - a.priority || a.index - b.index);
+  return sortMealSlots(indexed.slice(0, maxSlots).map((entry) => entry.slot));
 }
 
 /**
  * Merges a `meal_timeline` proposal onto the current timeline for that date:
  * - Always bumps `revision` above the current revision and refreshes `updatedAt` monotonically.
- * - Preserves already-eaten (`completed`) slots even when the AI echoes them as `upcoming`
- *   or omits them in a partial update (e.g. updating only dinner).
- * - Preserves manually skipped slots when the AI echoes them as `upcoming`.
+ * - Uses global 4-pass slot matching to prevent mis-matching new meal additions onto completed slots.
+ * - Preserves already-eaten (`completed`) slots and manually `skipped` slots even when the AI
+ *   echoes them as `upcoming` or omits them in a partial update (e.g. updating only dinner).
+ * - Enforces `DailyMealTimelineSchema`'s 12-slot maximum, prioritizing completed/manual slots.
  */
 export function prepareMealTimelineForApply(
   prevTimeline: DailyMealTimeline | undefined,
@@ -152,26 +301,23 @@ export function prepareMealTimelineForApply(
       ...incoming,
       revision: nextRevision,
       updatedAt: nextUpdatedAt,
-      slots: sortMealSlots(incoming.slots),
+      slots: capMealSlotsToLimit(incoming.slots),
     };
   }
 
-  const usedExistingIndices = new Set<number>();
+  const { matchedExistingByIncoming, usedExistingIndices } =
+    matchIncomingSlotsGlobally(prevTimeline.slots, incoming.slots);
   const mergedSlots: MealSlot[] = [];
 
-  for (const incomingSlot of incoming.slots) {
-    const matchIdx = findMatchingExistingSlotIndex(
-      prevTimeline.slots,
-      usedExistingIndices,
-      incomingSlot,
-    );
+  for (let inIdx = 0; inIdx < incoming.slots.length; inIdx += 1) {
+    const incomingSlot = incoming.slots[inIdx]!;
+    const matchIdx = matchedExistingByIncoming[inIdx]!;
 
     if (matchIdx < 0) {
       mergedSlots.push(incomingSlot);
       continue;
     }
 
-    usedExistingIndices.add(matchIdx);
     const existingSlot = prevTimeline.slots[matchIdx]!;
 
     if (existingSlot.status === 'completed') {
@@ -211,11 +357,15 @@ export function prepareMealTimelineForApply(
     mergedSlots.push(incomingSlot);
   }
 
-  // Keep any already-completed slot that was omitted by a partial AI proposal
+  // Keep any already-completed or manually skipped slot omitted by a partial AI proposal
   for (let i = 0; i < prevTimeline.slots.length; i += 1) {
     if (usedExistingIndices.has(i)) continue;
     const existingSlot = prevTimeline.slots[i]!;
-    if (existingSlot.status === 'completed') {
+    if (
+      existingSlot.status === 'completed' ||
+      (existingSlot.status === 'skipped' &&
+        existingSlot.adjustedBy === 'manual')
+    ) {
       mergedSlots.push(existingSlot);
     }
   }
@@ -224,7 +374,7 @@ export function prepareMealTimelineForApply(
     ...incoming,
     revision: nextRevision,
     updatedAt: nextUpdatedAt,
-    slots: sortMealSlots(mergedSlots),
+    slots: capMealSlotsToLimit(mergedSlots),
   };
 }
 
@@ -283,14 +433,25 @@ export function prepareA2uiSurfaceForApply(
   };
 }
 
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Computes whether a proposal card is `available`, `applied`, or `superseded`.
  *
  * CRITICAL INVARIANT:
- * A proposal that has NEVER been applied by the user MUST NEVER return `superseded`.
- * `superseded` is returned ONLY when THIS proposal was actually applied previously
- * (recorded in `appliedProposals` or `cycleHistory`) and the underlying entity was
- * later modified, replaced, or removed.
+ * A proposal that has NEVER been applied by the user MUST NEVER return `superseded`
+ * or falsely lock as `applied`.
+ * - When `appliedProposals[proposalId]` exists, compares against the exact snapshot written
+ *   on apply (`applied` if still current, `superseded` if later modified/replaced/removed).
+ * - Without an explicit `appliedProposals` record (legacy / cross-device fallback), requires
+ *   BOTH metadata AND core content equality (exercises/slots/macros/fields/nodes) to return
+ *   `applied`, and NEVER returns `superseded` from revision/timestamp comparisons alone.
  */
 export function resolveProposalApplyStatus(
   proposal: ChatProposal,
@@ -367,9 +528,9 @@ export function resolveProposalApplyStatus(
     }
   }
 
-  // Backward-compatible exact-match detection (e.g. proposal applied on another device
-  // or prior to appliedProposals persistence). Never returns `superseded` unless
-  // cycleHistory explicitly proves this exact cycle proposal was previously active.
+  // Backward-compatible exact-content match fallback (e.g. applied on another device
+  // or prior to appliedProposals persistence). Requires full core content equality so
+  // colliding metadata on a never-applied proposal can NEVER falsely lock it.
   switch (proposal.kind) {
     case 'workout_plan': {
       const current = ctx.dailyWorkoutPlans[proposal.plan.dateISO];
@@ -377,7 +538,9 @@ export function resolveProposalApplyStatus(
         current &&
         current.revision === proposal.plan.revision &&
         current.generatedAt === proposal.plan.generatedAt &&
-        current.title === proposal.plan.title
+        current.title === proposal.plan.title &&
+        current.focusSummary === proposal.plan.focusSummary &&
+        stableJsonEqual(current.exercises, proposal.plan.exercises)
       ) {
         return 'applied';
       }
@@ -388,7 +551,12 @@ export function resolveProposalApplyStatus(
       if (
         current &&
         current.revision === proposal.timeline.revision &&
-        current.updatedAt === proposal.timeline.updatedAt
+        current.updatedAt === proposal.timeline.updatedAt &&
+        current.targetCalories === proposal.timeline.targetCalories &&
+        stableJsonEqual(
+          sortMealSlots(current.slots),
+          sortMealSlots(proposal.timeline.slots),
+        )
       ) {
         return 'applied';
       }
@@ -399,7 +567,11 @@ export function resolveProposalApplyStatus(
         ctx.dietProfile &&
         ctx.dietProfile.updatedAt === proposal.profile.updatedAt &&
         ctx.dietProfile.dailyCalories === proposal.profile.dailyCalories &&
-        ctx.dietProfile.goalSummary === proposal.profile.goalSummary
+        ctx.dietProfile.carbsG === proposal.profile.carbsG &&
+        ctx.dietProfile.proteinG === proposal.profile.proteinG &&
+        ctx.dietProfile.fatG === proposal.profile.fatG &&
+        ctx.dietProfile.goalSummary === proposal.profile.goalSummary &&
+        stableJsonEqual(ctx.dietProfile.mealTimes, proposal.profile.mealTimes)
       ) {
         return 'applied';
       }
@@ -423,7 +595,10 @@ export function resolveProposalApplyStatus(
       if (
         current &&
         current.version === proposal.schema.version &&
-        current.updatedAt === proposal.schema.updatedAt
+        current.updatedAt === proposal.schema.updatedAt &&
+        current.title === proposal.schema.title &&
+        current.targetSurfaceId === proposal.schema.targetSurfaceId &&
+        stableJsonEqual(current.fields, proposal.schema.fields)
       ) {
         return 'applied';
       }
@@ -434,7 +609,9 @@ export function resolveProposalApplyStatus(
       if (
         current &&
         current.revision === proposal.surface.revision &&
-        current.updatedAt === proposal.surface.updatedAt
+        current.updatedAt === proposal.surface.updatedAt &&
+        current.schemaId === proposal.surface.schemaId &&
+        stableJsonEqual(current.nodes, proposal.surface.nodes)
       ) {
         return 'applied';
       }
