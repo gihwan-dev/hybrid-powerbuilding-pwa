@@ -41,7 +41,10 @@ export function RestTimerOverlay() {
   }
 
   const nextPreviewText = restTimer.nextSetPreview
-    ? restTimer.nextSetPreview.replace(/[·—]/g, ' ').replace(/\s{2,}/g, ' ').trim()
+    ? restTimer.nextSetPreview
+        .replace(/[\u00B7\u2014]/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
     : null;
 
   return (

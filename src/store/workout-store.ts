@@ -20,6 +20,14 @@ import {
 } from '@liftlog/sync-protocol';
 import { create } from 'zustand';
 import { validateDynamicFormValues } from '../features/a2ui/dynamic-form-validator';
+import {
+  assertLocalDateIso,
+  getLocalTodayIso,
+  isLocalDateIso,
+  parseLocalDateIso,
+  toLocalDateIso,
+  type LocalDateISO,
+} from '../domain/date-utils';
 import type { AiCoachReport, CoachRequest } from '../domain/ai-coach';
 import {
   DEFAULT_SYNC_META,
@@ -157,12 +165,14 @@ const LEGACY_IGNORED_BACKUP_SECRET_PATHS = new Set<string>([
   'backup.settings.geminiApiKey',
 ]);
 
-export function getLocalTodayIso(now: Date = new Date()): string {
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+export {
+  assertLocalDateIso,
+  getLocalTodayIso,
+  isLocalDateIso,
+  parseLocalDateIso,
+  toLocalDateIso,
+  type LocalDateISO,
+};
 
 function cloneDefaultProfile(): UserProfile {
   return {

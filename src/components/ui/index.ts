@@ -2,6 +2,7 @@ export * from './AnimatedTabs';
 export * from './AppToaster';
 export * from './BottomSheet';
 export * from './CollapsibleSection';
+export * from './FullHeightPage';
 export * from './haptics';
 export * from './NrsScale';
 export * from './NumberStepper';

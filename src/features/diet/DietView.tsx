@@ -12,6 +12,7 @@ import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   AnimatedTabs,
+  FullHeightPage,
   OverlayScrollArea,
   triggerHapticLight,
   triggerHapticSuccess,
@@ -131,45 +132,49 @@ export function DietView({
   const targetFat = timeline?.targetFatG ?? dietProfile?.fatG ?? 0;
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
-      <div className="shrink-0 space-y-3 lg:flex lg:items-center lg:justify-between lg:gap-4 lg:space-y-0">
-        <header className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <UtensilsCrossed
-              className="h-5 w-5 shrink-0 text-[#0064FF]"
-              aria-hidden="true"
-            />
-            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-              오늘 식단 시간표
-            </h1>
+    <>
+      <FullHeightPage
+        header={
+          <div className="space-y-3 lg:flex lg:items-center lg:justify-between lg:gap-4 lg:space-y-0">
+            <header className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <UtensilsCrossed
+                  className="h-5 w-5 shrink-0 text-[#0064FF]"
+                  aria-hidden="true"
+                />
+                <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+                  오늘 식단 시간표
+                </h1>
+              </div>
+
+              {!isDesktop ? (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  aria-label="설정 열기"
+                  className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] hover:bg-[#E5E8EB]/60"
+                >
+                  <Settings className="h-5 w-5" aria-hidden="true" />
+                </button>
+              ) : null}
+            </header>
+
+            <div className="lg:w-72 lg:shrink-0">
+              <AnimatedTabs
+                ariaLabel="식단 날짜 선택"
+                layoutGroupId="diet-day-tabs"
+                value={dayOffset}
+                onChange={setDayOffset}
+                items={[
+                  { value: 'yesterday', label: '어제' },
+                  { value: 'today', label: '오늘' },
+                  { value: 'tomorrow', label: '내일' },
+                ]}
+              />
+            </div>
           </div>
-
-          {!isDesktop ? (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              aria-label="설정 열기"
-              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] hover:bg-[#E5E8EB]/60"
-            >
-              <Settings className="h-5 w-5" aria-hidden="true" />
-            </button>
-          ) : null}
-        </header>
-
-        <div className="lg:w-72 lg:shrink-0">
-          <AnimatedTabs
-            ariaLabel="식단 날짜 선택"
-            layoutGroupId="diet-day-tabs"
-            value={dayOffset}
-            onChange={setDayOffset}
-            items={[
-              { value: 'yesterday', label: '어제' },
-              { value: 'today', label: '오늘' },
-              { value: 'tomorrow', label: '내일' },
-            ]}
-          />
-        </div>
-      </div>
+        }
+      >
 
       <OverlayScrollArea
         orientation="vertical"
@@ -549,6 +554,7 @@ export function DietView({
         </section>
       </div>
       </OverlayScrollArea>
+      </FullHeightPage>
 
       <MealAdjustSheet
         open={adjustTarget.open}
@@ -564,6 +570,6 @@ export function DietView({
           }
         }}
       />
-    </main>
+    </>
   );
 }

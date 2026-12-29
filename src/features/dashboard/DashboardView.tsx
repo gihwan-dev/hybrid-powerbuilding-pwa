@@ -2,6 +2,7 @@ import { Plus, Settings, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   CollapsibleSection,
+  FullHeightPage,
   OverlayScrollArea,
   SparklineChart,
   triggerHapticLight,
@@ -183,37 +184,41 @@ export function DashboardView({
   }, [bodyMetrics.weightTrend.weeklyChangeKg]);
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
-      <header className="flex shrink-0 items-center justify-between gap-2">
-        <h1 className="text-[24px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-          대시보드
-        </h1>
+    <>
+      <FullHeightPage
+        header={
+          <header className="flex items-center justify-between gap-2">
+            <h1 className="text-[24px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+              대시보드
+            </h1>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              triggerHapticLight();
-              setIsBodyCheckInOpen(true);
-            }}
-            className="inline-flex min-h-10 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-[#0064FF] px-3.5 text-[13px] font-bold text-white transition-colors hover:bg-[#1B64DA] active:scale-[0.98]"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>신체 체크인</span>
-          </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticLight();
+                  setIsBodyCheckInOpen(true);
+                }}
+                className="inline-flex min-h-10 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-[#0064FF] px-3.5 text-[13px] font-bold text-white transition-colors hover:bg-[#1B64DA] active:scale-[0.98]"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>신체 체크인</span>
+              </button>
 
-          {!isDesktop ? (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              aria-label="설정 열기"
-              className="inline-flex min-h-10 min-w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] hover:bg-[#E5E8EB]/60"
-            >
-              <Settings className="h-5 w-5" aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
-      </header>
+              {!isDesktop ? (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  aria-label="설정 열기"
+                  className="inline-flex min-h-10 min-w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] hover:bg-[#E5E8EB]/60"
+                >
+                  <Settings className="h-5 w-5" aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </header>
+        }
+      >
 
       <OverlayScrollArea
         orientation="vertical"
@@ -428,6 +433,7 @@ export function DashboardView({
         </OverlayScrollArea>
       </div>
       </OverlayScrollArea>
+      </FullHeightPage>
 
       <BodyCheckInSheet
         open={isBodyCheckInOpen}
@@ -445,6 +451,6 @@ export function DashboardView({
         open={isCycleSwitchOpen}
         onClose={() => setIsCycleSwitchOpen(false)}
       />
-    </main>
+    </>
   );
 }

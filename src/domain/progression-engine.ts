@@ -167,7 +167,7 @@ function evaluateStandardProgression(
 
   const repLabel =
     minReps === maxReps ? `${minReps}회` : `${minReps}~${maxReps}회`;
-  const rirLabel = minRir !== null ? ` · RIR ${minRir}` : '';
+  const rirLabel = minRir !== null ? ` (RIR ${minRir})` : '';
   const lastSessionSummary = `직전 ${formatWeightUnit(lastWeight, activeUnit)} × ${repLabel}${rirLabel}`;
 
   // If the user switched between main and alternative exercise, reset safely to the target movement baseline

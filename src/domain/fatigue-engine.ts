@@ -1,3 +1,4 @@
+import type { LocalDateISO } from './date-utils';
 import { clamp } from './math';
 import type {
   CnsFatigueFactor,
@@ -33,19 +34,19 @@ export function parseIsoDateToUtcDays(dateISO: string): number {
   return Math.floor(utcMs / MS_PER_DAY);
 }
 
-export function formatUtcDaysToIsoDate(utcDays: number): string {
+export function formatUtcDaysToIsoDate(utcDays: number): LocalDateISO {
   const date = new Date(utcDays * MS_PER_DAY);
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, '0');
   const day = String(date.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return `${year}-${month}-${day}` as LocalDateISO;
 }
 
 export function diffIsoDays(fromISO: string, toISO: string): number {
   return parseIsoDateToUtcDays(toISO) - parseIsoDateToUtcDays(fromISO);
 }
 
-export function addIsoDays(dateISO: string, deltaDays: number): string {
+export function addIsoDays(dateISO: string, deltaDays: number): LocalDateISO {
   return formatUtcDaysToIsoDate(parseIsoDateToUtcDays(dateISO) + deltaDays);
 }
 
@@ -56,7 +57,7 @@ export function getDayKeyFromIsoDate(dateISO: string): DayKey {
   return dayKey ?? 'mon';
 }
 
-export function getMondayIsoDate(dateISO: string): string {
+export function getMondayIsoDate(dateISO: string): LocalDateISO {
   const utcDays = parseIsoDateToUtcDays(dateISO);
   const jsWeekday = new Date(utcDays * MS_PER_DAY).getUTCDay();
   const daysSinceMonday = (jsWeekday + 6) % 7;

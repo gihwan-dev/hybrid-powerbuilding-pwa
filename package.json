@@ -10,11 +10,13 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "lint:harness": "node scripts/harness-lint.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:all": "npm run typecheck && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:all": "npm test && npm test --workspaces --if-present",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "check:all": "npm run lint:harness && npm run typecheck:all && npm run test:all && npm run build && npm run build -w @liftlog/hub"
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
