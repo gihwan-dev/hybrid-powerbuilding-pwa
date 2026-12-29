@@ -8,7 +8,7 @@ import {
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import {
   BottomSheet,
@@ -24,7 +24,6 @@ import {
   CycleConsultView,
   requestGenerateTodayPlans,
   sendCoachChatMessage,
-  stopHubGeneratePolling,
 } from '../coach';
 import {
   MEAL_SLOT_STATUS_LABELS,
@@ -41,6 +40,7 @@ export interface TodayViewProps {
   onNavigateCoach?: () => void;
   onNavigateDiet?: () => void;
   onStartWorkout?: (plan: DailyWorkoutPlan) => void;
+  hasActiveWorkoutDraft?: boolean;
   isWorkoutOverlayActive?: boolean;
 }
 
@@ -59,6 +59,7 @@ export function TodayView({
   onNavigateCoach,
   onNavigateDiet,
   onStartWorkout,
+  hasActiveWorkoutDraft = false,
   isWorkoutOverlayActive = false,
 }: TodayViewProps) {
   const dailyWorkoutPlans = useWorkoutStore((s) => s.dailyWorkoutPlans);
@@ -80,12 +81,6 @@ export function TodayView({
 
   const [quickPrompt, setQuickPrompt] = useState('');
   const [isCycleConsultOpen, setIsCycleConsultOpen] = useState(false);
-
-  useEffect(() => {
-    return () => {
-      stopHubGeneratePolling();
-    };
-  }, []);
 
   const [mealAdjustState, setMealAdjustState] = useState<{
     open: boolean;
@@ -152,16 +147,16 @@ export function TodayView({
 
   const handleGenerateWorkout = async () => {
     triggerHapticLight();
-    const ok = await requestGenerateTodayPlans('workout', todayISO);
-    if (ok && !isDesktop) {
+    const res = await requestGenerateTodayPlans('workout', todayISO);
+    if (res.ok && res.mode === 'chat_fallback' && !isDesktop) {
       onNavigateCoach?.();
     }
   };
 
   const handleGenerateMeal = async () => {
     triggerHapticLight();
-    const ok = await requestGenerateTodayPlans('meal', todayISO);
-    if (ok && !isDesktop) {
+    const res = await requestGenerateTodayPlans('meal', todayISO);
+    if (res.ok && res.mode === 'chat_fallback' && !isDesktop) {
       onNavigateCoach?.();
     }
   };
@@ -352,7 +347,9 @@ export function TodayView({
                     }}
                     className="flex min-h-12 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA] active:scale-[0.98]"
                   >
-                    오늘 운동 시작하기
+                    {hasActiveWorkoutDraft
+                      ? '진행 중인 운동 이어하기'
+                      : '오늘 운동 시작하기'}
                   </button>
                   <button
                     type="button"
@@ -515,7 +512,7 @@ export function TodayView({
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span
-                            className={`whitespace-nowrap text-[13px] font-bold tabular-nums ${
+                            className={`min-w-0 truncate text-[13px] font-bold tabular-nums ${
                               isActive ? 'text-[#0064FF]' : 'text-[#4E5968]'
                             }`}
                           >

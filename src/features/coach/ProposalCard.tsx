@@ -65,55 +65,71 @@ export function ProposalCard({
   const revertA2uiSurface = useWorkoutStore((s) => s.revertA2uiSurface);
   const removeA2uiSurface = useWorkoutStore((s) => s.removeA2uiSurface);
 
-  // Derive applied state directly from persisted store so sibling cards and remounts stay in sync
-  const applied = (() => {
+  // Derive applied/superseded state directly from persisted store so sibling cards, remounts, and newer revisions stay protected
+  const applyStatus: 'available' | 'applied' | 'superseded' = (() => {
     switch (proposal.kind) {
       case 'workout_plan': {
         const current = dailyWorkoutPlans[proposal.plan.dateISO];
-        return Boolean(
-          current &&
-            current.revision === proposal.plan.revision &&
-            current.generatedAt === proposal.plan.generatedAt &&
-            current.title === proposal.plan.title,
-        );
+        if (!current) return 'available';
+        if (
+          current.revision === proposal.plan.revision &&
+          current.generatedAt === proposal.plan.generatedAt &&
+          current.title === proposal.plan.title
+        ) {
+          return 'applied';
+        }
+        if (current.revision >= proposal.plan.revision) {
+          return 'superseded';
+        }
+        return 'available';
       }
       case 'meal_timeline': {
         const current = dailyMealTimelines[proposal.timeline.dateISO];
-        return Boolean(
-          current &&
-            current.revision === proposal.timeline.revision &&
-            current.updatedAt === proposal.timeline.updatedAt,
-        );
+        if (!current) return 'available';
+        if (
+          current.revision === proposal.timeline.revision &&
+          current.updatedAt === proposal.timeline.updatedAt
+        ) {
+          return 'applied';
+        }
+        if (current.revision >= proposal.timeline.revision) {
+          return 'superseded';
+        }
+        return 'available';
       }
       case 'diet_profile': {
-        return Boolean(
-          dietProfile &&
-            dietProfile.updatedAt === proposal.profile.updatedAt &&
-            dietProfile.dailyCalories === proposal.profile.dailyCalories &&
-            dietProfile.goalSummary === proposal.profile.goalSummary,
-        );
+        return dietProfile &&
+          dietProfile.updatedAt === proposal.profile.updatedAt &&
+          dietProfile.dailyCalories === proposal.profile.dailyCalories &&
+          dietProfile.goalSummary === proposal.profile.goalSummary
+          ? 'applied'
+          : 'available';
       }
       case 'cycle_direction': {
-        return activeCycle?.proposalId === proposal.proposal.proposalId;
+        return activeCycle?.proposalId === proposal.proposal.proposalId
+          ? 'applied'
+          : 'available';
       }
       case 'dynamic_form_schema': {
         const current = dynamicFormSchemas[proposal.schema.schemaId];
-        return Boolean(
-          current &&
-            current.version === proposal.schema.version &&
-            current.updatedAt === proposal.schema.updatedAt,
-        );
+        return current &&
+          current.version === proposal.schema.version &&
+          current.updatedAt === proposal.schema.updatedAt
+          ? 'applied'
+          : 'available';
       }
       case 'a2ui_surface': {
         const current = a2uiSurfaces[proposal.surface.surfaceId];
-        return Boolean(
-          current &&
-            current.revision === proposal.surface.revision &&
-            current.updatedAt === proposal.surface.updatedAt,
-        );
+        return current &&
+          current.revision === proposal.surface.revision &&
+          current.updatedAt === proposal.surface.updatedAt
+          ? 'applied'
+          : 'available';
       }
     }
   })();
+
+  const applied = applyStatus !== 'available';
 
   const handleApply = () => {
     if (applied) return;
@@ -237,8 +253,14 @@ export function ProposalCard({
         );
         const surfaceToApply = companionSurfaceProposal
           ? companionSurfaceProposal.surface
-          : !prevSurface
-            ? buildDefaultSurfaceForSchema(savedSchema)
+          : !prevSurface || prevSurface.schemaId !== savedSchema.schemaId
+            ? {
+                ...buildDefaultSurfaceForSchema(savedSchema),
+                revision: Math.max(
+                  savedSchema.version,
+                  (prevSurface?.revision ?? 0) + 1,
+                ),
+              }
             : null;
 
         let appliedSurface = false;
@@ -258,26 +280,31 @@ export function ProposalCard({
         }
 
         triggerHapticSuccess();
-        toast.success(`${SURFACE_LABELS[targetSurfaceId]}에 항목을 추가했어요`, {
-          action: {
-            label: '되돌리기',
-            onClick: () => {
-              if (prevSchema) {
-                upsertDynamicFormSchema(prevSchema);
-              } else {
-                removeDynamicFormSchema(proposal.schema.schemaId);
-              }
-              if (appliedSurface) {
-                if (prevSurface) {
-                  revertA2uiSurface(targetSurfaceId);
+        toast.success(
+          appliedSurface
+            ? `${SURFACE_LABELS[targetSurfaceId]}에 항목을 추가했어요`
+            : `${SURFACE_LABELS[targetSurfaceId]} 폼 정의를 업데이트했어요 (기존 화면 구성 유지)`,
+          {
+            action: {
+              label: '되돌리기',
+              onClick: () => {
+                if (prevSchema) {
+                  upsertDynamicFormSchema(prevSchema);
                 } else {
-                  removeA2uiSurface(targetSurfaceId);
+                  removeDynamicFormSchema(proposal.schema.schemaId);
                 }
-              }
-              toast('화면 구성을 이전 상태로 되돌렸어요');
+                if (appliedSurface) {
+                  if (prevSurface) {
+                    revertA2uiSurface(targetSurfaceId);
+                  } else {
+                    removeA2uiSurface(targetSurfaceId);
+                  }
+                }
+                toast('화면 구성을 이전 상태로 되돌렸어요');
+              },
             },
           },
-        });
+        );
         return;
       }
 
@@ -606,7 +633,11 @@ export function ProposalCard({
           {applied ? (
             <>
               <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>적용 완료</span>
+              <span>
+                {applyStatus === 'superseded'
+                  ? '이미 적용됨 (상위 수정됨)'
+                  : '적용 완료'}
+              </span>
             </>
           ) : (
             <span>{primaryCtaLabel}</span>

@@ -7,7 +7,7 @@ import {
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   AnimatedTabs,
@@ -21,7 +21,6 @@ import { A2UISurfaceSlot } from '../a2ui';
 import {
   requestGenerateTodayPlans,
   sendCoachChatMessage,
-  stopHubGeneratePolling,
 } from '../coach/chat-service';
 import { MealAdjustSheet } from './MealAdjustSheet';
 import {
@@ -67,12 +66,6 @@ export function DietView({
 
   const todayISO = getLocalTodayIso();
   const [dayOffset, setDayOffset] = useState<DayOffset>('today');
-
-  useEffect(() => {
-    return () => {
-      stopHubGeneratePolling();
-    };
-  }, []);
   const [adjustTarget, setAdjustTarget] = useState<{
     open: boolean;
     slot: MealSlot | null;
@@ -116,8 +109,8 @@ export function DietView({
 
   const handleAiRedesign = async () => {
     triggerHapticLight();
-    const ok = await requestGenerateTodayPlans('meal', selectedDateISO);
-    if (ok && !isDesktop) {
+    const res = await requestGenerateTodayPlans('meal', selectedDateISO);
+    if (res.ok && res.mode === 'chat_fallback' && !isDesktop) {
       onNavigateCoach?.();
     }
   };
@@ -342,7 +335,7 @@ export function DietView({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <span
-                        className={`shrink-0 whitespace-nowrap text-[14px] font-bold tabular-nums ${
+                        className={`min-w-0 truncate text-[14px] font-bold tabular-nums ${
                           isActive ? 'text-[#0064FF]' : 'text-[#191F28]'
                         }`}
                       >

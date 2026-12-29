@@ -340,9 +340,22 @@ export function A2UISurfaceRenderer({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const onValuesChangeRef = useRef(onValuesChange);
   onValuesChangeRef.current = onValuesChange;
+  const isDirtyRef = useRef(false);
+  const serializedInitialValues = useMemo(
+    () => JSON.stringify(initialValues ?? null),
+    [initialValues],
+  );
+  const lastSyncedInitialKeyRef = useRef<string>(serializedInitialValues);
+  const initialValuesRef = useRef(initialValues);
+  initialValuesRef.current = initialValues;
 
   useEffect(() => {
-    const nextDraft = buildInitialDynamicFormValues(formSchema, initialValues);
+    isDirtyRef.current = false;
+    lastSyncedInitialKeyRef.current = serializedInitialValues;
+    const nextDraft = buildInitialDynamicFormValues(
+      formSchema,
+      initialValuesRef.current,
+    );
     setDraftValues(nextDraft);
     setFieldErrors({});
   }, [
@@ -352,6 +365,16 @@ export function A2UISurfaceRenderer({
     formSchema?.version,
     dateISO,
   ]);
+
+  useEffect(() => {
+    if (isDirtyRef.current) return;
+    if (lastSyncedInitialKeyRef.current === serializedInitialValues) return;
+    lastSyncedInitialKeyRef.current = serializedInitialValues;
+    setDraftValues(
+      buildInitialDynamicFormValues(formSchema, initialValuesRef.current),
+    );
+    setFieldErrors({});
+  }, [serializedInitialValues, formSchema]);
 
   useEffect(() => {
     onValuesChangeRef.current?.(draftValues);
@@ -372,6 +395,7 @@ export function A2UISurfaceRenderer({
 
   const setFieldValue = (fieldKey: string, nextValue: DynamicFieldValue) => {
     if (!isSafeFieldKey(fieldKey)) return;
+    isDirtyRef.current = true;
     setDraftValues((prev) => ({
       ...prev,
       [fieldKey]: nextValue,
@@ -387,6 +411,7 @@ export function A2UISurfaceRenderer({
 
   const clearFieldValue = (fieldKey: string) => {
     if (!isSafeFieldKey(fieldKey)) return;
+    isDirtyRef.current = true;
     setDraftValues((prev) => {
       if (!Object.prototype.hasOwnProperty.call(prev, fieldKey)) return prev;
       const next = { ...prev };
@@ -436,6 +461,7 @@ export function A2UISurfaceRenderer({
       values: validation.values,
     };
 
+    isDirtyRef.current = false;
     setFieldErrors({});
     triggerHapticSuccess();
     onSubmitDynamicRecord?.(record);

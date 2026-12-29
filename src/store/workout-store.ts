@@ -45,7 +45,11 @@ import {
 } from '../domain/body-metrics';
 import { MUSCLE_GROUP_ORDER } from '../domain/volume-engine';
 import { buildDemoSeedState } from '../domain/demo-seed';
-import { calculateE1rm, extractCurrentLiftE1rms } from '../domain/e1rm-engine';
+import {
+  calculateE1rm,
+  extractCurrentLiftE1rms,
+  inferPrimaryLiftKey,
+} from '../domain/e1rm-engine';
 import { addIsoDays, getDayKeyFromIsoDate } from '../domain/fatigue-engine';
 import { clamp, roundToHalf } from '../domain/math';
 import {
@@ -2980,6 +2984,12 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         const storedSurface = cloneDeep(parsed.data);
         commitPersisted((state) => {
           const prevSurface = state.a2uiSurfaces[storedSurface.surfaceId];
+          if (
+            prevSurface &&
+            JSON.stringify(prevSurface) === JSON.stringify(storedSurface)
+          ) {
+            return null;
+          }
           const prevHistory =
             state.a2uiSurfaceHistory[storedSurface.surfaceId] ?? [];
           const nextHistory = prevSurface
@@ -3280,6 +3290,8 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         const cleanExercises: WeightExerciseLog[] = [];
 
         for (const ex of input.exercises) {
+          const resolvedLiftKey =
+            ex.liftKey ?? inferPrimaryLiftKey(ex.exerciseId, ex.exerciseName);
           const completedSets: CompletedSetLog[] = [];
           for (const set of ex.sets) {
             if (!set.completed) continue;
@@ -3301,6 +3313,14 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 : Number.isFinite(set.rir)
                   ? clamp(Number(set.rir.toFixed(1)), 0, 10)
                   : null;
+            const computedE1rm =
+              set.e1rmKg !== undefined &&
+              Number.isFinite(set.e1rmKg) &&
+              set.e1rmKg > 0
+                ? Number(set.e1rmKg.toFixed(2))
+                : resolvedLiftKey && safeWeight > 0 && safeReps > 0
+                  ? calculateE1rm(safeWeight, safeReps, safeRir ?? 0)
+                  : undefined;
             completedSetCount += 1;
             totalTonnage += safeWeight * safeReps;
             completedSets.push({
@@ -3313,14 +3333,15 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 : {}),
               rir: safeRir,
               completed: true,
-              ...(set.e1rmKg !== undefined && Number.isFinite(set.e1rmKg) && set.e1rmKg >= 0
-                ? { e1rmKg: Number(set.e1rmKg.toFixed(2)) }
+              ...(computedE1rm !== undefined && computedE1rm > 0
+                ? { e1rmKg: computedE1rm }
                 : {}),
             });
           }
           if (completedSets.length === 0) continue;
           cleanExercises.push({
             ...ex,
+            ...(resolvedLiftKey ? { liftKey: resolvedLiftKey } : {}),
             sets: completedSets,
           });
         }

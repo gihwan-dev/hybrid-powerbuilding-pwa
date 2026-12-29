@@ -1,6 +1,7 @@
 import type {
   A2UISurface,
   ChatMessage,
+  DailyMealTimeline,
   DailyWorkoutPlan,
   DynamicFormSchemaDef,
 } from '@liftlog/sync-protocol';
@@ -31,6 +32,7 @@ import {
   CycleConsultView,
   requestGenerateTodayPlans,
   stopAllHubPolling,
+  syncLocalHubChatAndV3State,
 } from '../../coach';
 
 const SAMPLE_DATE = '2026-12-29';
@@ -372,8 +374,8 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     );
 
     expect(useWorkoutStore.getState().dailyWorkoutPlans[SAMPLE_DATE]).toBeUndefined();
-    const ok = await requestGenerateTodayPlans('workout', SAMPLE_DATE);
-    expect(ok).toBe(true);
+    const res = await requestGenerateTodayPlans('workout', SAMPLE_DATE);
+    expect(res).toEqual({ ok: true, mode: 'local_hub' });
 
     await act(async () => {
       vi.advanceTimersByTime(2_100);
@@ -594,5 +596,478 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     // CycleConsultView displays customAreas pain (목 통증 NRS 6)
     render(<CycleConsultView open onClose={() => undefined} />);
     expect(screen.getByText('목 통증 NRS 6')).toBeInTheDocument();
+  });
+
+  it('R2-H1: local hub 202 generate stays on current tab and keeps polling across tab switches until App unmounts', async () => {
+    vi.spyOn(hubLocalClient, 'detectLocalHub').mockResolvedValue({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    let ready = false;
+    vi.spyOn(hubLocalClient, 'generateTodayPlans').mockResolvedValue({
+      accepted: true,
+      status: 'queued',
+      dateISO: SAMPLE_DATE,
+      scope: 'workout',
+    });
+    const v3Spy = vi
+      .spyOn(hubLocalClient, 'getV3State')
+      .mockImplementation(async () => {
+        const dailyWorkoutPlans: Record<string, DailyWorkoutPlan> = ready
+          ? { [SAMPLE_DATE]: SAMPLE_PLAN }
+          : {};
+        return {
+          dailyWorkoutPlans,
+          dailyMealTimelines: {},
+          dietProfile: null,
+          a2uiSurfaces: {},
+          dynamicFormSchemas: {},
+          recentDynamicRecords: [],
+          lastPulledSeq: ready ? 2 : 1,
+        };
+      });
+
+    const { unmount } = render(<App />);
+
+    // Click "AI로 오늘 운동 생성" on TodayView (mobile)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'AI로 오늘 운동 생성' }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Must remain on TodayView (NOT forced to AI Coach tab)
+    expect(
+      screen.getByRole('heading', { name: '12월 29일 화요일' }),
+    ).toBeInTheDocument();
+
+    // Switch to Diet tab -> TodayView unmounts, but App-level polling continues
+    const nav = screen.getByRole('navigation', { name: '주요 메뉴' });
+    fireEvent.click(within(nav).getByRole('button', { name: '식단' }));
+    expect(
+      screen.getByRole('heading', { name: '오늘 식단 시간표' }),
+    ).toBeInTheDocument();
+
+    ready = true;
+    await act(async () => {
+      vi.advanceTimersByTime(2_100);
+      await Promise.resolve();
+    });
+    expect(
+      useWorkoutStore.getState().dailyWorkoutPlans[SAMPLE_DATE]?.title,
+    ).toBe('상체 푸시 집중');
+
+    // Unmounting App ensures no further polls run
+    const callsAfterComplete = v3Spy.mock.calls.length;
+    unmount();
+    await act(async () => {
+      vi.advanceTimersByTime(6_000);
+      await Promise.resolve();
+    });
+    expect(v3Spy.mock.calls.length).toBe(callsAfterComplete);
+  });
+
+  it('R2-M1: skips duplicate a2uiSurfaceHistory on identical upsert and syncs only newer V3 state + recentDynamicRecords', async () => {
+    const store = useWorkoutStore.getState();
+    store.upsertA2uiSurface(SHOULDER_SURFACE);
+    expect(useWorkoutStore.getState().a2uiSurfaceHistory.checkin_form ?? []).toHaveLength(0);
+
+    // Identical surface repeated upsert must NOT pollute history
+    store.upsertA2uiSurface({ ...SHOULDER_SURFACE });
+    store.upsertA2uiSurface({ ...SHOULDER_SURFACE });
+    expect(useWorkoutStore.getState().a2uiSurfaceHistory.checkin_form ?? []).toHaveLength(0);
+
+    // Local revision 2 workout plan should NOT be overwritten by older remote revision 1
+    const localNewerPlan: DailyWorkoutPlan = {
+      ...SAMPLE_PLAN,
+      revision: 2,
+      title: '로컬 최신 루틴',
+      generatedAt: '2026-12-29T10:30:00.000Z',
+    };
+    store.upsertDailyWorkoutPlan(localNewerPlan);
+
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: { [SAMPLE_DATE]: SAMPLE_PLAN },
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: { checkin_form: SHOULDER_SURFACE },
+      dynamicFormSchemas: { shoulder_checkin: SHOULDER_SCHEMA },
+      recentDynamicRecords: [
+        {
+          recordId: 'dyn_remote_1',
+          schemaId: 'shoulder_checkin',
+          schemaVersion: 1,
+          dateISO: SAMPLE_DATE,
+          recordedAt: '2026-12-29T10:00:00.000Z',
+          values: { shoulderPain: 3 },
+        },
+      ],
+      lastPulledSeq: 10,
+    });
+
+    await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+
+    expect(
+      useWorkoutStore.getState().dailyWorkoutPlans[SAMPLE_DATE]?.title,
+    ).toBe('로컬 최신 루틴');
+    expect(
+      useWorkoutStore.getState().a2uiSurfaceHistory.checkin_form ?? [],
+    ).toHaveLength(0);
+    expect(
+      useWorkoutStore
+        .getState()
+        .dynamicRecords.some((r) => r.recordId === 'dyn_remote_1'),
+    ).toBe(true);
+  });
+
+  it('R2-M2: preserves dynamic workout sets and weight across mobile AI swap and keeps session open on desktop AI swap', async () => {
+    useWorkoutStore.getState().upsertDailyWorkoutPlan(SAMPLE_PLAN);
+
+    // 1) Mobile flow: swap minimizes to coach with resume banner and preserves progress
+    createMatchMediaController(false);
+    const { unmount } = render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
+    let session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    const weightInput = within(session).getByLabelText(
+      '인클라인 덤벨 프레스 1세트 무게',
+    );
+    fireEvent.change(weightInput, { target: { value: '30' } });
+    fireEvent.click(
+      within(session).getByRole('button', {
+        name: '인클라인 덤벨 프레스 1세트 완료',
+      }),
+    );
+
+    fireEvent.click(within(session).getByRole('button', { name: 'AI 종목 교체' }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Minimized to Coach tab with resume banner
+    expect(
+      screen.queryByRole('region', { name: '동적 오늘의 운동 실행' }),
+    ).not.toBeInTheDocument();
+    const resumeBanner = screen.getByRole('region', {
+      name: '진행 중인 운동 배너',
+    });
+    expect(within(resumeBanner).getByText('1/2세트 완료')).toBeInTheDocument();
+
+    fireEvent.click(
+      within(resumeBanner).getByRole('button', {
+        name: '진행 중인 운동 이어하기',
+      }),
+    );
+    session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    expect(
+      within(session).getByLabelText('인클라인 덤벨 프레스 1세트 무게'),
+    ).toHaveValue(30);
+    expect(
+      within(session).getByRole('button', {
+        name: '인클라인 덤벨 프레스 1세트 완료',
+      }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    unmount();
+
+    // 2) Desktop flow: AI swap keeps workout session open while sending to right ChatPanel
+    createMatchMediaController(true);
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
+    const desktopSession = screen.getByRole('region', {
+      name: '동적 오늘의 운동 실행',
+    });
+    fireEvent.click(
+      within(desktopSession).getByRole('button', {
+        name: '인클라인 덤벨 프레스 1세트 완료',
+      }),
+    );
+    fireEvent.click(
+      within(desktopSession).getByRole('button', { name: 'AI 종목 교체' }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Workout session remains open on desktop and set 1 stays checked
+    expect(
+      screen.getByRole('region', { name: '동적 오늘의 운동 실행' }),
+    ).toBeInTheDocument();
+    expect(
+      within(desktopSession).getByRole('button', {
+        name: '인클라인 덤벨 프레스 1세트 완료',
+      }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    expect(
+      useWorkoutStore
+        .getState()
+        .chatMessages.some((m) => m.text.includes('대체 종목')),
+    ).toBe(true);
+  });
+
+  it('R2-M3: sorts Dashboard 14-day joint safety badges by maxScore descending so custom NRS 8 is prioritized with +1 overflow badge', () => {
+    useWorkoutStore.getState().saveBodyCheckIn({
+      dateISO: SAMPLE_DATE,
+      jointPain: [
+        { area: 'knee', score: 1 },
+        { area: 'lower_back', score: 1 },
+        { area: 'wrist', score: 1 },
+      ],
+    });
+    const neckSchema: DynamicFormSchemaDef = {
+      schemaId: 'neck_pain_schema',
+      version: 1,
+      title: '목 통증 체크',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: '2026-12-29T08:00:00.000Z',
+      updatedAt: '2026-12-29T08:00:00.000Z',
+      fields: [
+        {
+          key: 'neckPain',
+          label: '목 통증',
+          type: 'nrs_0_10',
+          safetyTag: 'joint_pain',
+          bodyRegion: '목',
+        },
+      ],
+    };
+    useWorkoutStore.getState().upsertDynamicFormSchema(neckSchema);
+    useWorkoutStore.getState().saveDynamicRecord({
+      schemaId: 'neck_pain_schema',
+      schemaVersion: 1,
+      dateISO: SAMPLE_DATE,
+      recordedAt: '2026-12-29T09:00:00.000Z',
+      values: { neckPain: 8 },
+    });
+
+    render(<App />);
+    const nav = screen.getByRole('navigation', { name: '주요 메뉴' });
+    fireEvent.click(within(nav).getByRole('button', { name: '대시보드' }));
+
+    const jointCard = screen.getByLabelText('14일 관절 안전');
+    const badgeTexts = Array.from(jointCard.querySelectorAll('span'))
+      .map((el) => el.textContent?.trim() ?? '')
+      .filter((txt) => txt !== '14일 관절 안전');
+
+    expect(badgeTexts[0]).toBe('목 통증 부하 중단 권고 (NRS 8)');
+    expect(badgeTexts).toContain('+1');
+    expect(badgeTexts).toHaveLength(4);
+  });
+
+  it('R2-L2: applies min-w-0 truncate without shrink-0 on DietView slot header label', () => {
+    const longLabelTimeline: DailyMealTimeline = {
+      dateISO: SAMPLE_DATE,
+      revision: 1,
+      targetCalories: 2100,
+      targetCarbsG: 200,
+      targetProteinG: 150,
+      targetFatG: 60,
+      updatedAt: '2026-12-29T08:00:00.000Z',
+      slots: [
+        {
+          slotId: 'slot_long',
+          timeHHMM: '18:30',
+          label: '운동 직후 고단백 회복 저녁 식사 아주 긴 이름 테스트',
+          status: 'upcoming',
+          items: [
+            {
+              name: '닭가슴살 샐러드',
+              amountText: '1인분',
+              calories: 480,
+              carbsG: 40,
+              proteinG: 45,
+              fatG: 12,
+            },
+          ],
+        },
+      ],
+    };
+    useWorkoutStore.getState().upsertDailyMealTimeline(longLabelTimeline);
+    render(<App />);
+    const nav = screen.getByRole('navigation', { name: '주요 메뉴' });
+    fireEvent.click(within(nav).getByRole('button', { name: '식단' }));
+
+    const headerSpan = screen.getByText(
+      '18:30 운동 직후 고단백 회복 저녁 식사 아주 긴 이름 테스트',
+    );
+    expect(headerSpan.className).toContain('min-w-0');
+    expect(headerSpan.className).toContain('truncate');
+    expect(headerSpan.className).not.toContain('shrink-0');
+  });
+
+  it('R2-L3: records primary lift liftKey and e1rmKg on dynamic workout completion to update PRs and relative strength', () => {
+    const benchPlan: DailyWorkoutPlan = {
+      ...SAMPLE_PLAN,
+      title: '벤치 스트렝스 데이',
+      exercises: [
+        {
+          exerciseId: 'barbell_bench_press',
+          name: '바벨 벤치프레스',
+          muscleGroup: 'chest',
+          sets: 1,
+          repsRange: '5회',
+          targetRir: 1,
+          suggestedWeightKg: 110,
+          restSeconds: 120,
+          alternatives: [],
+        },
+      ],
+    };
+    useWorkoutStore.getState().upsertDailyWorkoutPlan(benchPlan);
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
+    const session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    fireEvent.click(
+      within(session).getByRole('button', {
+        name: '바벨 벤치프레스 1세트 완료',
+      }),
+    );
+    fireEvent.click(
+      within(session).getByRole('button', {
+        name: '운동 완료하고 AI 피드백 받기',
+      }),
+    );
+
+    const savedLog = useWorkoutStore.getState().weightLogs[0];
+    expect(savedLog?.exercises[0]?.liftKey).toBe('bench');
+    expect(savedLog?.exercises[0]?.sets[0]?.e1rmKg).toBeGreaterThan(120);
+    expect(
+      useWorkoutStore
+        .getState()
+        .lastCompletedSummary?.newPrLabels.some((lbl) => lbl.includes('벤치')),
+    ).toBe(true);
+  });
+
+  it('R2-L1 & R2-L4: protects superseded meal proposals, handles standalone schema surface creation, and syncs clean A2UI initialValues', () => {
+    const mealTimelineRev1: DailyMealTimeline = {
+      dateISO: SAMPLE_DATE,
+      revision: 1,
+      targetCalories: 2100,
+      targetCarbsG: 200,
+      targetProteinG: 150,
+      targetFatG: 60,
+      updatedAt: '2026-12-29T08:00:00.000Z',
+      slots: [
+        {
+          slotId: 'slot_1',
+          timeHHMM: '12:00',
+          label: '점심',
+          status: 'upcoming',
+          items: [
+            {
+              name: '닭가슴살',
+              amountText: '150g',
+              calories: 250,
+              carbsG: 0,
+              proteinG: 46,
+              fatG: 5,
+            },
+          ],
+        },
+      ],
+    };
+
+    const msg: ChatMessage = {
+      messageId: 'msg_r2_l4',
+      role: 'assistant',
+      text: '식단과 체크인 스키마를 제안해요.',
+      createdAt: '2026-12-29T08:05:00.000Z',
+      proposals: [
+        {
+          kind: 'meal_timeline',
+          proposalId: 'prop_meal_rev1',
+          summary: '점심 식단 제안',
+          timeline: mealTimelineRev1,
+        },
+        {
+          kind: 'dynamic_form_schema',
+          proposalId: 'prop_schema_only',
+          summary: '어깨 체크인 스키마 단독',
+          schema: SHOULDER_SCHEMA,
+        },
+      ],
+    };
+    useWorkoutStore.getState().appendChatMessage(msg);
+
+    // Pre-populate checkin_form with a DIFFERENT schemaId to verify L1 creates default surface for new schemaId
+    useWorkoutStore.getState().upsertA2uiSurface({
+      ...SHOULDER_SURFACE,
+      schemaId: 'other_schema',
+      revision: 1,
+    });
+
+    // Local timeline already bumped to revision 2 (user checked off meal)
+    useWorkoutStore.getState().upsertDailyMealTimeline({
+      ...mealTimelineRev1,
+      revision: 2,
+      updatedAt: '2026-12-29T09:00:00.000Z',
+      slots: [{ ...mealTimelineRev1.slots[0]!, status: 'completed' }],
+    });
+
+    const { unmount } = render(<ChatPanel variant="page" />);
+    // Superseded meal proposal must be disabled with protection label
+    const supersededBtn = screen.getByRole('button', {
+      name: '이미 적용됨 (상위 수정됨)',
+    });
+    expect(supersededBtn).toBeDisabled();
+
+    // Standalone dynamic_form_schema replaces different schemaId surface cleanly
+    fireEvent.click(
+      screen.getByRole('button', { name: '화면에 바로 추가하기' }),
+    );
+    expect(
+      useWorkoutStore.getState().a2uiSurfaces.checkin_form?.schemaId,
+    ).toBe('shoulder_checkin');
+    unmount();
+
+    // L4: A2UISurfaceRenderer syncs initialValues while clean (dirty=false), preserves edits once dirty=true
+    const { rerender } = render(
+      <A2UISurfaceRenderer
+        surface={SHOULDER_SURFACE}
+        formSchema={SHOULDER_SCHEMA}
+        dateISO={SAMPLE_DATE}
+        initialValues={undefined}
+      />,
+    );
+    expect(
+      screen.getByRole('button', { name: '어깨 통증 (NRS) 4점' }),
+    ).toHaveAttribute('aria-pressed', 'false');
+
+    rerender(
+      <A2UISurfaceRenderer
+        surface={SHOULDER_SURFACE}
+        formSchema={SHOULDER_SCHEMA}
+        dateISO={SAMPLE_DATE}
+        initialValues={{ shoulderPain: 4 }}
+      />,
+    );
+    expect(
+      screen.getByRole('button', { name: '어깨 통증 (NRS) 4점' }),
+    ).toHaveAttribute('aria-pressed', 'true');
+
+    // User edits to 7 -> dirty=true -> external initialValues change must NOT overwrite 7
+    fireEvent.click(screen.getByRole('button', { name: '어깨 통증 (NRS) 7점' }));
+    rerender(
+      <A2UISurfaceRenderer
+        surface={SHOULDER_SURFACE}
+        formSchema={SHOULDER_SCHEMA}
+        dateISO={SAMPLE_DATE}
+        initialValues={{ shoulderPain: 2 }}
+      />,
+    );
+    expect(
+      screen.getByRole('button', { name: '어깨 통증 (NRS) 7점' }),
+    ).toHaveAttribute('aria-pressed', 'true');
   });
 });

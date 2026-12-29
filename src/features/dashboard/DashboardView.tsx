@@ -145,17 +145,23 @@ export function DashboardView({
   );
 
   const combinedPainBadges = useMemo(() => {
-    const standard = bodyMetrics.jointPain14d.areas.map((item) => ({
-      key: `std_${item.area}`,
-      label: `${item.label} ${item.safetyLabel} (NRS ${item.maxScore})`,
-      level: item.safetyLevel,
-    }));
-    const custom = (bodyMetrics.jointPain14d.customAreas ?? []).map((item) => ({
-      key: `custom_${item.bodyRegion}`,
-      label: `${item.label} ${item.safetyLabel} (NRS ${item.maxScore})`,
-      level: item.safetyLevel,
-    }));
-    return [...standard, ...custom];
+    const standard = bodyMetrics.jointPain14d.areas
+      .filter((item) => item.maxScore > 0)
+      .map((item) => ({
+        key: `std_${item.area}`,
+        label: `${item.label} ${item.safetyLabel} (NRS ${item.maxScore})`,
+        level: item.safetyLevel,
+        maxScore: item.maxScore,
+      }));
+    const custom = (bodyMetrics.jointPain14d.customAreas ?? [])
+      .filter((item) => item.maxScore > 0)
+      .map((item) => ({
+        key: `custom_${item.bodyRegion}`,
+        label: `${item.label} ${item.safetyLabel} (NRS ${item.maxScore})`,
+        level: item.safetyLevel,
+        maxScore: item.maxScore,
+      }));
+    return [...standard, ...custom].sort((a, b) => b.maxScore - a.maxScore);
   }, [bodyMetrics.jointPain14d]);
 
   const avgRelativeStrength = Number(
@@ -325,14 +331,21 @@ export function DashboardView({
             </span>
             <div className="flex flex-wrap gap-1 tabular-nums">
               {combinedPainBadges.length > 0 ? (
-                combinedPainBadges.slice(0, 3).map((badge) => (
-                  <span
-                    key={badge.key}
-                    className={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-bold ${PAIN_BADGE_STYLE[badge.level]}`}
-                  >
-                    {badge.label}
-                  </span>
-                ))
+                <>
+                  {combinedPainBadges.slice(0, 3).map((badge) => (
+                    <span
+                      key={badge.key}
+                      className={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-bold ${PAIN_BADGE_STYLE[badge.level]}`}
+                    >
+                      {badge.label}
+                    </span>
+                  ))}
+                  {combinedPainBadges.length > 3 ? (
+                    <span className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-[#6B7684]">
+                      +{combinedPainBadges.length - 3}
+                    </span>
+                  ) : null}
+                </>
               ) : (
                 <span className="inline-flex items-center rounded-full bg-[#E8F8F0] px-2.5 py-1 text-[11px] font-bold text-[#03B26C]">
                   통증 없음 (안전)

@@ -11,7 +11,12 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AppToaster, Toast, triggerHapticLight } from './components/ui';
-import { ChatPanel, CoachView, CycleConsultView } from './features/coach';
+import {
+  ChatPanel,
+  CoachView,
+  CycleConsultView,
+  stopHubGeneratePolling,
+} from './features/coach';
 import { DashboardView } from './features/dashboard';
 import { DietView } from './features/diet';
 import { HubView } from './features/hub';
@@ -21,7 +26,9 @@ import {
   DynamicWorkoutSession,
   WorkoutCompleteView,
   WorkoutHistoryView,
+  createDynamicWorkoutDraft,
   type CompletedDynamicWorkoutResult,
+  type DynamicWorkoutDraft,
 } from './features/workout';
 import { useGitHubAutoSync } from './hooks/useGitHubAutoSync';
 import { useIsDesktop } from './hooks/useIsDesktop';
@@ -77,8 +84,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('today');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isDesktopConsultOpen, setIsDesktopConsultOpen] = useState(false);
-  const [activeWorkoutPlan, setActiveWorkoutPlan] =
-    useState<DailyWorkoutPlan | null>(null);
+  const [activeWorkoutDraft, setActiveWorkoutDraft] =
+    useState<DynamicWorkoutDraft | null>(null);
+  const [isWorkoutOverlayOpen, setIsWorkoutOverlayOpen] = useState(false);
   const [completedWorkoutResult, setCompletedWorkoutResult] =
     useState<CompletedDynamicWorkoutResult | null>(null);
   const [deferredInstallPrompt, setDeferredInstallPrompt] =
@@ -116,6 +124,12 @@ export default function App() {
       cancelled = true;
     };
   }, [setHubDetection]);
+
+  useEffect(() => {
+    return () => {
+      stopHubGeneratePolling();
+    };
+  }, []);
 
   useEffect(() => {
     const handleBeforeInstallPrompt = (event: Event) => {
@@ -208,8 +222,22 @@ export default function App() {
       ? '허브 설정 따름'
       : '허브 미연결';
 
+  const handleStartOrResumeWorkout = useCallback(
+    (plan: DailyWorkoutPlan) => {
+      setActiveWorkoutDraft((prev) =>
+        prev && prev.plan.dateISO === plan.dateISO
+          ? prev
+          : createDynamicWorkoutDraft(plan),
+      );
+      setIsWorkoutOverlayOpen(true);
+    },
+    [],
+  );
+
+  const isWorkoutSessionVisible =
+    Boolean(activeWorkoutDraft) && isWorkoutOverlayOpen;
   const isOverlayActive =
-    Boolean(activeWorkoutPlan) || Boolean(completedWorkoutResult);
+    isWorkoutSessionVisible || Boolean(completedWorkoutResult);
   const isBackgroundInert = isSettingsOpen || isOverlayActive;
   const effectiveDesktopTab: DesktopTab =
     activeTab === 'coach' ? 'today' : (activeTab as DesktopTab);
@@ -217,6 +245,58 @@ export default function App() {
     activeTab === 'history' || activeTab === 'hub'
       ? 'today'
       : (activeTab as MobileTab);
+
+  const renderResumeWorkoutBanner = () => {
+    if (!activeWorkoutDraft || isWorkoutOverlayOpen) return null;
+    const completedSets = activeWorkoutDraft.exercises.reduce(
+      (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
+      0,
+    );
+    const totalSets = activeWorkoutDraft.exercises.reduce(
+      (sum, ex) => sum + ex.sets.length,
+      0,
+    );
+    return (
+      <div
+        role="region"
+        aria-label="진행 중인 운동 배너"
+        className="mx-auto mt-3 w-full max-w-md px-4 lg:max-w-none lg:px-7"
+      >
+        <div className="flex items-center justify-between gap-2 rounded-[16px] bg-[#E8F3FF] px-4 py-3">
+          <div className="min-w-0">
+            <p className="truncate text-[13px] font-bold text-[#0064FF]">
+              {activeWorkoutDraft.plan.title}
+            </p>
+            <p className="text-[12px] font-semibold text-[#4E5968] tabular-nums">
+              {completedSets}/{totalSets}세트 완료
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                triggerHapticLight();
+                setIsWorkoutOverlayOpen(true);
+              }}
+              className="min-h-9 cursor-pointer whitespace-nowrap rounded-[10px] bg-[#0064FF] px-3 text-[12px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
+            >
+              진행 중인 운동 이어하기
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                triggerHapticLight();
+                setActiveWorkoutDraft(null);
+              }}
+              className="min-h-9 cursor-pointer whitespace-nowrap rounded-[10px] bg-white px-2.5 text-[12px] font-semibold text-[#6B7684] transition-colors hover:bg-[#F2F4F6]"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   const renderMainContent = (tab: AppTab) => {
     switch (tab) {
@@ -247,7 +327,8 @@ export default function App() {
             onOpenSettings={handleOpenSettings}
             onNavigateCoach={navigateToCoach}
             onNavigateDiet={navigateToDiet}
-            onStartWorkout={(plan) => setActiveWorkoutPlan(plan)}
+            onStartWorkout={handleStartOrResumeWorkout}
+            hasActiveWorkoutDraft={Boolean(activeWorkoutDraft)}
             isWorkoutOverlayActive={isOverlayActive}
           />
         );
@@ -256,12 +337,13 @@ export default function App() {
 
   return (
     <div className="min-h-dvh bg-[#F2F4F6] text-[#191F28]">
-      <div
-        inert={isBackgroundInert || undefined}
-        aria-hidden={isBackgroundInert || undefined}
-      >
-        {isDesktop ? (
-          <div className="flex h-screen w-full overflow-hidden">
+      {isDesktop ? (
+        <div className="flex h-screen w-full overflow-hidden">
+          <div
+            inert={isBackgroundInert || undefined}
+            aria-hidden={isBackgroundInert || undefined}
+            className="flex min-w-0 flex-1 overflow-hidden"
+          >
             {/* 1. Left Sidebar (240px) */}
             <aside
               aria-label="데스크톱 사이드바"
@@ -365,73 +447,82 @@ export default function App() {
             {/* 2. Center Main Column */}
             <div className="min-w-0 flex-1 overflow-y-auto">
               <OtaUpdateBanner />
+              {renderResumeWorkoutBanner()}
               {renderMainContent(effectiveDesktopTab)}
             </div>
-
-            {/* 3. Right Persistent AI Coach Chat Panel (380px) */}
-            <aside
-              aria-label="우측 AI 코치 채팅 패널"
-              className="w-[380px] shrink-0 bg-white shadow-[-1px_0_0_#E5E8EB]"
-            >
-              <ChatPanel
-                variant="sidebar"
-                onOpenCycleConsult={() => setIsDesktopConsultOpen(true)}
-              />
-            </aside>
           </div>
-        ) : (
-          <>
-            <div className="mx-auto flex w-full max-w-md items-start justify-center">
-              <div className="w-full min-w-0 flex-1">
-                <OtaUpdateBanner />
-                {renderMainContent(effectiveMobileTab)}
-              </div>
-            </div>
 
-            <nav
-              aria-label="주요 메뉴"
-              className="fixed inset-x-0 bottom-0 z-30 border-t border-[#E5E8EB]/80 bg-white/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-sm"
-            >
-              <div className="mx-auto grid max-w-md grid-cols-4 gap-1 px-2 py-1.5">
-                {MOBILE_NAV_ITEMS.map(({ id, label, Icon }) => {
-                  const isActive = effectiveMobileTab === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      aria-current={isActive ? 'page' : undefined}
-                      onClick={() => {
-                        triggerHapticLight();
-                        setActiveTab(id);
-                      }}
-                      className={`relative z-10 flex min-h-12 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[14px] px-1.5 py-1 text-[11px] font-bold transition-colors active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
-                        isActive
-                          ? 'text-white'
-                          : 'text-[#6B7684] hover:text-[#191F28]'
-                      }`}
-                    >
-                      {isActive ? (
-                        <motion.span
-                          layoutId="mobile-bottom-nav-indicator"
-                          aria-hidden="true"
-                          transition={
-                            shouldReduceMotion
-                              ? { duration: 0.01 }
-                              : { type: 'spring', stiffness: 420, damping: 34 }
-                          }
-                          className="absolute inset-0 -z-10 rounded-[14px] bg-[#0064FF]"
-                        />
-                      ) : null}
-                      <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-                      <span className="whitespace-nowrap">{label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </nav>
-          </>
-        )}
-      </div>
+          {/* 3. Right Persistent AI Coach Chat Panel (380px) */}
+          <aside
+            aria-label="우측 AI 코치 채팅 패널"
+            inert={isSettingsOpen || Boolean(completedWorkoutResult) || undefined}
+            aria-hidden={
+              isSettingsOpen || Boolean(completedWorkoutResult) || undefined
+            }
+            className="w-[380px] shrink-0 bg-white shadow-[-1px_0_0_#E5E8EB]"
+          >
+            <ChatPanel
+              variant="sidebar"
+              onOpenCycleConsult={() => setIsDesktopConsultOpen(true)}
+            />
+          </aside>
+        </div>
+      ) : (
+        <div
+          inert={isBackgroundInert || undefined}
+          aria-hidden={isBackgroundInert || undefined}
+        >
+          <div className="mx-auto flex w-full max-w-md items-start justify-center">
+            <div className="w-full min-w-0 flex-1">
+              <OtaUpdateBanner />
+              {renderResumeWorkoutBanner()}
+              {renderMainContent(effectiveMobileTab)}
+            </div>
+          </div>
+
+          <nav
+            aria-label="주요 메뉴"
+            className="fixed inset-x-0 bottom-0 z-30 border-t border-[#E5E8EB]/80 bg-white/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-sm"
+          >
+            <div className="mx-auto grid max-w-md grid-cols-4 gap-1 px-2 py-1.5">
+              {MOBILE_NAV_ITEMS.map(({ id, label, Icon }) => {
+                const isActive = effectiveMobileTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => {
+                      triggerHapticLight();
+                      setActiveTab(id);
+                    }}
+                    className={`relative z-10 flex min-h-12 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[14px] px-1.5 py-1 text-[11px] font-bold transition-colors active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
+                      isActive
+                        ? 'text-white'
+                        : 'text-[#6B7684] hover:text-[#191F28]'
+                    }`}
+                  >
+                    {isActive ? (
+                      <motion.span
+                        layoutId="mobile-bottom-nav-indicator"
+                        aria-hidden="true"
+                        transition={
+                          shouldReduceMotion
+                            ? { duration: 0.01 }
+                            : { type: 'spring', stiffness: 420, damping: 34 }
+                        }
+                        className="absolute inset-0 -z-10 rounded-[14px] bg-[#0064FF]"
+                      />
+                    ) : null}
+                    <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span className="whitespace-nowrap">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        </div>
+      )}
 
       <SettingsDrawer
         open={isSettingsOpen}
@@ -445,16 +536,23 @@ export default function App() {
         onClose={() => setIsDesktopConsultOpen(false)}
       />
 
-      {activeWorkoutPlan ? (
+      {activeWorkoutDraft && isWorkoutOverlayOpen ? (
         <DynamicWorkoutSession
-          plan={activeWorkoutPlan}
-          onBack={() => setActiveWorkoutPlan(null)}
+          plan={activeWorkoutDraft.plan}
+          draft={activeWorkoutDraft}
+          onChangeDraft={(updater) =>
+            setActiveWorkoutDraft((prev) => (prev ? updater(prev) : prev))
+          }
+          onBack={() => setIsWorkoutOverlayOpen(false)}
           onNavigateCoach={() => {
-            setActiveWorkoutPlan(null);
-            if (!isDesktop) setActiveTab('coach');
+            if (!isDesktop) {
+              setIsWorkoutOverlayOpen(false);
+              setActiveTab('coach');
+            }
           }}
           onCompleted={(result) => {
-            setActiveWorkoutPlan(null);
+            setActiveWorkoutDraft(null);
+            setIsWorkoutOverlayOpen(false);
             setCompletedWorkoutResult(result);
           }}
         />

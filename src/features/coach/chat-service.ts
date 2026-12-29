@@ -48,32 +48,108 @@ export function stopAllHubPolling(): void {
   stopHubGeneratePolling();
 }
 
+function isNewerRevision(
+  remoteRev: number,
+  remoteTs: string,
+  localRev: number | undefined,
+  localTs: string | undefined,
+): boolean {
+  if (localRev === undefined) return true;
+  if (remoteRev > localRev) return true;
+  if (remoteRev < localRev) return false;
+  return Boolean(localTs && remoteTs > localTs);
+}
+
 export async function syncLocalHubChatAndV3State(
   baseUrl: string,
 ): Promise<void> {
-  const store = useWorkoutStore.getState();
   const [chatRes, v3State] = await Promise.all([
     hubLocalClient.getChatMessages(baseUrl, 80),
     hubLocalClient.getV3State(baseUrl, 50),
   ]);
 
+  const store = useWorkoutStore.getState();
+
   for (const msg of chatRes.messages) {
     store.appendChatMessage(msg);
   }
   for (const plan of Object.values(v3State.dailyWorkoutPlans)) {
-    store.upsertDailyWorkoutPlan(plan);
+    const localPlan = useWorkoutStore.getState().dailyWorkoutPlans[plan.dateISO];
+    if (
+      isNewerRevision(
+        plan.revision,
+        plan.generatedAt,
+        localPlan?.revision,
+        localPlan?.generatedAt,
+      )
+    ) {
+      store.upsertDailyWorkoutPlan(plan);
+    }
   }
   for (const timeline of Object.values(v3State.dailyMealTimelines)) {
-    store.upsertDailyMealTimeline(timeline);
+    const localTimeline =
+      useWorkoutStore.getState().dailyMealTimelines[timeline.dateISO];
+    if (
+      isNewerRevision(
+        timeline.revision,
+        timeline.updatedAt,
+        localTimeline?.revision,
+        localTimeline?.updatedAt,
+      )
+    ) {
+      store.upsertDailyMealTimeline(timeline);
+    }
   }
   if (v3State.dietProfile) {
-    store.setDietProfile(v3State.dietProfile);
+    const localProfile = useWorkoutStore.getState().dietProfile;
+    if (
+      !localProfile ||
+      v3State.dietProfile.updatedAt > localProfile.updatedAt
+    ) {
+      store.setDietProfile(v3State.dietProfile);
+    }
   }
   for (const schema of Object.values(v3State.dynamicFormSchemas)) {
-    store.upsertDynamicFormSchema(schema);
+    const localSchema =
+      useWorkoutStore.getState().dynamicFormSchemas[schema.schemaId];
+    if (
+      isNewerRevision(
+        schema.version,
+        schema.updatedAt,
+        localSchema?.version,
+        localSchema?.updatedAt,
+      )
+    ) {
+      store.upsertDynamicFormSchema(schema);
+    }
   }
   for (const surface of Object.values(v3State.a2uiSurfaces)) {
-    store.upsertA2uiSurface(surface);
+    const localSurface =
+      useWorkoutStore.getState().a2uiSurfaces[surface.surfaceId];
+    if (
+      isNewerRevision(
+        surface.revision,
+        surface.updatedAt,
+        localSurface?.revision,
+        localSurface?.updatedAt,
+      )
+    ) {
+      store.upsertA2uiSurface(surface);
+    }
+  }
+  for (const record of v3State.recentDynamicRecords ?? []) {
+    const localRecords = useWorkoutStore.getState().dynamicRecords;
+    const matched = record.recordId
+      ? localRecords.find((item) => item.recordId === record.recordId)
+      : localRecords.find(
+          (item) =>
+            item.schemaId === record.schemaId &&
+            item.dateISO === record.dateISO &&
+            item.recordedAt === record.recordedAt,
+        );
+    if (!matched || record.recordedAt > matched.recordedAt) {
+      store.saveDynamicRecord(record);
+    }
   }
 }
 
@@ -134,7 +210,9 @@ function startHubGeneratePolling(params: {
   dateISO: string;
   scope: HubTodayPlanScope;
   prevWorkoutRev: number;
+  prevWorkoutGeneratedAt: string | undefined;
   prevMealRev: number;
+  prevMealUpdatedAt: string | undefined;
 }): void {
   stopHubGeneratePolling();
   const generation = activeGeneratePollGeneration;
@@ -158,9 +236,15 @@ function startHubGeneratePolling(params: {
         const nextMeal = v3State.dailyMealTimelines[params.dateISO];
 
         const workoutReady =
-          Boolean(nextWorkout) && nextWorkout!.revision > params.prevWorkoutRev;
+          Boolean(nextWorkout) &&
+          (nextWorkout!.revision > params.prevWorkoutRev ||
+            (params.prevWorkoutGeneratedAt !== undefined &&
+              nextWorkout!.generatedAt > params.prevWorkoutGeneratedAt));
         const mealReady =
-          Boolean(nextMeal) && nextMeal!.revision > params.prevMealRev;
+          Boolean(nextMeal) &&
+          (nextMeal!.revision > params.prevMealRev ||
+            (params.prevMealUpdatedAt !== undefined &&
+              nextMeal!.updatedAt > params.prevMealUpdatedAt));
 
         if (nextWorkout && workoutReady) {
           store.upsertDailyWorkoutPlan(nextWorkout);
@@ -250,16 +334,23 @@ export async function sendCoachChatMessage(
   return saved;
 }
 
+export interface GenerateTodayPlansResult {
+  ok: boolean;
+  mode: 'local_hub' | 'chat_fallback' | 'failed';
+}
+
 export async function requestGenerateTodayPlans(
   scope: HubTodayPlanScope,
   dateISO: string = getLocalTodayIso(),
-): Promise<boolean> {
+): Promise<GenerateTodayPlansResult> {
   const { detected, baseUrl } = useHubDetectionStore.getState();
   const store = useWorkoutStore.getState();
 
   if (detected && baseUrl) {
-    const prevWorkoutRev = store.dailyWorkoutPlans[dateISO]?.revision ?? 0;
-    const prevMealRev = store.dailyMealTimelines[dateISO]?.revision ?? 0;
+    const prevWorkout = store.dailyWorkoutPlans[dateISO];
+    const prevMeal = store.dailyMealTimelines[dateISO];
+    const prevWorkoutRev = prevWorkout?.revision ?? 0;
+    const prevMealRev = prevMeal?.revision ?? 0;
     try {
       const res = await hubLocalClient.generateTodayPlans(baseUrl, {
         dateISO,
@@ -285,7 +376,9 @@ export async function requestGenerateTodayPlans(
           dateISO,
           scope,
           prevWorkoutRev,
+          prevWorkoutGeneratedAt: prevWorkout?.generatedAt,
           prevMealRev,
+          prevMealUpdatedAt: prevMeal?.updatedAt,
         });
       }
 
@@ -296,7 +389,7 @@ export async function requestGenerateTodayPlans(
             ? 'Mac 허브에서 오늘 식단 시간표 생성을 요청했어요'
             : 'Mac 허브에서 오늘 운동과 식단 생성을 요청했어요',
       );
-      return true;
+      return { ok: true, mode: 'local_hub' };
     } catch {
       toast.error('허브 생성 요청에 실패했어요. AI 코치 채팅으로 요청할게요');
     }
@@ -316,9 +409,9 @@ export async function requestGenerateTodayPlans(
   });
   if (sent) {
     toast.success('AI 코치에게 생성을 요청했어요');
-    return true;
+    return { ok: true, mode: 'chat_fallback' };
   }
-  return false;
+  return { ok: false, mode: 'failed' };
 }
 
 export function buildDefaultSurfaceForSchema(

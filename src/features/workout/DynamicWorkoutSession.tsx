@@ -8,10 +8,12 @@ import {
   Sparkles,
   Timer,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { triggerHapticLight, triggerHapticSuccess } from '../../components/ui';
+import { calculateE1rm, inferPrimaryLiftKey } from '../../domain/e1rm-engine';
 import type { WeightExerciseLog } from '../../domain/types';
+import { useIsDesktop } from '../../hooks/useIsDesktop';
 import { useWorkoutStore } from '../../store/workout-store';
 import { sendCoachChatMessage } from '../coach/chat-service';
 
@@ -29,21 +31,14 @@ export interface CompletedDynamicWorkoutResult {
   reason: string;
 }
 
-export interface DynamicWorkoutSessionProps {
-  plan: DailyWorkoutPlan;
-  onBack: () => void;
-  onCompleted: (result: CompletedDynamicWorkoutResult) => void;
-  onNavigateCoach?: () => void;
-}
-
-interface SessionSetRow {
+export interface SessionSetRow {
   setNumber: number;
   weightKg: number;
   reps: number;
   completed: boolean;
 }
 
-interface SessionExerciseRow {
+export interface SessionExerciseRow {
   exerciseId: string;
   name: string;
   muscleGroup: string;
@@ -53,6 +48,25 @@ interface SessionExerciseRow {
   sets: SessionSetRow[];
 }
 
+export interface DynamicWorkoutDraft {
+  plan: DailyWorkoutPlan;
+  exercises: SessionExerciseRow[];
+  expandedIndex: number;
+  startedAtMs: number;
+  restTargetEndTimeMs: number | null;
+}
+
+export interface DynamicWorkoutSessionProps {
+  plan: DailyWorkoutPlan;
+  draft?: DynamicWorkoutDraft;
+  onChangeDraft?: (
+    updater: (prev: DynamicWorkoutDraft) => DynamicWorkoutDraft,
+  ) => void;
+  onBack: () => void;
+  onCompleted: (result: CompletedDynamicWorkoutResult) => void;
+  onNavigateCoach?: () => void;
+}
+
 function parseDefaultReps(repsRange: string): number {
   const match = repsRange.match(/\d+/);
   if (!match) return 10;
@@ -60,23 +74,12 @@ function parseDefaultReps(repsRange: string): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
 }
 
-function formatClock(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
-  const mins = String(Math.floor(safe / 60)).padStart(2, '0');
-  const secs = String(safe % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
-}
-
-export function DynamicWorkoutSession({
-  plan,
-  onBack,
-  onCompleted,
-  onNavigateCoach,
-}: DynamicWorkoutSessionProps) {
-  const saveDynamicWorkoutLog = useWorkoutStore((s) => s.saveDynamicWorkoutLog);
-
-  const [exercises, setExercises] = useState<SessionExerciseRow[]>(() =>
-    plan.exercises.map((ex) => {
+export function createDynamicWorkoutDraft(
+  plan: DailyWorkoutPlan,
+): DynamicWorkoutDraft {
+  return {
+    plan,
+    exercises: plan.exercises.map((ex) => {
       const defaultReps = parseDefaultReps(ex.repsRange);
       const defaultWeight = ex.suggestedWeightKg ?? 20;
       return {
@@ -94,14 +97,47 @@ export function DynamicWorkoutSession({
         })),
       };
     }),
-  );
+    expandedIndex: 0,
+    startedAtMs: Date.now(),
+    restTargetEndTimeMs: null,
+  };
+}
 
-  const [expandedIndex, setExpandedIndex] = useState<number>(0);
-  const startedAtMsRef = useRef<number>(Date.now());
-  const [nowMs, setNowMs] = useState<number>(() => startedAtMsRef.current);
-  const [restTargetEndTimeMs, setRestTargetEndTimeMs] = useState<number | null>(
-    null,
+function formatClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = String(Math.floor(safe / 60)).padStart(2, '0');
+  const secs = String(safe % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+export function DynamicWorkoutSession({
+  plan,
+  draft,
+  onChangeDraft,
+  onBack,
+  onCompleted,
+  onNavigateCoach,
+}: DynamicWorkoutSessionProps) {
+  const saveDynamicWorkoutLog = useWorkoutStore((s) => s.saveDynamicWorkoutLog);
+  const isDesktop = useIsDesktop();
+
+  const [localDraft, setLocalDraft] = useState<DynamicWorkoutDraft>(() =>
+    createDynamicWorkoutDraft(plan),
   );
+  const activeDraft = draft ?? localDraft;
+  const updateDraft = (
+    updater: (prev: DynamicWorkoutDraft) => DynamicWorkoutDraft,
+  ) => {
+    if (onChangeDraft) {
+      onChangeDraft(updater);
+    } else {
+      setLocalDraft(updater);
+    }
+  };
+
+  const { exercises, expandedIndex, startedAtMs, restTargetEndTimeMs } =
+    activeDraft;
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [isAddingExercise, setIsAddingExercise] = useState(false);
   const [newExName, setNewExName] = useState('');
@@ -126,7 +162,7 @@ export function DynamicWorkoutSession({
 
   const elapsedSeconds = Math.max(
     0,
-    Math.floor((nowMs - startedAtMsRef.current) / 1000),
+    Math.floor((nowMs - startedAtMs) / 1000),
   );
   const restSecondsLeft =
     restTargetEndTimeMs !== null
@@ -135,7 +171,11 @@ export function DynamicWorkoutSession({
 
   useEffect(() => {
     if (restTargetEndTimeMs !== null && restSecondsLeft <= 0) {
-      setRestTargetEndTimeMs(null);
+      updateDraft((prev) =>
+        prev.restTargetEndTimeMs === null
+          ? prev
+          : { ...prev, restTargetEndTimeMs: null },
+      );
     }
   }, [restTargetEndTimeMs, restSecondsLeft]);
 
@@ -152,8 +192,9 @@ export function DynamicWorkoutSession({
         : field === 'reps'
           ? Math.max(0, Math.round(num))
           : Math.max(0, Number(num.toFixed(2)));
-    setExercises((prev) =>
-      prev.map((ex, i) =>
+    updateDraft((prev) => ({
+      ...prev,
+      exercises: prev.exercises.map((ex, i) =>
         i !== exIdx
           ? ex
           : {
@@ -163,7 +204,7 @@ export function DynamicWorkoutSession({
               ),
             },
       ),
-    );
+    }));
   };
 
   const handleToggleSetComplete = (exIdx: number, setIdx: number) => {
@@ -171,9 +212,18 @@ export function DynamicWorkoutSession({
     const targetSet = targetEx?.sets[setIdx];
     if (!targetEx || !targetSet) return;
     const nextCompleted = !targetSet.completed;
+    const now = Date.now();
 
-    setExercises((prev) =>
-      prev.map((ex, i) =>
+    if (nextCompleted) {
+      triggerHapticSuccess();
+      setNowMs(now);
+    } else {
+      triggerHapticLight();
+    }
+
+    updateDraft((prev) => ({
+      ...prev,
+      exercises: prev.exercises.map((ex, i) =>
         i !== exIdx
           ? ex
           : {
@@ -183,22 +233,17 @@ export function DynamicWorkoutSession({
               ),
             },
       ),
-    );
-
-    if (nextCompleted) {
-      triggerHapticSuccess();
-      const now = Date.now();
-      setNowMs(now);
-      setRestTargetEndTimeMs(now + (targetEx.restSeconds || 75) * 1000);
-    } else {
-      triggerHapticLight();
-    }
+      ...(nextCompleted
+        ? { restTargetEndTimeMs: now + (targetEx.restSeconds || 75) * 1000 }
+        : {}),
+    }));
   };
 
   const handleAddSet = (exIdx: number) => {
     triggerHapticLight();
-    setExercises((prev) =>
-      prev.map((ex, i) => {
+    updateDraft((prev) => ({
+      ...prev,
+      exercises: prev.exercises.map((ex, i) => {
         if (i !== exIdx) return ex;
         const last = ex.sets[ex.sets.length - 1];
         return {
@@ -214,7 +259,7 @@ export function DynamicWorkoutSession({
           ],
         };
       }),
-    );
+    }));
   };
 
   const handleAddCustomExercise = () => {
@@ -242,8 +287,11 @@ export function DynamicWorkoutSession({
       })),
     };
 
-    setExercises((prev) => [...prev, added]);
-    setExpandedIndex(exercises.length);
+    updateDraft((prev) => ({
+      ...prev,
+      exercises: [...prev.exercises, added],
+      expandedIndex: prev.exercises.length,
+    }));
     setNewExName('');
     setIsAddingExercise(false);
     triggerHapticSuccess();
@@ -265,7 +313,9 @@ export function DynamicWorkoutSession({
       return;
     }
     toast.success('AI 코치에게 대체 종목을 요청했어요');
-    onNavigateCoach?.();
+    if (!isDesktop) {
+      onNavigateCoach?.();
+    }
   };
 
   const handleFinishWorkout = () => {
@@ -293,18 +343,31 @@ export function DynamicWorkoutSession({
         }
       }
       if (doneSets.length > 0) {
+        const liftKey = inferPrimaryLiftKey(ex.exerciseId, ex.name);
         weightExercises.push({
           exerciseId: ex.exerciseId,
           exerciseName: ex.name,
-          role: 'accessory',
+          role: liftKey ? 'top' : 'accessory',
+          ...(liftKey ? { liftKey } : {}),
           usedAlternative: false,
-          sets: doneSets.map((s) => ({
-            setNumber: s.setNumber,
-            weightKg: Math.max(0, Number(s.weightKg.toFixed(2))),
-            actualReps: Math.max(0, Math.round(s.reps)),
-            rir: ex.targetRir,
-            completed: true,
-          })),
+          sets: doneSets.map((s) => {
+            const safeWeight = Math.max(0, Number(s.weightKg.toFixed(2)));
+            const safeReps = Math.max(0, Math.round(s.reps));
+            const computedE1rm =
+              liftKey && safeWeight > 0 && safeReps > 0
+                ? calculateE1rm(safeWeight, safeReps, ex.targetRir)
+                : undefined;
+            return {
+              setNumber: s.setNumber,
+              weightKg: safeWeight,
+              actualReps: safeReps,
+              rir: ex.targetRir,
+              completed: true,
+              ...(computedE1rm !== undefined && computedE1rm > 0
+                ? { e1rmKg: computedE1rm }
+                : {}),
+            };
+          }),
         });
       }
     }
@@ -316,7 +379,7 @@ export function DynamicWorkoutSession({
 
     const durationMinutes = Math.max(
       1,
-      Math.round((Date.now() - startedAtMsRef.current) / 60_000),
+      Math.round((Date.now() - startedAtMs) / 60_000),
     );
     const savedSummary = saveDynamicWorkoutLog({
       dateISO: plan.dateISO,
@@ -351,7 +414,7 @@ export function DynamicWorkoutSession({
     <div
       role="region"
       aria-label="동적 오늘의 운동 실행"
-      className="fixed inset-0 z-50 flex flex-col bg-[#F2F4F6] text-[#191F28]"
+      className="fixed inset-0 z-50 flex flex-col bg-[#F2F4F6] text-[#191F28] lg:right-[380px]"
     >
       <header className="sticky top-0 z-30 flex items-center justify-between gap-2 bg-[#F2F4F6]/95 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-3 backdrop-blur-sm">
         <div className="mx-auto flex w-full max-w-lg items-center justify-between gap-2">
@@ -426,7 +489,10 @@ export function DynamicWorkoutSession({
                   aria-expanded={isExpanded}
                   onClick={() => {
                     triggerHapticLight();
-                    setExpandedIndex(isExpanded ? -1 : exIdx);
+                    updateDraft((prev) => ({
+                      ...prev,
+                      expandedIndex: isExpanded ? -1 : exIdx,
+                    }));
                   }}
                   className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
                 >
@@ -658,9 +724,13 @@ export function DynamicWorkoutSession({
                     triggerHapticLight();
                     const now = Date.now();
                     setNowMs(now);
-                    setRestTargetEndTimeMs((prev) =>
-                      prev !== null ? Math.max(prev, now) + 30_000 : now + 30_000,
-                    );
+                    updateDraft((prev) => ({
+                      ...prev,
+                      restTargetEndTimeMs:
+                        prev.restTargetEndTimeMs !== null
+                          ? Math.max(prev.restTargetEndTimeMs, now) + 30_000
+                          : now + 30_000,
+                    }));
                   }}
                   className="cursor-pointer whitespace-nowrap rounded-full bg-white/15 px-2.5 py-1 text-[12px] font-bold text-white transition-colors hover:bg-white/25"
                 >
@@ -670,7 +740,10 @@ export function DynamicWorkoutSession({
                   type="button"
                   onClick={() => {
                     triggerHapticLight();
-                    setRestTargetEndTimeMs(null);
+                    updateDraft((prev) => ({
+                      ...prev,
+                      restTargetEndTimeMs: null,
+                    }));
                   }}
                   className="cursor-pointer whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-semibold text-white/80 transition-colors hover:bg-white/15"
                 >
