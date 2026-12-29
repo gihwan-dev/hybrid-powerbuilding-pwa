@@ -34,7 +34,7 @@ const REGION_TO_JOINT_AREA: ReadonlyArray<{
   patterns: readonly RegExp[];
 }> = [
   { area: 'knee', patterns: [/\bknee\b/i, /무릎/] },
-  { area: 'lower_back', patterns: [/lower[_ -]?back/i, /\blumbar\b/i, /\bback\b/i, /허리/, /요추/] },
+  { area: 'lower_back', patterns: [/lower[_ -]?back/i, /\blumbar\b/i, /허리/, /요추/] },
   { area: 'shoulder', patterns: [/\bshoulder\b/i, /어깨/, /견관절/] },
   { area: 'elbow', patterns: [/\belbow\b/i, /팔꿈치/, /주관절/] },
   { area: 'hip', patterns: [/\bhip\b/i, /고관절/, /엉덩이/] },
@@ -42,23 +42,38 @@ const REGION_TO_JOINT_AREA: ReadonlyArray<{
   { area: 'ankle', patterns: [/\bankle\b/i, /발목/] },
 ];
 
+const GENERAL_BACK_PATTERN = /\bback\b/i;
+const EXCLUDED_BACK_PATTERN = /(?:upper|mid)\s+back/i;
+
 export function resolveJointPainArea(
   bodyRegion?: string,
   fieldKey?: string,
   label?: string,
 ): JointPainArea | null {
-  const candidates = [bodyRegion, fieldKey, label].filter(
-    (item): item is string => typeof item === 'string' && item.trim().length > 0,
-  );
+  const candidates = [bodyRegion, fieldKey, label]
+    .filter(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    )
+    .map((candidate) =>
+      candidate
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/[_-]+/g, ' '),
+    );
 
-  for (const candidate of candidates) {
-    const normalized = candidate
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/[_-]+/g, ' ');
+  for (const normalized of candidates) {
     for (const rule of REGION_TO_JOINT_AREA) {
       if (rule.patterns.some((pattern) => pattern.test(normalized))) {
         return rule.area;
       }
+    }
+  }
+
+  for (const normalized of candidates) {
+    if (
+      GENERAL_BACK_PATTERN.test(normalized) &&
+      !EXCLUDED_BACK_PATTERN.test(normalized)
+    ) {
+      return 'lower_back';
     }
   }
 

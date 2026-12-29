@@ -539,4 +539,88 @@ describe('A2UISurfaceRenderer & dynamic form engine', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit.mock.calls[0]?.[0]?.values).toEqual({ sleepHours: 7 });
   });
+
+  it('blocks prototype and reserved node.id or fieldKey safely in renderer, promotes missing required field errors to banner, and guards HeroMetric/TextArea/button targets (round-2 H-1, M-1, L-2, L-3)', () => {
+    // Round-2 L-2: specific joint areas match before general back fallback, excluding upper_back/mid_back
+    expect(resolveJointPainArea('back_shoulder')).toBe('shoulder');
+    expect(resolveJointPainArea('backShoulderPain')).toBe('shoulder');
+    expect(resolveJointPainArea('upper_back')).toBeNull();
+    expect(resolveJointPainArea('mid_back')).toBeNull();
+    expect(resolveJointPainArea('back_pain')).toBe('lower_back');
+
+    const schema: DynamicFormSchemaDef = {
+      schemaId: 'missing_required_check',
+      version: 1,
+      title: '누락 필수 검증',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      fields: [
+        {
+          key: 'hiddenRequiredPain',
+          label: '숨겨진 필수 통증',
+          type: 'nrs_0_10',
+          required: true,
+        },
+        {
+          key: 'memo',
+          label: '메모',
+          type: 'text',
+        },
+      ],
+    };
+
+    const unsafeRuntimeSurface = {
+      surfaceId: 'checkin_form',
+      revision: 4,
+      title: '안전 경계 테스트',
+      createdBy: 'ai',
+      updatedAt: NOW_ISO,
+      schemaId: schema.schemaId,
+      nodes: [
+        { id: '__proto__', type: 'NoteText', props: { text: '차단될 노드' } },
+        { id: 'bad_proto_input', type: 'NumberStepper', props: { fieldKey: '__proto__', label: '차단 입력 1' } },
+        { id: 'bad_ctor_input', type: 'TextAreaField', props: { fieldKey: 'constructor', label: '차단 입력 2' } },
+        { id: 'bad_form_input', type: 'TextAreaField', props: { fieldKey: '_form', label: '차단 입력 3' } },
+        { id: 'hero_nan', type: 'HeroMetric', props: { label: '지표', value: Number.NaN, unit: 'kg' } },
+        { id: 'memo_area', type: 'TextAreaField', props: { fieldKey: 'memo', rows: 99 } },
+        { id: 'submit_btn', type: 'SubmitFormButton', props: { label: '제출하기' } },
+      ],
+    } as unknown as A2UISurface;
+
+    const onSubmit = vi.fn();
+    render(
+      <A2UISurfaceRenderer
+        surface={unsafeRuntimeSurface}
+        formSchema={schema}
+        canRevert={true}
+        onHideSurface={vi.fn()}
+        onRevertSurface={vi.fn()}
+        onSubmitDynamicRecord={onSubmit}
+      />,
+    );
+
+    // Unsafe prototype/reserved nodes are not rendered
+    expect(screen.queryByText('차단될 노드')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('차단 입력 1')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('차단 입력 2')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('차단 입력 3')).not.toBeInTheDocument();
+
+    // HeroMetric NaN does not render 'NaN'
+    expect(screen.queryByText('NaN')).not.toBeInTheDocument();
+
+    // TextAreaField rows clamped to 1..12
+    const memoArea = screen.getByLabelText('메모') as HTMLTextAreaElement;
+    expect(memoArea.rows).toBe(12);
+
+    // AI control buttons meet 44px touch target (min-h-11)
+    expect(screen.getByRole('button', { name: '되돌리기' }).className).toContain('min-h-11');
+    expect(screen.getByRole('button', { name: '숨기기' }).className).toContain('min-h-11');
+
+    // Submitting promotes missing required field error to top alert banner
+    fireEvent.click(screen.getByRole('button', { name: '제출하기' }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('숨겨진 필수 통증 항목을 입력해 주세요');
+  });
 });

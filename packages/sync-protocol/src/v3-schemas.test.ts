@@ -132,6 +132,22 @@ describe('DynamicFormSchemaDefSchema & DynamicRecordSchema', () => {
         ],
       }).success,
     ).toBe(false);
+
+    // Rejects secret-like field keys up front (round-2 L-1)
+    for (const secretKey of ['deviceToken', 'pat', 'bootstrapSecret', 'apiKey']) {
+      expect(
+        DynamicFormSchemaDefSchema.safeParse({
+          ...validFormSchema,
+          fields: [
+            {
+              key: secretKey,
+              label: '비밀 필드',
+              type: 'text',
+            },
+          ],
+        }).success,
+      ).toBe(false);
+    }
   });
 
   it('validates DynamicRecordSchema and blocks prototype pollution keys and secrets', () => {
@@ -317,6 +333,37 @@ describe('A2UISurfaceSchema', () => {
         nodes: [{ id: 'proto', type: 'NoteText', props: protoProps }],
       }).success,
     ).toBe(false);
+
+    // Rejects prototype/reserved node ids and input fieldKeys (round-2 H-1)
+    for (const badId of ['__proto__', 'constructor', 'prototype', '_form']) {
+      expect(
+        A2UISurfaceSchema.safeParse({
+          surfaceId: 'checkin_form',
+          revision: 1,
+          createdBy: 'ai',
+          updatedAt: NOW_ISO,
+          nodes: [{ id: badId, type: 'NoteText', props: { text: '테스트' } }],
+        }).success,
+      ).toBe(false);
+    }
+
+    for (const badFieldKey of ['__proto__', 'constructor', 'prototype', '_form', 'deviceToken']) {
+      expect(
+        A2UISurfaceSchema.safeParse({
+          surfaceId: 'checkin_form',
+          revision: 1,
+          createdBy: 'ai',
+          updatedAt: NOW_ISO,
+          nodes: [
+            {
+              id: 'input_node',
+              type: 'NumberStepper',
+              props: { fieldKey: badFieldKey, label: '위험 입력' },
+            },
+          ],
+        }).success,
+      ).toBe(false);
+    }
   });
 });
 

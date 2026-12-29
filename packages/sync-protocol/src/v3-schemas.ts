@@ -119,8 +119,12 @@ export const DynamicFormFieldKeySchema = z
     'Field key must match /^[a-z][a-zA-Z0-9_]{0,47}$/',
   )
   .refine(
-    (value) => !isForbiddenPrototypeKey(value),
-    'Forbidden prototype key',
+    (value) => !isForbiddenPrototypeKey(value) && value !== '_form',
+    'Forbidden prototype or reserved field key',
+  )
+  .refine(
+    (value) => findSecretIssuesInPayload({ [value]: '' }, 'fieldKey').length === 0,
+    'Forbidden secret key name',
   );
 
 export const DynamicFieldValueSchema = z.union([
@@ -310,6 +314,24 @@ export const A2UI_MAX_DEPTH = 4;
 export const A2UI_MAX_NODES = 40;
 
 const A2UI_ACTION_SET = new Set<string>(A2UI_ACTION_TYPES);
+const A2UI_INPUT_COMPONENT_SET = new Set<A2UIComponentType>([
+  'NumberStepper',
+  'NrsScale',
+  'SegmentedChoice',
+  'ChipMultiSelect',
+  'ToggleSwitch',
+  'TextAreaField',
+]);
+
+const A2UINodeIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .refine(
+    (value) => !isForbiddenPrototypeKey(value) && value !== '_form',
+    'Forbidden prototype or reserved node id',
+  );
 
 const SafePropsRecordSchema = z
   .custom<Record<string, unknown> | undefined>(
@@ -348,7 +370,7 @@ export interface A2UINode {
 
 export const A2UINodeSchema: z.ZodType<A2UINode> = z.lazy(() =>
   z.object({
-    id: z.string().trim().min(1).max(80),
+    id: A2UINodeIdSchema,
     type: A2UIComponentTypeSchema,
     props: SafePropsRecordSchema,
     children: z.array(A2UINodeSchema).optional(),
@@ -387,6 +409,29 @@ export const A2UISurfaceSchema = z
           });
         }
         seenIds.add(node.id);
+
+        if (A2UI_INPUT_COMPONENT_SET.has(node.type)) {
+          const rawFieldKey = node.props?.fieldKey;
+          if (rawFieldKey !== undefined) {
+            const parsedFieldKey = DynamicFormFieldKeySchema.safeParse(rawFieldKey);
+            if (!parsedFieldKey.success) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: [...nodePath, 'props', 'fieldKey'],
+                message: 'Input node fieldKey must be a safe dynamic field key',
+              });
+            }
+          } else {
+            const parsedFallbackKey = DynamicFormFieldKeySchema.safeParse(node.id);
+            if (!parsedFallbackKey.success) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: [...nodePath, 'id'],
+                message: 'Input node without fieldKey must use a safe dynamic field key as id',
+              });
+            }
+          }
+        }
 
         if (node.type === 'IntentActionButton') {
           const action = node.props?.action;

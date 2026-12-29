@@ -3,6 +3,7 @@ import {
   A2UI_COMPONENT_TYPES,
   A2UI_MAX_DEPTH,
   A2UI_MAX_NODES,
+  isForbiddenPrototypeKey,
   type A2UIActionType,
   type A2UIComponentType,
   type A2UINode,
@@ -35,11 +36,67 @@ import {
 
 const COMPONENT_SET = new Set<string>(A2UI_COMPONENT_TYPES);
 const ACTION_SET = new Set<string>(A2UI_ACTION_TYPES);
+const INPUT_COMPONENT_SET = new Set<string>([
+  'NumberStepper',
+  'NrsScale',
+  'SegmentedChoice',
+  'ChipMultiSelect',
+  'ToggleSwitch',
+  'TextAreaField',
+]);
 const SAFE_HEX_COLOR_REGEX =
   /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 function resolveSafeHexColor(raw: string, fallback = '#0064FF'): string {
   return SAFE_HEX_COLOR_REGEX.test(raw) ? raw : fallback;
+}
+
+function isSafeFieldKey(key: string): boolean {
+  return key.length > 0 && key !== '_form' && !isForbiddenPrototypeKey(key);
+}
+
+function readOwn<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key)
+    ? record[key]
+    : undefined;
+}
+
+function collectRenderableInputFieldKeys(surface: A2UISurface | null): Set<string> {
+  const keys = new Set<string>();
+  if (!surface) return keys;
+
+  let visitedCount = 0;
+
+  const walk = (nodes: readonly A2UINode[], depth: number): void => {
+    if (depth > A2UI_MAX_DEPTH) return;
+    for (const node of nodes) {
+      if (visitedCount >= A2UI_MAX_NODES) return;
+      if (!node || typeof node.id !== 'string' || !isSafeFieldKey(node.id)) {
+        continue;
+      }
+      const rawType = node.type as string;
+      if (!COMPONENT_SET.has(rawType)) {
+        continue;
+      }
+      visitedCount += 1;
+
+      if (INPUT_COMPONENT_SET.has(rawType)) {
+        const rawKey = node.props?.fieldKey;
+        const resolvedKey =
+          typeof rawKey === 'string' && rawKey.length > 0 ? rawKey : node.id;
+        if (isSafeFieldKey(resolvedKey)) {
+          keys.add(resolvedKey);
+        }
+      }
+
+      if (node.children && node.children.length > 0) {
+        walk(node.children, depth + 1);
+      }
+    }
+  };
+
+  walk(surface.nodes, 1);
+  return keys;
 }
 
 export interface A2UIIntentEvent {
@@ -281,13 +338,19 @@ export function A2UISurfaceRenderer({
     setFieldErrors({});
   }, [surface?.surfaceId, surface?.revision, formSchema?.schemaId, formSchema?.version]);
 
+  const renderedInputFieldKeys = useMemo(
+    () => collectRenderableInputFieldKeys(surface),
+    [surface],
+  );
+
   const setFieldValue = (fieldKey: string, nextValue: DynamicFieldValue) => {
+    if (!isSafeFieldKey(fieldKey)) return;
     setDraftValues((prev) => ({
       ...prev,
       [fieldKey]: nextValue,
     }));
     setFieldErrors((prev) => {
-      if (!prev[fieldKey] && !prev._form) return prev;
+      if (!readOwn(prev, fieldKey) && !readOwn(prev, '_form')) return prev;
       const next = { ...prev };
       delete next[fieldKey];
       delete next._form;
@@ -296,14 +359,15 @@ export function A2UISurfaceRenderer({
   };
 
   const clearFieldValue = (fieldKey: string) => {
+    if (!isSafeFieldKey(fieldKey)) return;
     setDraftValues((prev) => {
-      if (!(fieldKey in prev)) return prev;
+      if (!Object.prototype.hasOwnProperty.call(prev, fieldKey)) return prev;
       const next = { ...prev };
       delete next[fieldKey];
       return next;
     });
     setFieldErrors((prev) => {
-      if (!prev[fieldKey] && !prev._form) return prev;
+      if (!readOwn(prev, fieldKey) && !readOwn(prev, '_form')) return prev;
       const next = { ...prev };
       delete next[fieldKey];
       delete next._form;
@@ -319,7 +383,21 @@ export function A2UISurfaceRenderer({
 
     const validation = validateDynamicFormValues(formSchema, draftValues);
     if (!validation.ok) {
-      setFieldErrors(validation.errors);
+      const nextErrors: Record<string, string> = { ...validation.errors };
+      const unrenderedMessages: string[] = [];
+      for (const [errKey, message] of Object.entries(validation.errors)) {
+        if (errKey === '_form') continue;
+        if (!renderedInputFieldKeys.has(errKey)) {
+          unrenderedMessages.push(message);
+        }
+      }
+      if (unrenderedMessages.length > 0) {
+        const existingFormError = readOwn(nextErrors, '_form');
+        nextErrors._form = existingFormError
+          ? `${existingFormError} ${unrenderedMessages.join(' ')}`
+          : unrenderedMessages.join(' ');
+      }
+      setFieldErrors(nextErrors);
       return;
     }
 
@@ -354,6 +432,9 @@ export function A2UISurfaceRenderer({
 
   const renderNode = (node: A2UINode, depth: number): ReactNode => {
     if (depth > A2UI_MAX_DEPTH || renderedCount >= A2UI_MAX_NODES) {
+      return null;
+    }
+    if (!node || typeof node.id !== 'string' || !isSafeFieldKey(node.id)) {
       return null;
     }
 
@@ -443,9 +524,13 @@ export function A2UISurfaceRenderer({
         const label = getStringProp(props, 'label');
         const rawValue = props?.value;
         const valueText =
-          typeof rawValue === 'number' || typeof rawValue === 'string'
-            ? String(rawValue)
-            : '';
+          typeof rawValue === 'number'
+            ? Number.isFinite(rawValue)
+              ? String(rawValue)
+              : ''
+            : typeof rawValue === 'string'
+              ? rawValue
+              : '';
         const unit = getStringProp(props, 'unit');
         const delta = getStringProp(props, 'delta');
         const caption = getStringProp(props, 'caption');
@@ -581,6 +666,7 @@ export function A2UISurfaceRenderer({
 
       case 'NumberStepper': {
         const fieldKey = getStringProp(props, 'fieldKey', node.id);
+        if (!isSafeFieldKey(fieldKey)) return null;
         const field = fieldMap.get(fieldKey);
         const label = getStringProp(props, 'label', field?.label ?? fieldKey);
         const unit = getStringProp(props, 'unit', field?.unit ?? '');
@@ -589,7 +675,7 @@ export function A2UISurfaceRenderer({
         const rawStep = getNumberProp(props, 'step', field?.step ?? 1) ?? 1;
         const step = rawStep > 0 ? rawStep : 1;
         const allowDecimal = !Number.isInteger(step);
-        const currentVal = draftValues[fieldKey];
+        const currentVal = readOwn(draftValues, fieldKey);
         const numericValue =
           typeof currentVal === 'number' && Number.isFinite(currentVal)
             ? currentVal
@@ -606,7 +692,7 @@ export function A2UISurfaceRenderer({
             allowDecimal={allowDecimal}
             directInput={true}
             placeholder={field?.placeholder}
-            error={fieldErrors[fieldKey]}
+            error={readOwn(fieldErrors, fieldKey)}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
             onClear={() => clearFieldValue(fieldKey)}
           />
@@ -615,9 +701,10 @@ export function A2UISurfaceRenderer({
 
       case 'NrsScale': {
         const fieldKey = getStringProp(props, 'fieldKey', node.id);
+        if (!isSafeFieldKey(fieldKey)) return null;
         const field = fieldMap.get(fieldKey);
         const label = getStringProp(props, 'label', field?.label ?? fieldKey);
-        const currentVal = draftValues[fieldKey];
+        const currentVal = readOwn(draftValues, fieldKey);
         const score =
           typeof currentVal === 'number' && Number.isFinite(currentVal)
             ? currentVal
@@ -626,7 +713,7 @@ export function A2UISurfaceRenderer({
           <NrsScale
             label={label}
             value={score}
-            error={fieldErrors[fieldKey]}
+            error={readOwn(fieldErrors, fieldKey)}
             onChange={(nextScore) => setFieldValue(fieldKey, nextScore)}
           />
         );
@@ -634,10 +721,11 @@ export function A2UISurfaceRenderer({
 
       case 'SegmentedChoice': {
         const fieldKey = getStringProp(props, 'fieldKey', node.id);
+        if (!isSafeFieldKey(fieldKey)) return null;
         const field = fieldMap.get(fieldKey);
         const label = getStringProp(props, 'label', field?.label ?? fieldKey);
         const options = getOptionsProp(props, field);
-        const currentVal = draftValues[fieldKey];
+        const currentVal = readOwn(draftValues, fieldKey);
         const columns = getStringProp(props, 'columns') === 'auto' ? 'auto' : 2;
         return (
           <SegmentedChoice
@@ -645,7 +733,7 @@ export function A2UISurfaceRenderer({
             options={options}
             value={typeof currentVal === 'string' ? currentVal : ''}
             columns={columns}
-            error={fieldErrors[fieldKey]}
+            error={readOwn(fieldErrors, fieldKey)}
             onChange={(nextVal) => {
               if (typeof nextVal === 'string') {
                 setFieldValue(fieldKey, nextVal);
@@ -657,10 +745,11 @@ export function A2UISurfaceRenderer({
 
       case 'ChipMultiSelect': {
         const fieldKey = getStringProp(props, 'fieldKey', node.id);
+        if (!isSafeFieldKey(fieldKey)) return null;
         const field = fieldMap.get(fieldKey);
         const label = getStringProp(props, 'label', field?.label ?? fieldKey);
         const options = getOptionsProp(props, field);
-        const currentVal = draftValues[fieldKey];
+        const currentVal = readOwn(draftValues, fieldKey);
         return (
           <SegmentedChoice
             label={label}
@@ -668,7 +757,7 @@ export function A2UISurfaceRenderer({
             value={Array.isArray(currentVal) ? currentVal : []}
             multiple={true}
             columns="auto"
-            error={fieldErrors[fieldKey]}
+            error={readOwn(fieldErrors, fieldKey)}
             onChange={(nextVal) => {
               if (Array.isArray(nextVal)) {
                 setFieldValue(fieldKey, nextVal);
@@ -680,10 +769,11 @@ export function A2UISurfaceRenderer({
 
       case 'ToggleSwitch': {
         const fieldKey = getStringProp(props, 'fieldKey', node.id);
+        if (!isSafeFieldKey(fieldKey)) return null;
         const field = fieldMap.get(fieldKey);
         const label = getStringProp(props, 'label', field?.label ?? fieldKey);
         const description = getStringProp(props, 'description') || undefined;
-        const currentVal = draftValues[fieldKey];
+        const currentVal = readOwn(draftValues, fieldKey);
         return (
           <ToggleSwitch
             label={label}
@@ -696,20 +786,22 @@ export function A2UISurfaceRenderer({
 
       case 'TextAreaField': {
         const fieldKey = getStringProp(props, 'fieldKey', node.id);
+        if (!isSafeFieldKey(fieldKey)) return null;
         const field = fieldMap.get(fieldKey);
         const label = getStringProp(props, 'label', field?.label ?? fieldKey);
         const placeholder =
           getStringProp(props, 'placeholder', field?.placeholder ?? '') ||
           undefined;
-        const rows = getNumberProp(props, 'rows', 3) ?? 3;
-        const currentVal = draftValues[fieldKey];
+        const rawRows = getNumberProp(props, 'rows', 3) ?? 3;
+        const rows = Math.max(1, Math.min(12, Math.round(rawRows)));
+        const currentVal = readOwn(draftValues, fieldKey);
         return (
           <TextAreaFieldInternal
             label={label}
             value={typeof currentVal === 'string' ? currentVal : ''}
             placeholder={placeholder}
             rows={rows}
-            error={fieldErrors[fieldKey]}
+            error={readOwn(fieldErrors, fieldKey)}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
           />
         );
@@ -798,9 +890,9 @@ export function A2UISurfaceRenderer({
                     triggerHapticLight();
                     onRevertSurface(surface.surfaceId);
                   }}
-                  className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#6B7684] hover:bg-[#E5E8EB] hover:text-[#191F28] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
+                  className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-full bg-[#F2F4F6] px-3 py-2 text-[12px] font-semibold text-[#6B7684] hover:bg-[#E5E8EB] hover:text-[#191F28] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
                 >
-                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>되돌리기</span>
                 </button>
               ) : null}
@@ -812,9 +904,9 @@ export function A2UISurfaceRenderer({
                     triggerHapticLight();
                     onHideSurface(surface.surfaceId);
                   }}
-                  className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full bg-[#F2F4F6] px-2.5 py-1 text-[12px] font-semibold text-[#6B7684] hover:bg-[#E5E8EB] hover:text-[#191F28] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
+                  className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-full bg-[#F2F4F6] px-3 py-2 text-[12px] font-semibold text-[#6B7684] hover:bg-[#E5E8EB] hover:text-[#191F28] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
                 >
-                  <EyeOff className="h-3 w-3" aria-hidden="true" />
+                  <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>숨기기</span>
                 </button>
               ) : null}
@@ -822,12 +914,12 @@ export function A2UISurfaceRenderer({
           </div>
         ) : null}
 
-        {fieldErrors._form ? (
+        {readOwn(fieldErrors, '_form') ? (
           <p
             role="alert"
             className="rounded-[12px] bg-[#FEE2E2] px-3.5 py-2 text-[13px] font-semibold text-[#B91C1C]"
           >
-            {fieldErrors._form}
+            {readOwn(fieldErrors, '_form')}
           </p>
         ) : null}
 
