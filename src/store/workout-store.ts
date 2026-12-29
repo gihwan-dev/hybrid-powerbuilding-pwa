@@ -45,7 +45,11 @@ import {
 } from '../domain/body-metrics';
 import { MUSCLE_GROUP_ORDER } from '../domain/volume-engine';
 import { buildDemoSeedState } from '../domain/demo-seed';
-import { calculateE1rm, extractCurrentLiftE1rms } from '../domain/e1rm-engine';
+import {
+  calculateE1rm,
+  extractCurrentLiftE1rms,
+  inferPrimaryLiftKey,
+} from '../domain/e1rm-engine';
 import { addIsoDays, getDayKeyFromIsoDate } from '../domain/fatigue-engine';
 import { clamp, roundToHalf } from '../domain/math';
 import {
@@ -109,6 +113,7 @@ import type {
 import {
   IsoDateSchema,
   PersistedAppStateSchema,
+  WeightSessionLogSchema,
   type ActiveExerciseState,
   type ActiveSetDraft,
   type ActiveWorkoutSession,
@@ -172,6 +177,13 @@ function cloneSettings(settings?: AppSettings): AppSettings {
     soundEnabled: source.soundEnabled,
     vibrationEnabled: source.vibrationEnabled,
     preferAlternatives: { ...source.preferAlternatives },
+    ...(source.weightUnit !== undefined ? { weightUnit: source.weightUnit } : {}),
+    ...(source.autoMacroCalc !== undefined
+      ? { autoMacroCalc: source.autoMacroCalc }
+      : {}),
+    ...(source.autoCoachReplanNotice !== undefined
+      ? { autoCoachReplanNotice: source.autoCoachReplanNotice }
+      : {}),
   };
 }
 
@@ -1150,6 +1162,15 @@ export interface SaveBodyCheckInInput {
   readiness?: ReadinessData;
   jointPain?: JointPainEntry[];
   functionalCheck?: FunctionalCheckData;
+  note?: string;
+}
+
+export interface SaveDynamicWorkoutLogInput {
+  dateISO: string;
+  title: string;
+  durationMinutes: number;
+  note?: string;
+  exercises: WeightExerciseLog[];
 }
 
 export interface WorkoutStoreActions {
@@ -1265,19 +1286,27 @@ export interface WorkoutStoreActions {
   ) => void;
   upsertA2uiSurface: (surface: A2UISurface) => A2UISurface | null;
   revertA2uiSurface: (surfaceId: A2UISurfaceId) => A2UISurface | null;
+  removeA2uiSurface: (surfaceId: A2UISurfaceId) => void;
   toggleHideA2uiSurface: (surfaceId: A2UISurfaceId, hidden?: boolean) => void;
   upsertDynamicFormSchema: (
     schema: DynamicFormSchemaDef,
   ) => DynamicFormSchemaDef | null;
+  removeDynamicFormSchema: (schemaId: string) => void;
   saveDynamicRecord: (record: DynamicRecord) => DynamicRecord | null;
   upsertDailyWorkoutPlan: (
     plan: DailyWorkoutPlan,
   ) => DailyWorkoutPlan | null;
+  removeDailyWorkoutPlan: (dateISO: string) => void;
   upsertDailyMealTimeline: (
     timeline: DailyMealTimeline,
   ) => DailyMealTimeline | null;
+  removeDailyMealTimeline: (dateISO: string) => void;
   setDietProfile: (profile: DietProfile | null) => DietProfile | null;
   appendChatMessage: (message: ChatMessage) => ChatMessage | null;
+  saveDynamicWorkoutLog: (
+    input: SaveDynamicWorkoutLogInput,
+  ) => LastCompletedSummary | null;
+  updateLatestWorkoutNote: (sessionId: string, note: string) => void;
   exportBackupJson: () => string;
   importBackupJson: (
     rawJson: string,
@@ -2409,6 +2438,13 @@ export function createWorkoutStore(customStorage?: Storage | null) {
                 }
               : undefined;
 
+          const mergedNote =
+            input.note !== undefined
+              ? input.note.trim().slice(0, 300) || undefined
+              : shouldReplace
+                ? undefined
+                : existing?.note;
+
           const savedLog: DailyBodyCheckInLog = {
             dateISO,
             updatedAt: new Date().toISOString(),
@@ -2423,6 +2459,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             Object.keys(mergedFunctionalCheck).length > 0
               ? { functionalCheck: mergedFunctionalCheck }
               : {}),
+            ...(mergedNote ? { note: mergedNote } : {}),
           };
           committedLog = savedLog;
 
@@ -2947,6 +2984,12 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         const storedSurface = cloneDeep(parsed.data);
         commitPersisted((state) => {
           const prevSurface = state.a2uiSurfaces[storedSurface.surfaceId];
+          if (
+            prevSurface &&
+            JSON.stringify(prevSurface) === JSON.stringify(storedSurface)
+          ) {
+            return null;
+          }
           const prevHistory =
             state.a2uiSurfaceHistory[storedSurface.surfaceId] ?? [];
           const nextHistory = prevSurface
@@ -2993,6 +3036,26 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         return restored ? cloneDeep(restored) : null;
       },
 
+      removeA2uiSurface: (surfaceId) => {
+        const parsedId = A2UISurfaceIdSchema.safeParse(surfaceId);
+        if (!parsedId.success) return;
+        commitPersisted((state) => {
+          if (!state.a2uiSurfaces[parsedId.data]) return null;
+          const nextSurfaces = { ...state.a2uiSurfaces };
+          delete nextSurfaces[parsedId.data];
+          const nextHistory = { ...state.a2uiSurfaceHistory };
+          delete nextHistory[parsedId.data];
+          return {
+            a2uiSurfaces: nextSurfaces,
+            a2uiSurfaceHistory: nextHistory,
+            hiddenA2uiSurfaceIds: state.hiddenA2uiSurfaceIds.filter(
+              (id) => id !== parsedId.data,
+            ),
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
+      },
+
       toggleHideA2uiSurface: (surfaceId, hidden) => {
         const parsedId = A2UISurfaceIdSchema.safeParse(surfaceId);
         if (!parsedId.success) return;
@@ -3030,6 +3093,21 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           syncMeta: markProfileDirty(state.syncMeta),
         }));
         return validSchema;
+      },
+
+      removeDynamicFormSchema: (schemaId) => {
+        if (!schemaId.trim()) return;
+        commitPersisted((state) => {
+          if (!Object.prototype.hasOwnProperty.call(state.dynamicFormSchemas, schemaId)) {
+            return null;
+          }
+          const nextSchemas = { ...state.dynamicFormSchemas };
+          delete nextSchemas[schemaId];
+          return {
+            dynamicFormSchemas: nextSchemas,
+            syncMeta: markProfileDirty(state.syncMeta),
+          };
+        });
       },
 
       saveDynamicRecord: (record) => {
@@ -3101,6 +3179,21 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         return validPlan;
       },
 
+      removeDailyWorkoutPlan: (dateISO) => {
+        if (!dateISO.trim()) return;
+        commitPersisted((state) => {
+          if (!Object.prototype.hasOwnProperty.call(state.dailyWorkoutPlans, dateISO)) {
+            return null;
+          }
+          const nextPlans = { ...state.dailyWorkoutPlans };
+          delete nextPlans[dateISO];
+          return {
+            dailyWorkoutPlans: nextPlans,
+            syncMeta: markLogDatePending(state.syncMeta, dateISO),
+          };
+        });
+      },
+
       upsertDailyMealTimeline: (timeline) => {
         const parsed = DailyMealTimelineSchema.safeParse(timeline);
         if (!parsed.success) return null;
@@ -3119,6 +3212,21 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           syncMeta: markLogDatePending(state.syncMeta, validTimeline.dateISO),
         }));
         return validTimeline;
+      },
+
+      removeDailyMealTimeline: (dateISO) => {
+        if (!dateISO.trim()) return;
+        commitPersisted((state) => {
+          if (!Object.prototype.hasOwnProperty.call(state.dailyMealTimelines, dateISO)) {
+            return null;
+          }
+          const nextTimelines = { ...state.dailyMealTimelines };
+          delete nextTimelines[dateISO];
+          return {
+            dailyMealTimelines: nextTimelines,
+            syncMeta: markLogDatePending(state.syncMeta, dateISO),
+          };
+        });
       },
 
       setDietProfile: (profile) => {
@@ -3165,6 +3273,166 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           };
         });
         return cloneDeep(storedMessage);
+      },
+
+      saveDynamicWorkoutLog: (input) => {
+        const validDate = IsoDateSchema.safeParse(input.dateISO);
+        const dateISO = validDate.success ? validDate.data : getLocalTodayIso();
+        const dayKey = getDayKeyFromIsoDate(dateISO);
+        const trimmedTitle = input.title.trim() || '오늘의 운동';
+        const durationMinutes = Math.max(
+          1,
+          Math.round(Number.isFinite(input.durationMinutes) ? input.durationMinutes : 1),
+        );
+
+        let completedSetCount = 0;
+        let totalTonnage = 0;
+        const cleanExercises: WeightExerciseLog[] = [];
+
+        for (const ex of input.exercises) {
+          const resolvedLiftKey =
+            ex.liftKey ?? inferPrimaryLiftKey(ex.exerciseId, ex.exerciseName);
+          const completedSets: CompletedSetLog[] = [];
+          for (const set of ex.sets) {
+            if (!set.completed) continue;
+            const safeSetNumber = Math.max(
+              1,
+              Math.round(Number.isFinite(set.setNumber) ? set.setNumber : completedSets.length + 1),
+            );
+            const safeWeight = Math.max(
+              0,
+              Number((Number.isFinite(set.weightKg) ? set.weightKg : 0).toFixed(2)),
+            );
+            const safeReps = Math.max(
+              0,
+              Math.round(Number.isFinite(set.actualReps) ? set.actualReps : 0),
+            );
+            const safeRir =
+              set.rir === null || set.rir === undefined
+                ? null
+                : Number.isFinite(set.rir)
+                  ? clamp(Number(set.rir.toFixed(1)), 0, 10)
+                  : null;
+            const computedE1rm =
+              set.e1rmKg !== undefined &&
+              Number.isFinite(set.e1rmKg) &&
+              set.e1rmKg > 0
+                ? Number(set.e1rmKg.toFixed(2))
+                : resolvedLiftKey && safeWeight > 0 && safeReps > 0
+                  ? calculateE1rm(safeWeight, safeReps, safeRir ?? 0)
+                  : undefined;
+            completedSetCount += 1;
+            totalTonnage += safeWeight * safeReps;
+            completedSets.push({
+              setNumber: safeSetNumber,
+              weightKg: safeWeight,
+              actualReps: safeReps,
+              ...(set.distanceMeters !== undefined &&
+              Number.isFinite(set.distanceMeters)
+                ? { distanceMeters: Math.max(0, Math.round(set.distanceMeters)) }
+                : {}),
+              rir: safeRir,
+              completed: true,
+              ...(computedE1rm !== undefined && computedE1rm > 0
+                ? { e1rmKg: computedE1rm }
+                : {}),
+            });
+          }
+          if (completedSets.length === 0) continue;
+          cleanExercises.push({
+            ...ex,
+            ...(resolvedLiftKey ? { liftKey: resolvedLiftKey } : {}),
+            sets: completedSets,
+          });
+        }
+
+        if (completedSetCount === 0 || cleanExercises.length === 0) {
+          return null;
+        }
+
+        const sessionId = createSessionId('dyn_session');
+        let createdSummary: LastCompletedSummary | null = null;
+
+        commitPersisted((state) => {
+          const rawSessionLog: WeightSessionLog = {
+            id: sessionId,
+            dateISO,
+            dayKey,
+            cycleWeek: state.currentCycleWeek,
+            title: trimmedTitle,
+            durationMinutes,
+            ...(input.note?.trim() ? { note: input.note.trim().slice(0, 300) } : {}),
+            exercises: cleanExercises,
+          };
+
+          const parsedSession = WeightSessionLogSchema.safeParse(rawSessionLog);
+          if (!parsedSession.success) {
+            return null;
+          }
+          const sessionLog = parsedSession.data;
+
+          const historicalPeakOneRm = extractHistoricalMaxLiftE1rms(
+            state.weightLogs,
+            state.userProfile.baseOneRm,
+          );
+          const sessionPeakOneRm = extractHistoricalMaxLiftE1rms(
+            [sessionLog],
+            { bench: 0, squat: 0, deadlift: 0, ohp: 0 },
+          );
+          const nextWeightLogs = [...state.weightLogs, sessionLog];
+          const updatedOneRm = extractCurrentLiftE1rms(
+            nextWeightLogs,
+            state.userProfile.baseOneRm,
+          );
+
+          const newPrLabels: string[] = [];
+          (['bench', 'squat', 'deadlift', 'ohp'] as const).forEach((lift) => {
+            if (sessionPeakOneRm[lift] > historicalPeakOneRm[lift]) {
+              newPrLabels.push(`${LIFT_LABELS[lift]} e1RM ${sessionPeakOneRm[lift]}kg`);
+            }
+          });
+
+          const sbdTotalKg = roundToHalf(
+            updatedOneRm.bench + updatedOneRm.squat + updatedOneRm.deadlift,
+          );
+
+          const summary: LastCompletedSummary = {
+            sessionId,
+            dateISO,
+            dayKey,
+            title: trimmedTitle,
+            tonnageKg: Math.round(totalTonnage),
+            completedSetCount,
+            durationMinutes,
+            newPrLabels,
+            updatedOneRm,
+            sbdTotalKg,
+          };
+          createdSummary = summary;
+
+          return {
+            weightLogs: nextWeightLogs,
+            lastCompletedSummary: summary,
+            syncMeta: markLogDatePending(state.syncMeta, dateISO, true),
+          };
+        });
+
+        return createdSummary;
+      },
+
+      updateLatestWorkoutNote: (sessionId, note) => {
+        const trimmed = note.trim().slice(0, 300);
+        if (!sessionId.trim() || !trimmed) return;
+        commitPersisted((state) => {
+          const target = state.weightLogs.find((item) => item.id === sessionId);
+          if (!target) return null;
+          return {
+            weightLogs: state.weightLogs.map((item) =>
+              item.id === sessionId ? { ...item, note: trimmed } : item,
+            ),
+            syncMeta: markLogDatePending(state.syncMeta, target.dateISO),
+          };
+        });
       },
 
       exportBackupJson: () => {

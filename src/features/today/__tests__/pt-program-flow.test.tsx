@@ -13,128 +13,62 @@ import { useWorkoutStore } from '../../../store/workout-store';
 
 function assertNoAiSlop(container: HTMLElement) {
   const text = container.textContent ?? '';
-  expect(text).not.toContain('—');
-  expect(text).not.toContain('·');
+  expect(text).not.toContain('\u2014');
+  expect(text).not.toContain('\u00B7');
   expect(/\p{Extended_Pictographic}/u.test(text)).toBe(false);
 }
 
-describe('PT program on the Today tab', () => {
+describe('Dynamic custom exercise addition inside v3 workout session', () => {
   beforeEach(() => {
-    vi.useFakeTimers();
-    // Tuesday 2026-12-08 10:00, a lift day on the PT program's default week
-    vi.setSystemTime(new Date(2026, 11, 8, 10, 0, 0));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date(2026, 11, 29, 10, 0, 0));
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
-    useWorkoutStore.getState().setProgram('pt_hybrid');
   });
 
   afterEach(() => {
     cleanup();
-    useWorkoutStore.getState().setProgram('classic_powerbuilding');
     useToastStore.getState().dismiss();
     vi.useRealTimers();
   });
 
-  it('recommends a lift template with reasons and lets me pick another one', () => {
+  it('adds a custom exercise mid-workout without relying on hardcoded weekly schedules', () => {
+    useWorkoutStore.getState().upsertDailyWorkoutPlan({
+      dateISO: '2026-12-29',
+      revision: 1,
+      title: '자유 상체 세션',
+      focusSummary: '어깨 부담을 줄인 상체 루틴',
+      estimatedMinutes: 40,
+      safetyBadges: [],
+      generatedBy: 'user',
+      generatedAt: '2026-12-29T08:00:00.000Z',
+      reason: '사용자가 직접 구성한 오늘 운동이에요',
+      exercises: [
+        {
+          exerciseId: 'ex_1',
+          name: '랫 풀다운',
+          muscleGroup: 'back',
+          sets: 1,
+          repsRange: '12회',
+          targetRir: 2,
+          suggestedWeightKg: 45,
+          restSeconds: 60,
+          alternatives: [],
+        },
+      ],
+    });
+
     const { container } = render(<App />);
-
-    expect(
-      screen.getByRole('heading', { name: '화요일 하체 A' }),
-    ).toBeInTheDocument();
-    const reasons = screen.getByRole('list', { name: '추천 이유' });
-    expect(within(reasons).getByText('하체는 HIIT 전날이 나아요')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '다른 루틴 고르기' }));
-    const picker = screen.getByRole('dialog', { name: '오늘 할 루틴 고르기' });
-    fireEvent.click(within(picker).getByRole('button', { name: /가슴 \+ 팔/ }));
-
-    expect(
-      screen.getByRole('heading', { name: '화요일 가슴 + 팔' }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText('직접 골랐어요. 추천은 하체 A예요'),
-    ).toBeInTheDocument();
-    assertNoAiSlop(container);
-
-    fireEvent.click(screen.getByRole('button', { name: '추천대로 하기' }));
-    expect(
-      screen.getByRole('heading', { name: '화요일 하체 A' }),
-    ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '다른 루틴 고르기' }));
-    fireEvent.click(
-      within(
-        screen.getByRole('dialog', { name: '오늘 할 루틴 고르기' }),
-      ).getByRole('button', { name: /가슴 \+ 팔/ }),
-    );
     fireEvent.click(screen.getByRole('button', { name: '오늘 운동 시작하기' }));
-    const session = useWorkoutStore.getState().activeSession;
-    expect(session?.templateId).toBe('pt_chest_arms');
-    expect(session?.exercises.map((e) => e.exerciseId)).toEqual([
-      'bench_top',
-      'bench_backoff',
-      'incline_db_press',
-      'incline_curl_cable_ext',
-    ]);
-    useWorkoutStore.getState().discardActiveWorkout();
-  });
 
-  it('logs a PT day with the parts the trainer worked', () => {
-    const { container } = render(<App />);
-
-    fireEvent.click(screen.getByRole('button', { name: /월요일/ }));
-    expect(
-      screen.getByRole('heading', { name: '월요일 PT' }),
-    ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'PT 기록하기' }));
-    const sheet = screen.getByRole('dialog', { name: 'PT 기록하기' });
-    expect(within(sheet).getByRole('button', { name: '등' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    fireEvent.click(within(sheet).getByRole('button', { name: '가슴' }));
-    fireEvent.click(within(sheet).getByRole('button', { name: 'PT 기록 저장하기' }));
-
-    expect(screen.getByText('등, 어깨, 가슴 PT를 받았어요')).toBeInTheDocument();
-    expect(useWorkoutStore.getState().ptLogs[0]).toMatchObject({
-      dateISO: '2026-12-07',
-      parts: ['back', 'shoulders', 'chest'],
+    const session = screen.getByRole('region', { name: '동적 오늘의 운동 실행' });
+    fireEvent.click(within(session).getByRole('button', { name: '종목 직접 추가' }));
+    fireEvent.change(within(session).getByLabelText('새 종목 이름'), {
+      target: { value: '페이스 풀' },
     });
+    fireEvent.click(within(session).getByRole('button', { name: '추가하기' }));
+
+    expect(within(session).getByText('페이스 풀')).toBeInTheDocument();
     assertNoAiSlop(container);
-  });
-
-  it('moves a PT day for this week from the week layout sheet', () => {
-    render(<App />);
-
-    expect(
-      screen.getByRole('button', { name: /수요일 9일 HIIT/ }),
-    ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '요일 배치 바꾸기' }));
-    const sheet = screen.getByRole('dialog', { name: '프로그램과 요일 배치' });
-    fireEvent.click(
-      within(within(sheet).getByRole('tablist', { name: '수요일 배치' })).getByRole(
-        'tab',
-        { name: 'PT' },
-      ),
-    );
-    fireEvent.click(
-      within(within(sheet).getByRole('tablist', { name: '목요일 배치' })).getByRole(
-        'tab',
-        { name: 'HIIT' },
-      ),
-    );
-
-    expect(useWorkoutStore.getState().weekLayoutOverrides['2026-12-07']).toMatchObject({
-      wed: 'pt',
-      thu: 'hiit',
-    });
-    expect(
-      screen.getByRole('button', { name: /수요일 9일 PT/, hidden: true }),
-    ).toBeInTheDocument();
-
-    fireEvent.click(within(sheet).getByRole('button', { name: '기본 배치로 되돌리기' }));
-    expect(useWorkoutStore.getState().weekLayoutOverrides).toEqual({});
   });
 });

@@ -1,16 +1,24 @@
+import { normalizePairingCode } from '@liftlog/sync-protocol';
 import {
   ChevronDown,
   Download,
   ExternalLink,
+  Laptop,
   RefreshCw,
   Smartphone,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { normalizePairingCode } from '@liftlog/sync-protocol';
-import { BottomSheet, NumberStepper, showToast } from '../../components/ui';
-import type { CycleWeek } from '../../domain/types';
-import { useSoundHaptics } from '../../hooks/useSoundHaptics';
+import { toast } from 'sonner';
+import {
+  BottomSheet,
+  CollapsibleSection,
+  NumberStepper,
+  ToggleSwitch,
+  showToast,
+  triggerHapticLight,
+} from '../../components/ui';
 import {
   clearGitHubSyncConfig,
   isGitHubSyncConfigured,
@@ -19,6 +27,10 @@ import {
   saveGitHubSyncConfig,
   type GitHubSyncConfig,
 } from '../../services/github-sync-storage';
+import {
+  useHubDetectionStore,
+  type HubAiProvider,
+} from '../../services/hub-local-client';
 import {
   DEFAULT_OTA_RELEASE_URL,
   otaUpdater,
@@ -44,14 +56,12 @@ export interface SettingsDrawerProps {
   onInstallPwa?: () => void;
 }
 
-const CYCLE_WEEKS: readonly { week: CycleWeek; label: string }[] = [
-  { week: 1, label: '1주' },
-  { week: 2, label: '2주' },
-  { week: 3, label: '3주' },
-  { week: 4, label: '4주' },
-  { week: 5, label: '5주' },
-  { week: 6, label: '6주(디로드)' },
-];
+const AI_PROVIDER_LABELS: Record<HubAiProvider, string> = {
+  agy: 'Antigravity CLI',
+  gemini: 'Gemini CLI',
+  codex: 'Codex CLI',
+  custom: '사용자 지정 CLI',
+};
 
 const APK_DOWNLOAD_URL =
   'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/latest/download/power-hybrid-release.apk';
@@ -91,7 +101,6 @@ export function SettingsDrawer({
   onInstallPwa,
 }: SettingsDrawerProps) {
   const isDemoMode = useWorkoutStore((s) => s.isDemoMode);
-  const currentCycleWeek = useWorkoutStore((s) => s.currentCycleWeek);
   const userProfile = useWorkoutStore((s) => s.userProfile);
   const weightLogs = useWorkoutStore((s) => s.weightLogs);
   const f45Logs = useWorkoutStore((s) => s.f45Logs);
@@ -105,7 +114,6 @@ export function SettingsDrawer({
 
   const loadDemoData = useWorkoutStore((s) => s.loadDemoData);
   const resetToLiveCleanState = useWorkoutStore((s) => s.resetToLiveCleanState);
-  const setCycleWeek = useWorkoutStore((s) => s.setCycleWeek);
   const updateBaseOneRm = useWorkoutStore((s) => s.updateBaseOneRm);
   const updateUserProfile = useWorkoutStore((s) => s.updateUserProfile);
   const updateSettings = useWorkoutStore((s) => s.updateSettings);
@@ -113,6 +121,8 @@ export function SettingsDrawer({
   const exportBackupJson = useWorkoutStore((s) => s.exportBackupJson);
   const importBackupJson = useWorkoutStore((s) => s.importBackupJson);
 
+  const hubDetected = useHubDetectionStore((s) => s.detected);
+  const hubAiProvider = useHubDetectionStore((s) => s.aiProvider);
   const isSyncing = useSyncUiStore((s) => s.isSyncing);
   const isTesting = useSyncUiStore((s) => s.isTesting);
   const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
@@ -144,10 +154,7 @@ export function SettingsDrawer({
   const otaLastCheckedAt = useOtaUiStore((s) => s.lastCheckedAt);
   const otaLastError = useOtaUiStore((s) => s.lastError);
 
-  const { triggerTapHaptic } = useSoundHaptics();
-
   const [isApplyingOta, setIsApplyingOta] = useState(false);
-
   const [confirmLiveReset, setConfirmLiveReset] = useState(false);
   const [relayUrlDraft, setRelayUrlDraft] = useState(
     () => loadRelaySyncConfig().relayUrl,
@@ -209,7 +216,6 @@ export function SettingsDrawer({
     const currentlyPaired = isRelaySyncConfigured(loadedRelay);
 
     if (currentlyPaired) {
-      // Protect existing hub connection from being silently overwritten by an external link
       setAlreadyPairedLinkNotice(true);
       setFromExternalPairingLink(false);
       setRelayUrlDraft(loadedRelay.relayUrl);
@@ -236,14 +242,14 @@ export function SettingsDrawer({
       Object.keys(bodyCheckInLogs).length > 0);
 
   const handleLoadDemo = () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     loadDemoData();
     setConfirmLiveReset(false);
     showToast('3주 샘플 기록을 불러왔어요');
   };
 
   const handleResetToLiveClick = () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     if (hasLiveLogs) {
       setConfirmLiveReset(true);
       return;
@@ -254,7 +260,7 @@ export function SettingsDrawer({
   };
 
   const handleConfirmLiveReset = () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     resetToLiveCleanState();
     setConfirmLiveReset(false);
     showToast('실전 기록을 비우고 1주차부터 새로 시작해요');
@@ -274,37 +280,21 @@ export function SettingsDrawer({
     return syncMeta.lastPushAt ?? syncMeta.lastPullAt;
   })();
 
-  const aiPlanStatusLabel = (() => {
-    if (aiPlan && syncMeta.lastAiPlanStatus === 'loaded') {
-      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiPlanAppliedAt)})`;
-    }
-    if (syncMeta.lastAiPlanStatus === 'not_found') {
-      return '아직 AI 조정안 없음';
-    }
-    if (syncMeta.lastAiPlanStatus === 'error') {
-      return '불러오기 오류';
-    }
-    if (aiPlan) {
-      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiPlanAppliedAt)})`;
-    }
-    return '아직 확인하지 않았어요';
-  })();
+  const aiPlanStatusLabel = aiPlan
+    ? `반영됨 (${formatLocalTimestamp(syncMeta.lastAiPlanAppliedAt)})`
+    : syncMeta.lastAiPlanStatus === 'not_found'
+      ? '아직 AI 조정안 없음'
+      : syncMeta.lastAiPlanStatus === 'error'
+        ? '불러오기 오류'
+        : '아직 확인하지 않았어요';
 
-  const aiCoachStatusLabel = (() => {
-    if (aiCoachReport && syncMeta.lastAiCoachStatus === 'loaded') {
-      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiCoachAppliedAt)})`;
-    }
-    if (syncMeta.lastAiCoachStatus === 'not_found') {
-      return '아직 코칭 리포트 없음';
-    }
-    if (syncMeta.lastAiCoachStatus === 'error') {
-      return '불러오기 오류';
-    }
-    if (aiCoachReport) {
-      return `반영됨 (${formatLocalTimestamp(syncMeta.lastAiCoachAppliedAt)})`;
-    }
-    return '아직 확인하지 않았어요';
-  })();
+  const aiCoachStatusLabel = aiCoachReport
+    ? `반영됨 (${formatLocalTimestamp(syncMeta.lastAiCoachAppliedAt)})`
+    : syncMeta.lastAiCoachStatus === 'not_found'
+      ? '아직 코칭 리포트 없음'
+      : syncMeta.lastAiCoachStatus === 'error'
+        ? '불러오기 오류'
+        : '아직 확인하지 않았어요';
 
   const normalizedPairingCode = normalizePairingCode(pairingCodeDraft).slice(0, 6);
   const canSubmitPairing =
@@ -314,47 +304,32 @@ export function SettingsDrawer({
 
   const relayStatusBadge = (() => {
     if (relayConnectionState === 'reauth_required') {
-      return {
-        label: '재연결 필요',
-        className: 'bg-[#FFEBEE] text-[#C92A2A]',
-      };
+      return { label: '재연결 필요', className: 'bg-[#FFEBEE] text-[#C92A2A]' };
+    }
+    if (hubDetected && !isRelayPaired) {
+      return { label: 'Mac 허브 온라인', className: 'bg-[#E8F3FF] text-[#0064FF]' };
     }
     if (!isRelayPaired) {
-      return {
-        label: '연결 안 됨',
-        className: 'bg-[#F2F4F6] text-[#4E5968]',
-      };
+      return { label: '연결 안 됨', className: 'bg-[#F2F4F6] text-[#4E5968]' };
     }
     if (relayConnectionState === 'connected') {
-      return {
-        label: '실시간 연결됨',
-        className: 'bg-[#E8FAF0] text-[#027A48]',
-      };
+      return { label: '실시간 연결됨', className: 'bg-[#E8FAF0] text-[#027A48]' };
     }
     if (
       isRelaySyncing ||
       relayConnectionState === 'syncing' ||
       relayConnectionState === 'connecting'
     ) {
-      return {
-        label: '동기화 중',
-        className: 'bg-[#E8F3FF] text-[#1B64DA]',
-      };
+      return { label: '동기화 중', className: 'bg-[#E8F3FF] text-[#1B64DA]' };
     }
     if (relayConnectionState === 'offline') {
-      return {
-        label: '오프라인 대기',
-        className: 'bg-[#FFF5E6] text-[#B45309]',
-      };
+      return { label: '오프라인 대기', className: 'bg-[#FFF5E6] text-[#B45309]' };
     }
-    return {
-      label: '연결됨',
-      className: 'bg-[#E8FAF0] text-[#027A48]',
-    };
+    return { label: '연결됨', className: 'bg-[#E8FAF0] text-[#027A48]' };
   })();
 
   const handlePairWithRelay = async () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     const urlCheck = validateRelayUrl(relayUrlDraft);
     if (!urlCheck.ok) {
       setRelayFeedback({ tone: 'error', text: urlCheck.error });
@@ -385,7 +360,7 @@ export function SettingsDrawer({
           tone: 'success',
           text: '데스크톱 허브와 연결하고 기존 기록 동기화를 마쳤어요.',
         });
-        showToast('허브와 연결했어요');
+        toast.success('허브와 연결했어요');
       } else {
         if (result.paired) {
           setPairingCodeDraft('');
@@ -403,7 +378,7 @@ export function SettingsDrawer({
   };
 
   const handleRelaySyncNow = async () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     setRelayFeedback(null);
     const result = await relaySyncManager.syncNow();
     if (result.ok) {
@@ -415,14 +390,14 @@ export function SettingsDrawer({
         tone: 'success',
         text: `허브 동기화를 마쳤어요.${aiNote}`,
       });
-      showToast('허브 동기화를 완료했어요');
+      toast.success('허브 동기화를 완료했어요');
     } else if (result.error) {
       setRelayFeedback({ tone: 'error', text: result.error });
     }
   };
 
   const handleDisconnectRelay = () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     relaySyncManager.disconnect();
     setPairingCodeDraft('');
     setFromExternalPairingLink(false);
@@ -431,11 +406,11 @@ export function SettingsDrawer({
       tone: 'success',
       text: '허브 연결을 해제하고 기기 토큰을 삭제했어요.',
     });
-    showToast('허브 연결을 해제했어요');
+    toast.success('허브 연결을 해제했어요');
   };
 
   const handleTestGitHubConnection = async () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     const cleaned = sanitizeGitHubSyncConfig(syncDraft);
     setSyncDraft(cleaned);
 
@@ -462,12 +437,9 @@ export function SettingsDrawer({
             ? '비공개 저장소 연결을 확인하고 설정을 저장했어요.'
             : '저장소 연결을 확인하고 설정을 저장했어요.',
         });
-        showToast('GitHub 연결을 확인했어요');
+        toast.success('GitHub 연결을 확인했어요');
       } else {
-        setSyncFeedback({
-          tone: 'error',
-          text: result.error,
-        });
+        setSyncFeedback({ tone: 'error', text: result.error });
       }
     } finally {
       setIsTesting(false);
@@ -475,7 +447,7 @@ export function SettingsDrawer({
   };
 
   const handleSyncNow = async () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     const cleaned = sanitizeGitHubSyncConfig(syncDraft);
     setSyncDraft(cleaned);
 
@@ -506,7 +478,7 @@ export function SettingsDrawer({
         tone: 'success',
         text: `동기화를 마쳤어요. ${aiText}`,
       });
-      showToast('GitHub 동기화를 완료했어요');
+      toast.success('GitHub 동기화를 완료했어요');
     } else {
       setSyncFeedback({
         tone: 'error',
@@ -516,7 +488,7 @@ export function SettingsDrawer({
   };
 
   const handleDisconnectGitHub = () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     clearGitHubSyncConfig();
     bumpConfigVersion();
     syncManager.resetPullCooldown();
@@ -527,7 +499,7 @@ export function SettingsDrawer({
       tone: 'success',
       text: '연결을 해제하고 로컬 PAT를 삭제했어요.',
     });
-    showToast('GitHub 연결을 해제했어요');
+    toast.success('GitHub 연결을 해제했어요');
   };
 
   const otaBusy = otaStatus === 'checking' || otaStatus === 'downloading';
@@ -543,43 +515,25 @@ export function SettingsDrawer({
       return { label: '확인 중', className: 'bg-[#E8F3FF] text-[#1B64DA]' };
     }
     if (otaStatus === 'downloading') {
-      return {
-        label: '다운로드 중',
-        className: 'bg-[#E8F3FF] text-[#1B64DA]',
-      };
+      return { label: '다운로드 중', className: 'bg-[#E8F3FF] text-[#1B64DA]' };
     }
     if (otaStatus === 'ready') {
-      return {
-        label: '업데이트 준비됨',
-        className: 'bg-[#E8FAF0] text-[#027A48]',
-      };
+      return { label: '업데이트 준비됨', className: 'bg-[#E8FAF0] text-[#027A48]' };
     }
     if (otaStatus === 'native_update_required') {
-      return {
-        label: 'APK 업데이트 필요',
-        className: 'bg-[#FFF4E5] text-[#B45309]',
-      };
+      return { label: 'APK 업데이트 필요', className: 'bg-[#FFF4E5] text-[#B45309]' };
     }
     if (otaStatus === 'error') {
-      return {
-        label: '확인 실패',
-        className: 'bg-[#FFEBEE] text-[#C92A2A]',
-      };
+      return { label: '확인 실패', className: 'bg-[#FFEBEE] text-[#C92A2A]' };
     }
     if (otaStatus === 'up_to_date') {
-      return {
-        label: '최신 버전',
-        className: 'bg-[#E8FAF0] text-[#027A48]',
-      };
+      return { label: '최신 버전', className: 'bg-[#E8FAF0] text-[#027A48]' };
     }
-    return {
-      label: '최신 버전',
-      className: 'bg-[#F2F4F6] text-[#4E5968]',
-    };
+    return { label: '최신 버전', className: 'bg-[#F2F4F6] text-[#4E5968]' };
   })();
 
   const handleCheckOtaUpdate = async () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     const result = await otaUpdater.checkForUpdates({ force: true });
     if (result.status === 'ready' && result.readyBundle) {
       showToast(`새 버전(v${result.readyBundle.version})이 준비됐어요`);
@@ -593,7 +547,7 @@ export function SettingsDrawer({
   };
 
   const handleApplyOtaUpdate = async () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     setIsApplyingOta(true);
     try {
       const result = await otaUpdater.applyReadyUpdate();
@@ -606,7 +560,7 @@ export function SettingsDrawer({
   };
 
   const handleExportBackup = () => {
-    triggerTapHaptic();
+    triggerHapticLight();
     const filename = `liftlog-backup-${getLocalTodayIso()}.json`;
 
     try {
@@ -635,7 +589,7 @@ export function SettingsDrawer({
         tone: 'success',
         text: `${filename} 백업 파일을 내려받았어요.`,
       });
-      showToast('JSON 백업 파일을 내보냈어요');
+      toast.success('JSON 백업 파일을 내보냈어요');
     } catch {
       setBackupFeedback({
         tone: 'error',
@@ -657,12 +611,9 @@ export function SettingsDrawer({
           tone: 'success',
           text: '백업 데이터를 성공적으로 불러왔어요.',
         });
-        showToast('백업 데이터를 복원했어요');
+        toast.success('백업 데이터를 복원했어요');
       } else {
-        setBackupFeedback({
-          tone: 'error',
-          text: result.error,
-        });
+        setBackupFeedback({ tone: 'error', text: result.error });
       }
     } catch {
       setBackupFeedback({
@@ -672,238 +623,48 @@ export function SettingsDrawer({
     }
   };
 
+  const weightUnit = settings.weightUnit ?? 'kg';
+  const autoMacroCalc = settings.autoMacroCalc ?? true;
+  const autoCoachReplanNotice = settings.autoCoachReplanNotice ?? true;
+  const aiEngineLabel = hubAiProvider
+    ? AI_PROVIDER_LABELS[hubAiProvider]
+    : hubDetected || isRelayPaired
+      ? '허브 설정 따름'
+      : '허브 미연결';
+
   return (
     <BottomSheet
       open={open}
       onClose={onClose}
       title="설정 및 데이터 관리"
-      description="주기화 주차, 기준 1RM, 알림 및 백업을 한곳에서 관리해요"
+      description="허브 동기화, AI 코치, 단위 및 데이터 백업을 한곳에서 관리해요"
     >
-      <div className="divide-y divide-[#F2F4F6]">
-        <section className="space-y-3 pb-5">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[16px] font-bold text-[#191F28]">데이터 모드</h3>
-            <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#1B64DA]">
-              {isDemoMode ? '체험 데이터 사용 중' : '내 실전 기록 모드'}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <button
-              type="button"
-              onClick={handleLoadDemo}
-              className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              3주 샘플 기록 불러오기
-            </button>
-            <button
-              type="button"
-              onClick={handleResetToLiveClick}
-              className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#4E5968] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              내 실전 기록으로 초기화
-            </button>
-          </div>
-
-          {confirmLiveReset ? (
-            <div
-              role="alert"
-              className="space-y-3 rounded-[14px] bg-[#FFEBEE] p-4"
-            >
-              <p className="text-[14px] font-semibold leading-relaxed text-[#C92A2A]">
-                정말 실전 기록을 비우고 1주차부터 시작할까요?
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleConfirmLiveReset}
-                  className="min-h-12 cursor-pointer rounded-[14px] bg-[#C92A2A] px-3 text-[14px] font-bold text-white hover:bg-[#A61E1E] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-                >
-                  기록 초기화하기
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmLiveReset(false)}
-                  className="min-h-12 cursor-pointer rounded-[14px] bg-white px-3 text-[14px] font-semibold text-[#191F28] hover:bg-[#F2F4F6] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-                >
-                  취소
-                </button>
+      <div className="space-y-5 pb-3">
+        {/* 1. Mac 허브 / Relay 연결 카드 */}
+        <section
+          aria-label="허브 연결 설정"
+          className="space-y-4 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <div className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] bg-[#E8F3FF] text-[#0064FF]">
+                <Laptop className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h3 className="text-[15px] font-bold text-[#191F28]">
+                  {isRelayPaired
+                    ? 'Mac 허브 연결됨'
+                    : hubDetected
+                      ? '로컬 Mac 허브 실행 중'
+                      : '허브 연결 (6자리 페어링 코드)'}
+                </h3>
+                <p className="mt-0.5 text-[12px] text-[#6B7684]">
+                  데스크톱 허브와 모바일 간 실시간 동기화
+                </p>
               </div>
             </div>
-          ) : null}
-        </section>
-
-        <section className="space-y-3 py-5">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[16px] font-bold text-[#191F28]">
-              주기화 주차 관리
-            </h3>
-            <span className="shrink-0 whitespace-nowrap text-[13px] font-semibold text-[#6B7684] tabular-nums">
-              현재 {currentCycleWeek}주차
-            </span>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2">
-            {CYCLE_WEEKS.map(({ week, label }) => {
-              const isSelected = currentCycleWeek === week;
-              return (
-                <button
-                  key={week}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => {
-                    triggerTapHaptic();
-                    setCycleWeek(week);
-                    showToast(`${label}로 변경했어요`);
-                  }}
-                  className={`min-h-12 min-w-0 cursor-pointer whitespace-nowrap rounded-[14px] px-1.5 text-[13px] font-bold min-[380px]:px-2 min-[380px]:text-[14px] tabular-nums active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] ${
-                    isSelected
-                      ? 'bg-[#1B64DA] text-white hover:bg-[#1552B8]'
-                      : 'bg-[#F2F4F6] text-[#4E5968] hover:bg-[#E5E8EB]'
-                  }`}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        <section className="space-y-4 py-5">
-          <h3 className="text-[16px] font-bold text-[#191F28]">
-            기준 1RM 및 체중
-          </h3>
-
-          <div className="space-y-4">
-            <NumberStepper
-              label="벤치프레스 1RM"
-              value={userProfile.baseOneRm.bench}
-              step={2.5}
-              min={0}
-              max={400}
-              unitLabel="kg"
-              allowDecimal
-              onChange={(bench) => updateBaseOneRm({ bench })}
-              onStepFeedback={triggerTapHaptic}
-            />
-            <NumberStepper
-              label="백 스쿼트 1RM"
-              value={userProfile.baseOneRm.squat}
-              step={2.5}
-              min={0}
-              max={500}
-              unitLabel="kg"
-              allowDecimal
-              onChange={(squat) => updateBaseOneRm({ squat })}
-              onStepFeedback={triggerTapHaptic}
-            />
-            <NumberStepper
-              label="데드리프트 1RM"
-              value={userProfile.baseOneRm.deadlift}
-              step={2.5}
-              min={0}
-              max={500}
-              unitLabel="kg"
-              allowDecimal
-              onChange={(deadlift) => updateBaseOneRm({ deadlift })}
-              onStepFeedback={triggerTapHaptic}
-            />
-            <NumberStepper
-              label="OHP 1RM"
-              value={userProfile.baseOneRm.ohp}
-              step={2.5}
-              min={0}
-              max={300}
-              unitLabel="kg"
-              allowDecimal
-              onChange={(ohp) => updateBaseOneRm({ ohp })}
-              onStepFeedback={triggerTapHaptic}
-            />
-            <NumberStepper
-              label="체중 (kg)"
-              value={userProfile.weightKg}
-              step={0.5}
-              min={30}
-              max={250}
-              unitLabel="kg"
-              allowDecimal
-              onChange={(weightKg) => updateUserProfile({ weightKg })}
-              onStepFeedback={triggerTapHaptic}
-            />
-          </div>
-        </section>
-
-        <section className="space-y-4 py-5">
-          <h3 className="text-[16px] font-bold text-[#191F28]">알림</h3>
-
-          <div className="space-y-2">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.soundEnabled}
-              onClick={() => {
-                triggerTapHaptic();
-                updateSettings({ soundEnabled: !settings.soundEnabled });
-              }}
-              className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-3 rounded-[14px] bg-[#F2F4F6] px-4 py-2.5 text-left active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              <span className="text-[14px] font-semibold text-[#191F28]">
-                휴식 종료 차임벨 소리 켜기
-              </span>
-              <span
-                aria-hidden="true"
-                className={`inline-flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 ${
-                  settings.soundEnabled ? 'bg-[#1B64DA]' : 'bg-[#6B7684]'
-                }`}
-              >
-                <span
-                  className={`h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150 ${
-                    settings.soundEnabled ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </span>
-            </button>
-
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.vibrationEnabled}
-              onClick={() => {
-                updateSettings({ vibrationEnabled: !settings.vibrationEnabled });
-              }}
-              className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-3 rounded-[14px] bg-[#F2F4F6] px-4 py-2.5 text-left active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              <span className="text-[14px] font-semibold text-[#191F28]">
-                터치 및 타이머 진동 켜기
-              </span>
-              <span
-                aria-hidden="true"
-                className={`inline-flex h-7 w-12 shrink-0 items-center rounded-full p-0.5 ${
-                  settings.vibrationEnabled ? 'bg-[#1B64DA]' : 'bg-[#6B7684]'
-                }`}
-              >
-                <span
-                  className={`h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150 ${
-                    settings.vibrationEnabled ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </span>
-            </button>
-          </div>
-        </section>
-
-        <section className="space-y-4 py-5" aria-label="허브 연결 설정">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h3 className="text-[16px] font-bold text-[#191F28]">
-                허브 연결 (6자리 페어링 코드)
-              </h3>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-[#6B7684]">
-                데스크톱 허브에서 발급한 코드로 모바일과 실시간 동기화해요
-              </p>
-            </div>
             <span
-              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${relayStatusBadge.className}`}
+              className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold ${relayStatusBadge.className}`}
             >
               {relayStatusBadge.label}
             </span>
@@ -938,27 +699,27 @@ export function SettingsDrawer({
 
           {isRelayPaired ? (
             <div className="space-y-3">
-              <div className="space-y-1.5 rounded-[16px] bg-[#F2F4F6] px-4 py-3.5 text-[13px]">
+              <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-3.5 py-3 text-[13px]">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">연결 기기</span>
+                  <span className="text-[#6B7684]">연결 기기</span>
                   <span className="font-semibold text-[#191F28]">
                     {relayConnectedDeviceName || '내 기기'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">Relay 주소</span>
+                  <span className="text-[#6B7684]">Relay 주소</span>
                   <span className="max-w-[200px] truncate font-semibold text-[#191F28]">
                     {relayConnectedUrl}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">마지막 동기화</span>
+                  <span className="text-[#6B7684]">마지막 동기화</span>
                   <span className="font-semibold text-[#191F28] tabular-nums">
                     {formatLocalTimestamp(relayLastSyncAt)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">대기 중인 이벤트</span>
+                  <span className="text-[#6B7684]">대기 중인 이벤트</span>
                   <span className="font-semibold text-[#191F28] tabular-nums">
                     {relayPendingCount}건
                   </span>
@@ -975,7 +736,7 @@ export function SettingsDrawer({
                   type="button"
                   disabled={isRelaySyncing}
                   onClick={() => void handleRelaySyncNow()}
-                  className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-3 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-50"
                 >
                   <RefreshCw
                     className={`h-4 w-4 shrink-0 ${isRelaySyncing ? 'animate-spin' : ''}`}
@@ -987,7 +748,7 @@ export function SettingsDrawer({
                   type="button"
                   disabled={isRelaySyncing}
                   onClick={handleDisconnectRelay}
-                  className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#4E5968] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="min-h-11 cursor-pointer whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#4E5968] transition-colors hover:bg-[#E5E8EB] disabled:opacity-50"
                 >
                   연결 해제
                 </button>
@@ -998,7 +759,7 @@ export function SettingsDrawer({
               <div className="space-y-1.5">
                 <label
                   htmlFor="relay-sync-url"
-                  className="block text-[14px] font-semibold text-[#191F28]"
+                  className="block text-[13px] font-semibold text-[#191F28]"
                 >
                   Relay 주소
                 </label>
@@ -1009,15 +770,15 @@ export function SettingsDrawer({
                   onChange={(event) => setRelayUrlDraft(event.target.value)}
                   placeholder="https://relay.example.workers.dev"
                   autoComplete="off"
-                  className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-[#0064FF]"
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label
                     htmlFor="relay-pairing-code"
-                    className="block text-[14px] font-semibold text-[#191F28]"
+                    className="block text-[13px] font-semibold text-[#191F28]"
                   >
                     6자리 페어링 코드
                   </label>
@@ -1034,14 +795,14 @@ export function SettingsDrawer({
                     }
                     placeholder="AB23CD"
                     autoComplete="off"
-                    className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 font-mono text-base font-bold tracking-[0.2em] text-[#191F28] placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                    className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 font-mono text-base font-bold tracking-[0.2em] text-[#191F28] placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-[#0064FF]"
                   />
                 </div>
 
                 <div className="space-y-1.5">
                   <label
                     htmlFor="relay-device-name"
-                    className="block text-[14px] font-semibold text-[#191F28]"
+                    className="block text-[13px] font-semibold text-[#191F28]"
                   >
                     기기 이름
                   </label>
@@ -1053,7 +814,7 @@ export function SettingsDrawer({
                     onChange={(event) => setDeviceNameDraft(event.target.value)}
                     placeholder="내 스마트폰"
                     autoComplete="off"
-                    className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                    className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28] placeholder:text-[#6B7684] focus-visible:outline-2 focus-visible:outline-[#0064FF]"
                   />
                 </div>
               </div>
@@ -1062,7 +823,7 @@ export function SettingsDrawer({
                 type="button"
                 disabled={!canSubmitPairing}
                 onClick={() => void handlePairWithRelay()}
-                className="min-h-[52px] w-full cursor-pointer rounded-[14px] bg-[#1B64DA] px-4 text-[15px] font-bold text-white hover:bg-[#1552B8] disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                className="min-h-12 w-full cursor-pointer whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {isPairingSubmitting ? '연결하고 동기화하는 중...' : '연결하기'}
               </button>
@@ -1076,7 +837,7 @@ export function SettingsDrawer({
           {relayFeedback ? (
             <p
               role={relayFeedback.tone === 'error' ? 'alert' : 'status'}
-              className={`rounded-[14px] px-4 py-3 text-[13px] font-semibold ${
+              className={`rounded-[12px] px-3.5 py-2.5 text-[13px] font-semibold ${
                 relayFeedback.tone === 'error'
                   ? 'bg-[#FFEBEE] text-[#C92A2A]'
                   : 'bg-[#E8FAF0] text-[#027A48]'
@@ -1087,222 +848,166 @@ export function SettingsDrawer({
           ) : null}
         </section>
 
-        <section className="py-5" aria-label="GitHub 동기화 설정">
-          <details className="group space-y-4">
-            <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-2 rounded-[14px] bg-[#F8FAFC] px-4 py-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]">
-              <div className="flex min-w-0 items-center gap-2">
-                <ChevronDown
-                  className="h-4 w-4 shrink-0 text-[#4E5968] transition-transform duration-150 group-open:rotate-180"
-                  aria-hidden="true"
-                />
-                <span className="text-[15px] font-bold text-[#191F28]">
-                  고급 / 기존 GitHub 동기화
+        {/* 2. AI 코치 설정 */}
+        <section aria-label="AI 코치 설정" className="space-y-2.5">
+          <h3 className="px-1 text-[13px] font-bold text-[#6B7684]">
+            AI 코치 설정
+          </h3>
+          <div className="space-y-2.5 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
+            <div className="flex items-center justify-between gap-2 pb-1">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-[#F2F4F6] text-[#0064FF]">
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <span className="text-[14px] font-bold text-[#191F28]">
+                  AI 엔진
                 </span>
               </div>
-              <span
-                className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${
-                  isSyncing
-                    ? 'bg-[#E8F3FF] text-[#1B64DA]'
-                    : isSyncSaved
-                      ? 'bg-[#E8FAF0] text-[#027A48]'
-                      : 'bg-[#F2F4F6] text-[#4E5968]'
-                }`}
-              >
-                {isSyncing ? '동기화 중' : isSyncSaved ? '연결됨' : '연결 안 됨'}
+              <span className="rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF]">
+                {aiEngineLabel}
               </span>
-            </summary>
+            </div>
 
-            <div className="space-y-4 pt-1">
-              {isRelayPaired ? (
-                <p className="rounded-[12px] bg-[#E8F3FF] px-3.5 py-2.5 text-[12px] font-semibold leading-relaxed text-[#1B64DA]">
-                  허브 Relay가 기본 동기화 채널로 동작 중이에요. 기존 GitHub 동기화는 수동 백업이나 호환 용도로만 유지돼요.
-                </p>
-              ) : null}
+            <ToggleSwitch
+              label="식단 및 운동 자동 재구성 알림"
+              description="컨디션 변화에 맞춰 계획을 자동으로 조정해 알려드려요"
+              checked={autoCoachReplanNotice}
+              onChange={(checked) =>
+                updateSettings({ autoCoachReplanNotice: checked })
+              }
+            />
 
-          <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-4 py-3 text-[13px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#4E5968]">마지막 동기화</span>
-              <span className="font-semibold text-[#191F28] tabular-nums">
-                {formatLocalTimestamp(lastSyncIso)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#4E5968]">대기 중인 업로드</span>
-              <span className="font-semibold text-[#191F28] tabular-nums">
-                {pendingUploadCount}건
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#4E5968]">AI 조정안</span>
-              <span className="font-semibold text-[#191F28] tabular-nums">
-                {aiPlanStatusLabel}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#4E5968]">AI 코칭 리포트</span>
-              <span className="font-semibold text-[#191F28] tabular-nums">
-                {aiCoachStatusLabel}
-              </span>
-            </div>
-            {syncMeta.lastError ? (
-              <p className="pt-1 text-[12px] font-semibold text-[#C92A2A]">
-                {syncMeta.lastError}
-              </p>
-            ) : null}
+            <ToggleSwitch
+              label="휴식 종료 차임벨 소리 켜기"
+              checked={settings.soundEnabled}
+              onChange={(checked) => updateSettings({ soundEnabled: checked })}
+            />
+
+            <ToggleSwitch
+              label="터치 및 타이머 진동 켜기"
+              checked={settings.vibrationEnabled}
+              onChange={(checked) =>
+                updateSettings({ vibrationEnabled: checked })
+              }
+            />
           </div>
-
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="github-sync-owner"
-                className="block text-[14px] font-semibold text-[#191F28]"
-              >
-                GitHub 사용자명
-              </label>
-              <input
-                id="github-sync-owner"
-                type="text"
-                value={syncDraft.owner}
-                onChange={(event) =>
-                  setSyncDraft((prev) => ({
-                    ...prev,
-                    owner: event.target.value,
-                  }))
-                }
-                placeholder="GitHub 아이디를 입력해요"
-                autoComplete="off"
-                className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="github-sync-repo"
-                  className="block text-[14px] font-semibold text-[#191F28]"
-                >
-                  데이터 레포명
-                </label>
-                <input
-                  id="github-sync-repo"
-                  type="text"
-                  value={syncDraft.repo}
-                  onChange={(event) =>
-                    setSyncDraft((prev) => ({
-                      ...prev,
-                      repo: event.target.value,
-                    }))
-                  }
-                  placeholder="liftlog-data"
-                  autoComplete="off"
-                  className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="github-sync-branch"
-                  className="block text-[14px] font-semibold text-[#191F28]"
-                >
-                  브랜치
-                </label>
-                <input
-                  id="github-sync-branch"
-                  type="text"
-                  value={syncDraft.branch}
-                  onChange={(event) =>
-                    setSyncDraft((prev) => ({
-                      ...prev,
-                      branch: event.target.value,
-                    }))
-                  }
-                  placeholder="main"
-                  autoComplete="off"
-                  className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="github-sync-token"
-                className="block text-[14px] font-semibold text-[#191F28]"
-              >
-                Fine-grained PAT
-              </label>
-              <input
-                id="github-sync-token"
-                type="password"
-                value={syncDraft.token}
-                onChange={(event) =>
-                  setSyncDraft((prev) => ({
-                    ...prev,
-                    token: event.target.value,
-                  }))
-                }
-                placeholder="github_pat_로 시작하는 토큰을 입력해요"
-                autoComplete="off"
-                className="min-h-12 w-full rounded-[14px] bg-[#F2F4F6] px-4 text-base text-[#191F28] placeholder:text-[#4E5968] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-              />
-              <p className="text-[12px] leading-relaxed text-[#6B7684]">
-                토큰은 이 기기의 브라우저 저장소에만 로컬 전용으로 보관되며 GitHub 데이터 파일과 JSON 백업에는 절대 포함되지 않아요.
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              disabled={isTesting || isSyncing}
-              onClick={() => void handleTestGitHubConnection()}
-              className="min-h-12 cursor-pointer rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              {isTesting ? '확인 중...' : '연결 테스트'}
-            </button>
-            <button
-              type="button"
-              disabled={isTesting || isSyncing}
-              onClick={() => void handleSyncNow()}
-              className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-            >
-              <RefreshCw
-                className={`h-4 w-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>지금 동기화</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={isTesting || isSyncing}
-            onClick={handleDisconnectGitHub}
-            className="min-h-12 w-full cursor-pointer rounded-[14px] bg-[#F2F4F6] px-4 text-[14px] font-bold text-[#4E5968] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            연결 해제
-          </button>
-
-          {syncFeedback ? (
-            <p
-              role={syncFeedback.tone === 'error' ? 'alert' : 'status'}
-              className={`rounded-[14px] px-4 py-3 text-[13px] font-semibold ${
-                syncFeedback.tone === 'error'
-                  ? 'bg-[#FFEBEE] text-[#C92A2A]'
-                  : 'bg-[#E8FAF0] text-[#027A48]'
-              }`}
-            >
-              {syncFeedback.text}
-            </p>
-          ) : null}
-            </div>
-          </details>
         </section>
 
-        <section className="space-y-3 py-5" aria-label="앱 업데이트 설정">
+        {/* 3. 신체 및 단위 설정 */}
+        <section aria-label="신체 및 단위 설정" className="space-y-2.5">
+          <h3 className="px-1 text-[13px] font-bold text-[#6B7684]">
+            신체 및 단위 설정
+          </h3>
+          <div className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[14px] font-bold text-[#191F28]">
+                  체중 단위
+                </span>
+                <div
+                  role="group"
+                  aria-label="체중 단위 선택"
+                  className="inline-flex rounded-full bg-[#F2F4F6] p-1"
+                >
+                  {(['kg', 'lb'] as const).map((unit) => {
+                    const selected = weightUnit === unit;
+                    return (
+                      <button
+                        key={unit}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          triggerHapticLight();
+                          updateSettings({ weightUnit: unit });
+                        }}
+                        className={`min-h-8 cursor-pointer rounded-full px-3.5 text-[13px] font-bold transition-colors ${
+                          selected
+                            ? 'bg-[#E8F3FF] text-[#0064FF]'
+                            : 'text-[#6B7684] hover:text-[#191F28]'
+                        }`}
+                      >
+                        {unit}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <p className="text-[11px] text-[#6B7684]">
+                선호 표시 단위로 저장되며 내부 기록은 kg 기준으로 안전하게 보관돼요
+              </p>
+            </div>
+
+            <ToggleSwitch
+              label="목표 칼로리 및 탄단지 자동 계산"
+              description="최근 체중과 활동량을 바탕으로 매일 자동 계산해요"
+              checked={autoMacroCalc}
+              onChange={(checked) => updateSettings({ autoMacroCalc: checked })}
+            />
+
+            <CollapsibleSection title="기준 1RM 및 체중 수정">
+              <div className="space-y-3">
+                <NumberStepper
+                  label="벤치프레스 1RM"
+                  value={userProfile.baseOneRm.bench}
+                  step={2.5}
+                  min={0}
+                  max={400}
+                  unitLabel="kg"
+                  allowDecimal
+                  onChange={(bench) => updateBaseOneRm({ bench })}
+                />
+                <NumberStepper
+                  label="백 스쿼트 1RM"
+                  value={userProfile.baseOneRm.squat}
+                  step={2.5}
+                  min={0}
+                  max={500}
+                  unitLabel="kg"
+                  allowDecimal
+                  onChange={(squat) => updateBaseOneRm({ squat })}
+                />
+                <NumberStepper
+                  label="데드리프트 1RM"
+                  value={userProfile.baseOneRm.deadlift}
+                  step={2.5}
+                  min={0}
+                  max={500}
+                  unitLabel="kg"
+                  allowDecimal
+                  onChange={(deadlift) => updateBaseOneRm({ deadlift })}
+                />
+                <NumberStepper
+                  label="OHP 1RM"
+                  value={userProfile.baseOneRm.ohp}
+                  step={2.5}
+                  min={0}
+                  max={300}
+                  unitLabel="kg"
+                  allowDecimal
+                  onChange={(ohp) => updateBaseOneRm({ ohp })}
+                />
+                <NumberStepper
+                  label="체중 (kg)"
+                  value={userProfile.weightKg}
+                  step={0.5}
+                  min={30}
+                  max={250}
+                  unitLabel="kg"
+                  allowDecimal
+                  onChange={(weightKg) => updateUserProfile({ weightKg })}
+                />
+              </div>
+            </CollapsibleSection>
+          </div>
+        </section>
+
+        {/* 4. 앱 업데이트 (OTA) */}
+        <section
+          aria-label="앱 업데이트 설정"
+          className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4"
+        >
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[16px] font-bold text-[#191F28]">
-              앱 업데이트
-            </h3>
+            <h3 className="text-[15px] font-bold text-[#191F28]">앱 업데이트</h3>
             <span
               className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${otaBadge.className}`}
             >
@@ -1310,7 +1015,7 @@ export function SettingsDrawer({
             </span>
           </div>
 
-          <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-4 py-3 text-[13px]">
+          <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-3.5 py-3 text-[13px]">
             {otaIsNative ? (
               <>
                 <div className="flex items-center justify-between gap-2">
@@ -1343,8 +1048,7 @@ export function SettingsDrawer({
                     </span>
                   </div>
                 ) : null}
-                {otaStatus === 'native_update_required' &&
-                otaMinNativeVersion ? (
+                {otaStatus === 'native_update_required' && otaMinNativeVersion ? (
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#4E5968]">필요한 APK</span>
                     <span className="font-semibold text-[#B45309] tabular-nums">
@@ -1382,7 +1086,7 @@ export function SettingsDrawer({
                   type="button"
                   disabled={otaBusy || isApplyingOta}
                   onClick={() => void handleCheckOtaUpdate()}
-                  className="inline-flex min-h-12 min-w-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="inline-flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB] disabled:opacity-50"
                 >
                   <RefreshCw
                     className={`h-4 w-4 shrink-0 ${otaBusy ? 'animate-spin' : ''}`}
@@ -1396,7 +1100,7 @@ export function SettingsDrawer({
                     type="button"
                     disabled={isApplyingOta || Boolean(activeSession)}
                     onClick={() => void handleApplyOtaUpdate()}
-                    className="inline-flex min-h-12 min-w-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#1B64DA] px-3 text-[14px] font-bold text-white hover:bg-[#1552B8] disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                    className="inline-flex min-h-11 min-w-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-[14px] bg-[#0064FF] px-3 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:opacity-50"
                   >
                     {isApplyingOta ? '적용 중...' : '지금 적용'}
                   </button>
@@ -1414,7 +1118,7 @@ export function SettingsDrawer({
                   href={otaReleaseUrl ?? DEFAULT_OTA_RELEASE_URL}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-[14px] bg-[#FFF4E5] px-4 text-[14px] font-bold text-[#B45309] hover:bg-[#FFE8C8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                  className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[14px] bg-[#FFF4E5] px-4 text-[14px] font-bold text-[#B45309] transition-colors hover:bg-[#FFE8C8]"
                 >
                   <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>릴리스 페이지에서 새 APK 받기</span>
@@ -1424,16 +1128,22 @@ export function SettingsDrawer({
           ) : null}
         </section>
 
-        <section className="space-y-3 pt-5">
-          <h3 className="text-[16px] font-bold text-[#191F28]">
-            백업 및 앱 설치
-          </h3>
+        {/* 5. 데이터 백업 및 모드 */}
+        <section aria-label="데이터 백업 및 앱 설치" className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[15px] font-bold text-[#191F28]">
+              데이터 백업 및 앱 설치
+            </h3>
+            <span className="whitespace-nowrap rounded-full bg-[#E8F3FF] px-2.5 py-0.5 text-[11px] font-bold text-[#0064FF]">
+              {isDemoMode ? '체험 데이터 사용 중' : '내 실전 기록 모드'}
+            </span>
+          </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <button
               type="button"
               onClick={handleExportBackup}
-              className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
             >
               <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>JSON 백업 내보내기</span>
@@ -1442,7 +1152,7 @@ export function SettingsDrawer({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex min-h-12 cursor-pointer items-center justify-center gap-1.5 rounded-[14px] bg-[#F2F4F6] px-3 text-[14px] font-bold text-[#191F28] hover:bg-[#E5E8EB] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
             >
               <Upload className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>JSON 백업 불러오기</span>
@@ -1461,7 +1171,7 @@ export function SettingsDrawer({
           {backupFeedback ? (
             <p
               role={backupFeedback.tone === 'error' ? 'alert' : 'status'}
-              className={`rounded-[14px] px-4 py-3 text-[13px] font-semibold ${
+              className={`rounded-[12px] px-3.5 py-2.5 text-[13px] font-semibold ${
                 backupFeedback.tone === 'error'
                   ? 'bg-[#FFEBEE] text-[#C92A2A]'
                   : 'bg-[#E8FAF0] text-[#027A48]'
@@ -1471,14 +1181,55 @@ export function SettingsDrawer({
             </p>
           ) : null}
 
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={handleLoadDemo}
+              className="min-h-11 cursor-pointer whitespace-nowrap rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#191F28] transition-colors hover:bg-[#E5E8EB]"
+            >
+              3주 샘플 기록 불러오기
+            </button>
+            <button
+              type="button"
+              onClick={handleResetToLiveClick}
+              className="min-h-11 cursor-pointer whitespace-nowrap rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#4E5968] transition-colors hover:bg-[#E5E8EB]"
+            >
+              내 실전 기록으로 초기화
+            </button>
+          </div>
+
+          {confirmLiveReset ? (
+            <div role="alert" className="space-y-2.5 rounded-[14px] bg-[#FFEBEE] p-3.5">
+              <p className="text-[13px] font-semibold text-[#C92A2A]">
+                정말 실전 기록을 비우고 1주차부터 시작할까요?
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleConfirmLiveReset}
+                  className="min-h-10 cursor-pointer rounded-[12px] bg-[#C92A2A] px-3 text-[13px] font-bold text-white"
+                >
+                  기록 초기화하기
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmLiveReset(false)}
+                  className="min-h-10 cursor-pointer rounded-[12px] bg-white px-3 text-[13px] font-semibold text-[#191F28]"
+                >
+                  취소
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {canInstallPwa && onInstallPwa ? (
             <button
               type="button"
               onClick={() => {
-                triggerTapHaptic();
+                triggerHapticLight();
                 onInstallPwa();
               }}
-              className="inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] bg-[#1B64DA] px-4 text-[14px] font-bold text-white hover:bg-[#1552B8] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+              className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA]"
             >
               <Smartphone className="h-4 w-4" aria-hidden="true" />
               <span>홈 화면에 앱 설치하기</span>
@@ -1489,11 +1240,199 @@ export function SettingsDrawer({
             href={APK_DOWNLOAD_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#1B64DA] hover:bg-[#D5E8FF] active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            className="inline-flex min-h-11 w-full items-center justify-center gap-2 whitespace-nowrap rounded-[14px] bg-[#E8F3FF] px-4 text-[14px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
           >
             <Smartphone className="h-4 w-4" aria-hidden="true" />
             <span>Android 설치 파일(APK) 받기</span>
           </a>
+        </section>
+
+        {/* 6. 고급 / 기존 GitHub 동기화 */}
+        <section aria-label="GitHub 동기화 설정">
+          <details className="group space-y-4 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
+            <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <ChevronDown
+                  className="h-4 w-4 shrink-0 text-[#4E5968] transition-transform duration-150 group-open:rotate-180"
+                  aria-hidden="true"
+                />
+                <span className="text-[14px] font-bold text-[#191F28]">
+                  고급 / 기존 GitHub 동기화
+                </span>
+              </div>
+              <span
+                className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                  isSyncing
+                    ? 'bg-[#E8F3FF] text-[#1B64DA]'
+                    : isSyncSaved
+                      ? 'bg-[#E8FAF0] text-[#027A48]'
+                      : 'bg-[#F2F4F6] text-[#4E5968]'
+                }`}
+              >
+                {isSyncing ? '동기화 중' : isSyncSaved ? '연결됨' : '연결 안 됨'}
+              </span>
+            </summary>
+
+            <div className="space-y-3 pt-2">
+              <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-3.5 py-3 text-[12px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">마지막 동기화</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {formatLocalTimestamp(lastSyncIso)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">대기 중인 업로드</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {pendingUploadCount}건
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">AI 조정안</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {aiPlanStatusLabel}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#4E5968]">AI 코칭 리포트</span>
+                  <span className="font-semibold text-[#191F28] tabular-nums">
+                    {aiCoachStatusLabel}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="github-sync-owner"
+                    className="block text-[13px] font-semibold text-[#191F28]"
+                  >
+                    GitHub 사용자명
+                  </label>
+                  <input
+                    id="github-sync-owner"
+                    type="text"
+                    value={syncDraft.owner}
+                    onChange={(event) =>
+                      setSyncDraft((prev) => ({ ...prev, owner: event.target.value }))
+                    }
+                    placeholder="GitHub 아이디를 입력해요"
+                    autoComplete="off"
+                    className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="github-sync-repo"
+                      className="block text-[13px] font-semibold text-[#191F28]"
+                    >
+                      데이터 레포명
+                    </label>
+                    <input
+                      id="github-sync-repo"
+                      type="text"
+                      value={syncDraft.repo}
+                      onChange={(event) =>
+                        setSyncDraft((prev) => ({ ...prev, repo: event.target.value }))
+                      }
+                      placeholder="liftlog-data"
+                      autoComplete="off"
+                      className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="github-sync-branch"
+                      className="block text-[13px] font-semibold text-[#191F28]"
+                    >
+                      브랜치
+                    </label>
+                    <input
+                      id="github-sync-branch"
+                      type="text"
+                      value={syncDraft.branch}
+                      onChange={(event) =>
+                        setSyncDraft((prev) => ({ ...prev, branch: event.target.value }))
+                      }
+                      placeholder="main"
+                      autoComplete="off"
+                      className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="github-sync-token"
+                    className="block text-[13px] font-semibold text-[#191F28]"
+                  >
+                    Fine-grained PAT
+                  </label>
+                  <input
+                    id="github-sync-token"
+                    type="password"
+                    value={syncDraft.token}
+                    onChange={(event) =>
+                      setSyncDraft((prev) => ({ ...prev, token: event.target.value }))
+                    }
+                    placeholder="github_pat_로 시작하는 토큰을 입력해요"
+                    autoComplete="off"
+                    className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
+                  />
+                  <p className="text-[11px] text-[#6B7684]">
+                    토큰은 이 기기의 브라우저 저장소에만 로컬 전용으로 보관되며 JSON 백업에는 절대 포함되지 않아요.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={isTesting || isSyncing}
+                  onClick={() => void handleTestGitHubConnection()}
+                  className="min-h-11 cursor-pointer rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#191F28] disabled:opacity-50"
+                >
+                  {isTesting ? '확인 중...' : '연결 테스트'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isTesting || isSyncing}
+                  onClick={() => void handleSyncNow()}
+                  className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-[12px] bg-[#0064FF] px-3 text-[13px] font-bold text-white disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>지금 동기화</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={isTesting || isSyncing}
+                onClick={handleDisconnectGitHub}
+                className="min-h-10 w-full cursor-pointer rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#4E5968] disabled:opacity-50"
+              >
+                연결 해제
+              </button>
+
+              {syncFeedback ? (
+                <p
+                  role={syncFeedback.tone === 'error' ? 'alert' : 'status'}
+                  className={`rounded-[12px] px-3.5 py-2.5 text-[12px] font-semibold ${
+                    syncFeedback.tone === 'error'
+                      ? 'bg-[#FFEBEE] text-[#C92A2A]'
+                      : 'bg-[#E8FAF0] text-[#027A48]'
+                  }`}
+                >
+                  {syncFeedback.text}
+                </p>
+              ) : null}
+            </div>
+          </details>
         </section>
       </div>
     </BottomSheet>

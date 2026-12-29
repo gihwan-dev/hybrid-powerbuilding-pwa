@@ -82,12 +82,18 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
       name: '데스크톱 사이드바',
     });
     const nav = within(sidebar).getByRole('navigation', { name: '주요 메뉴' });
-    expect(within(nav).getByRole('button', { name: '오늘' })).toBeInTheDocument();
-    expect(within(nav).getByRole('button', { name: '식단' })).toBeInTheDocument();
     expect(
-      within(nav).getByRole('button', { name: '대시보드' }),
+      within(nav).getByRole('button', { name: '오늘 타임라인' }),
     ).toBeInTheDocument();
-    expect(within(nav).getByRole('button', { name: '코치' })).toBeInTheDocument();
+    expect(
+      within(nav).getByRole('button', { name: '식단 시간표' }),
+    ).toBeInTheDocument();
+    expect(
+      within(nav).getByRole('button', { name: '운동 기록' }),
+    ).toBeInTheDocument();
+    expect(
+      within(nav).getByRole('button', { name: '사이클과 신체' }),
+    ).toBeInTheDocument();
     expect(
       within(nav).getByRole('button', { name: '허브 관리' }),
     ).toBeInTheDocument();
@@ -358,7 +364,9 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
 
     // Wait for local hub detection in sidebar badge
     await waitFor(() => {
-      expect(screen.getByText('데스크톱 허브 실행 중')).toBeInTheDocument();
+      expect(screen.getAllByText('Mac 허브 연결됨').length).toBeGreaterThanOrEqual(
+        1,
+      );
     });
 
     fireEvent.click(screen.getByRole('button', { name: '허브 관리' }));

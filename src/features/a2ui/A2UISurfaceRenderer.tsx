@@ -16,7 +16,7 @@ import {
 } from '@liftlog/sync-protocol';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { EyeOff, RotateCcw, Sparkles } from 'lucide-react';
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   CollapsibleSection,
   NrsScale,
@@ -113,6 +113,9 @@ export interface A2UISurfaceRendererProps {
   initialValues?: Record<string, unknown>;
   hidden?: boolean;
   canRevert?: boolean;
+  hideSubmitButtons?: boolean;
+  externalErrors?: Record<string, string>;
+  onValuesChange?: (values: Record<string, DynamicFieldValue | undefined>) => void;
   onSubmitDynamicRecord?: (record: DynamicRecord) => void;
   onIntentAction?: (event: A2UIIntentEvent) => void;
   onHideSurface?: (surfaceId: A2UISurfaceId) => void;
@@ -310,6 +313,9 @@ export function A2UISurfaceRenderer({
   initialValues,
   hidden = false,
   canRevert = false,
+  hideSubmitButtons = false,
+  externalErrors,
+  onValuesChange,
   onSubmitDynamicRecord,
   onIntentAction,
   onHideSurface,
@@ -332,11 +338,55 @@ export function A2UISurfaceRenderer({
     Record<string, DynamicFieldValue | undefined>
   >(() => buildInitialDynamicFormValues(formSchema, initialValues));
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const onValuesChangeRef = useRef(onValuesChange);
+  onValuesChangeRef.current = onValuesChange;
+  const isDirtyRef = useRef(false);
+  const serializedInitialValues = useMemo(
+    () => JSON.stringify(initialValues ?? null),
+    [initialValues],
+  );
+  const lastSyncedInitialKeyRef = useRef<string>(serializedInitialValues);
+  const initialValuesRef = useRef(initialValues);
+  initialValuesRef.current = initialValues;
 
   useEffect(() => {
-    setDraftValues(buildInitialDynamicFormValues(formSchema, initialValues));
+    isDirtyRef.current = false;
+    lastSyncedInitialKeyRef.current = serializedInitialValues;
+    const nextDraft = buildInitialDynamicFormValues(
+      formSchema,
+      initialValuesRef.current,
+    );
+    setDraftValues(nextDraft);
     setFieldErrors({});
-  }, [surface?.surfaceId, surface?.revision, formSchema?.schemaId, formSchema?.version]);
+  }, [
+    surface?.surfaceId,
+    surface?.revision,
+    formSchema?.schemaId,
+    formSchema?.version,
+    dateISO,
+  ]);
+
+  useEffect(() => {
+    if (isDirtyRef.current) return;
+    if (lastSyncedInitialKeyRef.current === serializedInitialValues) return;
+    lastSyncedInitialKeyRef.current = serializedInitialValues;
+    setDraftValues(
+      buildInitialDynamicFormValues(formSchema, initialValuesRef.current),
+    );
+    setFieldErrors({});
+  }, [serializedInitialValues, formSchema]);
+
+  useEffect(() => {
+    onValuesChangeRef.current?.(draftValues);
+  }, [draftValues]);
+
+  const effectiveErrors = useMemo(
+    () =>
+      externalErrors
+        ? { ...externalErrors, ...fieldErrors }
+        : fieldErrors,
+    [externalErrors, fieldErrors],
+  );
 
   const renderedInputFieldKeys = useMemo(
     () => collectRenderableInputFieldKeys(surface),
@@ -345,6 +395,7 @@ export function A2UISurfaceRenderer({
 
   const setFieldValue = (fieldKey: string, nextValue: DynamicFieldValue) => {
     if (!isSafeFieldKey(fieldKey)) return;
+    isDirtyRef.current = true;
     setDraftValues((prev) => ({
       ...prev,
       [fieldKey]: nextValue,
@@ -360,6 +411,7 @@ export function A2UISurfaceRenderer({
 
   const clearFieldValue = (fieldKey: string) => {
     if (!isSafeFieldKey(fieldKey)) return;
+    isDirtyRef.current = true;
     setDraftValues((prev) => {
       if (!Object.prototype.hasOwnProperty.call(prev, fieldKey)) return prev;
       const next = { ...prev };
@@ -409,6 +461,7 @@ export function A2UISurfaceRenderer({
       values: validation.values,
     };
 
+    isDirtyRef.current = false;
     setFieldErrors({});
     triggerHapticSuccess();
     onSubmitDynamicRecord?.(record);
@@ -590,7 +643,7 @@ export function A2UISurfaceRenderer({
               className="h-2.5 w-full overflow-hidden rounded-full bg-[#F2F4F6]"
             >
               <div
-                className={`h-full rounded-full transition-all duration-300 ${getGaugeBarColor(tone)}`}
+                className={`h-full rounded-full transition-[width] duration-300 ${getGaugeBarColor(tone)}`}
                 style={{ width: `${pct}%` }}
               />
             </div>
@@ -692,7 +745,7 @@ export function A2UISurfaceRenderer({
             allowDecimal={allowDecimal}
             directInput={true}
             placeholder={field?.placeholder}
-            error={readOwn(fieldErrors, fieldKey)}
+            error={readOwn(effectiveErrors, fieldKey)}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
             onClear={() => clearFieldValue(fieldKey)}
           />
@@ -713,7 +766,7 @@ export function A2UISurfaceRenderer({
           <NrsScale
             label={label}
             value={score}
-            error={readOwn(fieldErrors, fieldKey)}
+            error={readOwn(effectiveErrors, fieldKey)}
             onChange={(nextScore) => setFieldValue(fieldKey, nextScore)}
           />
         );
@@ -733,7 +786,7 @@ export function A2UISurfaceRenderer({
             options={options}
             value={typeof currentVal === 'string' ? currentVal : ''}
             columns={columns}
-            error={readOwn(fieldErrors, fieldKey)}
+            error={readOwn(effectiveErrors, fieldKey)}
             onChange={(nextVal) => {
               if (typeof nextVal === 'string') {
                 setFieldValue(fieldKey, nextVal);
@@ -757,7 +810,7 @@ export function A2UISurfaceRenderer({
             value={Array.isArray(currentVal) ? currentVal : []}
             multiple={true}
             columns="auto"
-            error={readOwn(fieldErrors, fieldKey)}
+            error={readOwn(effectiveErrors, fieldKey)}
             onChange={(nextVal) => {
               if (Array.isArray(nextVal)) {
                 setFieldValue(fieldKey, nextVal);
@@ -779,7 +832,7 @@ export function A2UISurfaceRenderer({
             label={label}
             description={description}
             checked={typeof currentVal === 'boolean' ? currentVal : false}
-            error={readOwn(fieldErrors, fieldKey)}
+            error={readOwn(effectiveErrors, fieldKey)}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
           />
         );
@@ -802,13 +855,14 @@ export function A2UISurfaceRenderer({
             value={typeof currentVal === 'string' ? currentVal : ''}
             placeholder={placeholder}
             rows={rows}
-            error={readOwn(fieldErrors, fieldKey)}
+            error={readOwn(effectiveErrors, fieldKey)}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
           />
         );
       }
 
       case 'SubmitFormButton': {
+        if (hideSubmitButtons) return null;
         const label = getStringProp(props, 'label', '저장하기');
         return (
           <button
@@ -915,12 +969,12 @@ export function A2UISurfaceRenderer({
           </div>
         ) : null}
 
-        {readOwn(fieldErrors, '_form') ? (
+        {readOwn(effectiveErrors, '_form') ? (
           <p
             role="alert"
             className="rounded-[12px] bg-[#FEE2E2] px-3.5 py-2 text-[13px] font-semibold text-[#B91C1C]"
           >
-            {readOwn(fieldErrors, '_form')}
+            {readOwn(effectiveErrors, '_form')}
           </p>
         ) : null}
 

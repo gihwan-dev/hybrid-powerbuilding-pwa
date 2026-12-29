@@ -1,6 +1,6 @@
 import { getMondayIsoDate, parseIsoDateToUtcDays } from './fatigue-engine';
 import { calculateDotsScore, clamp, roundToHalf } from './math';
-import { DEFAULT_USER_PROFILE } from './routine-model-a';
+import { DEFAULT_USER_PROFILE, findExerciseById } from './routine-model-a';
 import type {
   CycleWeek,
   ForecastHistoryPoint,
@@ -12,6 +12,83 @@ import type {
   OneRmMap,
   WeightSessionLog,
 } from './types';
+
+export function inferPrimaryLiftKey(
+  exerciseId: string,
+  exerciseName: string,
+): LiftKey | undefined {
+  const known = findExerciseById(exerciseId);
+  if (known?.liftKey) {
+    return known.liftKey;
+  }
+
+  const normId = exerciseId.trim().toLowerCase();
+  const normName = exerciseName.trim().toLowerCase();
+
+  // Bench press (exclude dumbbell, incline/decline, dip, row, smith/machine)
+  const benchExcluded =
+    /덤벨|dumbbell|인클라인|incline|디클라인|decline|딥스|dip|로우|row|스미스|smith|머신|machine/.test(
+      `${normId} ${normName}`,
+    );
+  if (
+    !benchExcluded &&
+    (normId === 'bench' ||
+      /barbell_bench|flat_bench|bench_press/.test(normId) ||
+      /바벨\s*벤치|벤치\s*프레스|벤치프레스|bench\s*press/.test(normName))
+  ) {
+    return 'bench';
+  }
+
+  // Back / barbell squat (exclude goblet, split, bulgarian, hack, jump, dumbbell, smith, bodyweight, leg press)
+  const squatExcluded =
+    /고블릿|goblet|스플릿|split|불가리안|bulgarian|핵|hack|점프|jump|덤벨|dumbbell|맨몸|bodyweight|air|스미스|smith|레그|leg/.test(
+      `${normId} ${normName}`,
+    );
+  if (
+    !squatExcluded &&
+    (normId === 'squat' ||
+      /back_squat|barbell_squat|high_bar_squat|low_bar_squat/.test(normId) ||
+      /백\s*스쿼트|바벨\s*스쿼트|스쿼트|back\s*squat|barbell\s*squat/.test(
+        normName,
+      ))
+  ) {
+    return 'squat';
+  }
+
+  // Conventional / sumo / barbell deadlift (exclude romanian, RDL, dumbbell, stiff-leg, single-leg)
+  const deadliftExcluded =
+    /루마니안|romanian|\brdl\b|덤벨|dumbbell|db_|스티프|stiff|원레그|single/.test(
+      `${normId} ${normName}`,
+    );
+  if (
+    !deadliftExcluded &&
+    (normId === 'deadlift' ||
+      /deadlift/.test(normId) ||
+      /컨벤셔널\s*데드|바벨\s*데드|스모\s*데드|데드리프트|deadlift/.test(
+        normName,
+      ))
+  ) {
+    return 'deadlift';
+  }
+
+  // Barbell overhead / military press (exclude dumbbell, machine, smith, arnold)
+  const ohpExcluded =
+    /덤벨|dumbbell|db_|머신|machine|스미스|smith|아놀드|arnold/.test(
+      `${normId} ${normName}`,
+    );
+  if (
+    !ohpExcluded &&
+    (normId === 'ohp' ||
+      /overhead_press|military_press|barbell_ohp|barbell_press/.test(normId) ||
+      /오버헤드\s*프레스|밀리터리\s*프레스|바벨\s*숄더\s*프레스|\bohp\b|overhead\s*press|military\s*press/.test(
+        normName,
+      ))
+  ) {
+    return 'ohp';
+  }
+
+  return undefined;
+}
 
 export function calculateE1rm(weightKg: number, reps: number, rir = 0): number {
   if (

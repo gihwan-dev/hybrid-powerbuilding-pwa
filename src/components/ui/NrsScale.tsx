@@ -92,7 +92,7 @@ export function NrsScale({
             aria-pressed={isSelected}
             aria-label={`${label} ${score}점`}
             onClick={() => handleSelect(score)}
-            className={`flex min-h-11 cursor-pointer items-center justify-center rounded-[12px] border text-[15px] font-bold tabular-nums transition-all duration-150 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
+            className={`flex min-h-11 cursor-pointer items-center justify-center rounded-[12px] border text-[15px] font-bold tabular-nums transition-colors duration-150 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF] ${
               isSelected
                 ? itemSeverity.activeButtonClass
                 : 'border-transparent bg-[#F2F4F6] text-[#191F28] hover:bg-[#E5E8EB]'
