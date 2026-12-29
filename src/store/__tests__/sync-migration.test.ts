@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_SYNC_META } from '../../domain/ai-plan';
 import { DEFAULT_USER_PROFILE } from '../../domain/routine-model-a';
 import {
+  cleanupLegacyGitHubSyncStorage,
   getOrCreateDeviceId,
-  loadGitHubSyncConfig,
-  saveGitHubSyncConfig,
-} from '../../services/github-sync-storage';
+  loadRelaySyncConfig,
+  saveRelaySyncConfig,
+} from '../../services/relay-sync-storage';
 import {
   CORRUPTED_BACKUP_KEY,
   STORAGE_KEY,
@@ -67,11 +68,22 @@ const LEGACY_PERSISTED_STATE = {
   },
 };
 
-describe('legacy state migration and backup PAT isolation', () => {
-  it('migrates legacy localStorage state with geminiApiKey and lacking aiPlan/aiCoachReport/syncMeta without quarantine', () => {
+describe('legacy state migration, GitHub PAT cleanup, and Relay token backup isolation', () => {
+  it('migrates legacy localStorage state cleanly with v3 memory/summary defaults and cleans up legacy GitHub PAT keys', () => {
     const storage = createMemoryStorage({
       [STORAGE_KEY]: JSON.stringify(LEGACY_PERSISTED_STATE),
+      liftlog_github_sync_config_v1: JSON.stringify({
+        owner: 'legacy-owner',
+        repo: 'liftlog-data',
+        branch: 'main',
+        token: 'github_pat_legacy_to_remove_123456',
+      }),
+      'liftlog-github-sync-config-legacy': 'old-value',
     });
+
+    cleanupLegacyGitHubSyncStorage(storage);
+    expect(storage.getItem('liftlog_github_sync_config_v1')).toBeNull();
+    expect(storage.getItem('liftlog-github-sync-config-legacy')).toBeNull();
 
     const store = createWorkoutStore(storage);
     const state = store.getState();
@@ -83,6 +95,8 @@ describe('legacy state migration and backup PAT isolation', () => {
     expect(state.aiPlan).toBeNull();
     expect(state.aiCoachReport).toBeNull();
     expect(state.coachRequests).toEqual([]);
+    expect(state.coachMemories).toEqual([]);
+    expect(state.chatSessionSummary).toBeNull();
     expect(state.dismissedAiPlanRevisions).toEqual([]);
     expect(state.syncMeta).toEqual(DEFAULT_SYNC_META);
     expect(state.settings).toEqual({
@@ -93,15 +107,17 @@ describe('legacy state migration and backup PAT isolation', () => {
     expect('geminiApiKey' in state.settings).toBe(false);
   });
 
-  it('imports legacy backup JSON containing geminiApiKey and keeps GitHub PAT and legacy API key out of exported backups', () => {
+  it('imports legacy backup JSON containing geminiApiKey and keeps Relay deviceToken out of exported backups', () => {
     const storage = createMemoryStorage();
-    const secretToken = 'github_pat_never_export_this_token_999';
-    saveGitHubSyncConfig(
+    const relayToken = 'relay_dev_tok_never_export_999';
+    saveRelaySyncConfig(
       {
-        owner: 'sample-user',
-        repo: 'liftlog-data',
-        branch: 'main',
-        token: secretToken,
+        relayUrl: 'https://relay.example.workers.dev',
+        deviceId: 'dev_test_001',
+        deviceToken: relayToken,
+        deviceName: '테스트 기기',
+        pairedAt: '2026-12-28T00:00:00.000Z',
+        enabled: true,
       },
       storage,
     );
@@ -113,21 +129,17 @@ describe('legacy state migration and backup PAT isolation', () => {
       .importBackupJson(JSON.stringify(LEGACY_PERSISTED_STATE));
     expect(importResult).toEqual({ ok: true });
     expect(store.getState().currentCycleWeek).toBe(3);
-    expect(store.getState().aiPlan).toBeNull();
-    expect(store.getState().aiCoachReport).toBeNull();
-    expect(store.getState().coachRequests).toEqual([]);
-    expect(store.getState().syncMeta).toEqual(DEFAULT_SYNC_META);
+    expect(store.getState().coachMemories).toEqual([]);
+    expect(store.getState().chatSessionSummary).toBeNull();
 
-    // Exported JSON backup MUST NOT contain PAT, GitHub sync credentials, or legacy geminiApiKey
+    // Exported JSON backup MUST NOT contain Relay deviceToken or legacy geminiApiKey
     const exported = store.getState().exportBackupJson();
-    expect(exported).not.toContain(secretToken);
-    expect(exported).not.toContain('liftlog-data');
-    expect(exported).not.toContain('sample-user');
+    expect(exported).not.toContain(relayToken);
     expect(exported).not.toContain('AIzaLegacyKeyShouldBeIgnored123');
     expect(exported).not.toContain('geminiApiKey');
 
-    // Local GitHub sync config and deviceId survive backup import untouched
-    expect(loadGitHubSyncConfig(storage).token).toBe(secretToken);
+    // Local Relay config and deviceId survive backup import untouched
+    expect(loadRelaySyncConfig(storage).deviceToken).toBe(relayToken);
     expect(getOrCreateDeviceId(storage)).toBe(deviceIdBefore);
   });
 });

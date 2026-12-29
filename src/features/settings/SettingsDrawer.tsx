@@ -1,6 +1,6 @@
 import { normalizePairingCode } from '@liftlog/sync-protocol';
 import {
-  ChevronDown,
+  Clock,
   Download,
   ExternalLink,
   Laptop,
@@ -20,16 +20,10 @@ import {
   triggerHapticLight,
 } from '../../components/ui';
 import {
-  clearGitHubSyncConfig,
-  isGitHubSyncConfigured,
-  loadGitHubSyncConfig,
-  sanitizeGitHubSyncConfig,
-  saveGitHubSyncConfig,
-  type GitHubSyncConfig,
-} from '../../services/github-sync-storage';
-import {
+  hubLocalClient,
   useHubDetectionStore,
   type HubAiProvider,
+  type HubMorningAutoScope,
 } from '../../services/hub-local-client';
 import {
   DEFAULT_OTA_RELEASE_URL,
@@ -46,7 +40,6 @@ import {
   loadRelaySyncConfig,
   validateRelayUrl,
 } from '../../services/relay-sync-storage';
-import { syncManager, useSyncUiStore } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 
 export interface SettingsDrawerProps {
@@ -62,6 +55,15 @@ const AI_PROVIDER_LABELS: Record<HubAiProvider, string> = {
   codex: 'Codex CLI',
   custom: '사용자 지정 CLI',
 };
+
+const MORNING_SCOPE_OPTIONS: ReadonlyArray<{
+  value: HubMorningAutoScope;
+  label: string;
+}> = [
+  { value: 'both', label: '식단 + 운동' },
+  { value: 'meal', label: '식단만' },
+  { value: 'workout', label: '운동만' },
+];
 
 const APK_DOWNLOAD_URL =
   'https://github.com/gihwan-dev/hybrid-powerbuilding-pwa/releases/latest/download/power-hybrid-release.apk';
@@ -107,9 +109,6 @@ export function SettingsDrawer({
   const recoveryLogs = useWorkoutStore((s) => s.recoveryLogs);
   const bodyCheckInLogs = useWorkoutStore((s) => s.bodyCheckInLogs);
   const settings = useWorkoutStore((s) => s.settings);
-  const aiPlan = useWorkoutStore((s) => s.aiPlan);
-  const aiCoachReport = useWorkoutStore((s) => s.aiCoachReport);
-  const syncMeta = useWorkoutStore((s) => s.syncMeta);
   const activeSession = useWorkoutStore((s) => s.activeSession);
 
   const loadDemoData = useWorkoutStore((s) => s.loadDemoData);
@@ -117,16 +116,13 @@ export function SettingsDrawer({
   const updateBaseOneRm = useWorkoutStore((s) => s.updateBaseOneRm);
   const updateUserProfile = useWorkoutStore((s) => s.updateUserProfile);
   const updateSettings = useWorkoutStore((s) => s.updateSettings);
-  const clearSyncError = useWorkoutStore((s) => s.clearSyncError);
   const exportBackupJson = useWorkoutStore((s) => s.exportBackupJson);
   const importBackupJson = useWorkoutStore((s) => s.importBackupJson);
 
   const hubDetected = useHubDetectionStore((s) => s.detected);
+  const hubBaseUrl = useHubDetectionStore((s) => s.baseUrl);
   const hubAiProvider = useHubDetectionStore((s) => s.aiProvider);
-  const isSyncing = useSyncUiStore((s) => s.isSyncing);
-  const isTesting = useSyncUiStore((s) => s.isTesting);
-  const setIsTesting = useSyncUiStore((s) => s.setIsTesting);
-  const bumpConfigVersion = useSyncUiStore((s) => s.bumpConfigVersion);
+  const cachedHubStatus = useHubDetectionStore((s) => s.cachedStatus);
 
   const relayConnectionState = useRelaySyncUiStore((s) => s.connectionState);
   const isRelayPaired = useRelaySyncUiStore((s) => s.isPaired);
@@ -170,20 +166,25 @@ export function SettingsDrawer({
     tone: 'success' | 'error';
     text: string;
   } | null>(null);
-  const [syncDraft, setSyncDraft] = useState<GitHubSyncConfig>(() =>
-    loadGitHubSyncConfig(),
-  );
-  const [isSyncSaved, setIsSyncSaved] = useState(() =>
-    isGitHubSyncConfigured(loadGitHubSyncConfig()),
-  );
-  const [syncFeedback, setSyncFeedback] = useState<{
-    tone: 'success' | 'error';
-    text: string;
-  } | null>(null);
   const [backupFeedback, setBackupFeedback] = useState<{
     tone: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  const [morningAutoEnabled, setMorningAutoEnabled] = useState(
+    () => cachedHubStatus?.aiConfig?.morningAutoEnabled ?? true,
+  );
+  const [morningTimeHHMM, setMorningTimeHHMM] = useState(
+    () => cachedHubStatus?.aiConfig?.morningTimeHHMM ?? '06:30',
+  );
+  const [morningScope, setMorningScope] = useState<HubMorningAutoScope>(
+    () => cachedHubStatus?.aiConfig?.morningScope ?? 'both',
+  );
+  const [lastMorningAutoDateISO, setLastMorningAutoDateISO] = useState<
+    string | null
+  >(() => cachedHubStatus?.lastMorningAutoDateISO ?? null);
+  const [isSavingMorning, setIsSavingMorning] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -195,20 +196,37 @@ export function SettingsDrawer({
 
     setConfirmLiveReset(false);
     setBackupFeedback(null);
-    setSyncFeedback(null);
     setRelayFeedback(null);
     useRelaySyncUiStore.getState().syncFromStorage();
     const loadedRelay = loadRelaySyncConfig();
     setDeviceNameDraft(loadedRelay.deviceName || inferDefaultDeviceName());
     setRelayUrlDraft((prev) => loadedRelay.relayUrl || prev);
 
-    const loaded = loadGitHubSyncConfig();
-    setSyncDraft(loaded);
-    setIsSyncSaved(isGitHubSyncConfigured(loaded));
+    if (hubDetected && hubBaseUrl) {
+      void hubLocalClient
+        .getAiConfig(hubBaseUrl)
+        .then((res) => {
+          setMorningAutoEnabled(res.config.morningAutoEnabled ?? true);
+          setMorningTimeHHMM(res.config.morningTimeHHMM ?? '06:30');
+          setMorningScope(res.config.morningScope ?? 'both');
+          setLastMorningAutoDateISO(res.lastMorningAutoDateISO ?? null);
+        })
+        .catch(() => {
+          // Ignore transient hub read errors
+        });
+    }
+
     if (otaIsNative && !otaNativeVersion && !otaNativeVersionError) {
       void otaUpdater.refreshCurrentVersion();
     }
-  }, [open, otaIsNative, otaNativeVersion, otaNativeVersionError]);
+  }, [
+    open,
+    hubDetected,
+    hubBaseUrl,
+    otaIsNative,
+    otaNativeVersion,
+    otaNativeVersionError,
+  ]);
 
   useEffect(() => {
     if (!open || !pendingPairingPrefill) return;
@@ -266,37 +284,10 @@ export function SettingsDrawer({
     showToast('실전 기록을 비우고 1주차부터 새로 시작해요');
   };
 
-  const pendingUploadCount =
-    syncMeta.pendingLogDates.length +
-    syncMeta.pendingRequestDates.length +
-    (syncMeta.profileDirty ? 1 : 0);
-
-  const lastSyncIso = (() => {
-    if (syncMeta.lastPushAt && syncMeta.lastPullAt) {
-      return syncMeta.lastPushAt >= syncMeta.lastPullAt
-        ? syncMeta.lastPushAt
-        : syncMeta.lastPullAt;
-    }
-    return syncMeta.lastPushAt ?? syncMeta.lastPullAt;
-  })();
-
-  const aiPlanStatusLabel = aiPlan
-    ? `반영됨 (${formatLocalTimestamp(syncMeta.lastAiPlanAppliedAt)})`
-    : syncMeta.lastAiPlanStatus === 'not_found'
-      ? '아직 AI 조정안 없음'
-      : syncMeta.lastAiPlanStatus === 'error'
-        ? '불러오기 오류'
-        : '아직 확인하지 않았어요';
-
-  const aiCoachStatusLabel = aiCoachReport
-    ? `반영됨 (${formatLocalTimestamp(syncMeta.lastAiCoachAppliedAt)})`
-    : syncMeta.lastAiCoachStatus === 'not_found'
-      ? '아직 코칭 리포트 없음'
-      : syncMeta.lastAiCoachStatus === 'error'
-        ? '불러오기 오류'
-        : '아직 확인하지 않았어요';
-
-  const normalizedPairingCode = normalizePairingCode(pairingCodeDraft).slice(0, 6);
+  const normalizedPairingCode = normalizePairingCode(pairingCodeDraft).slice(
+    0,
+    6,
+  );
   const canSubmitPairing =
     !isPairingSubmitting &&
     relayUrlDraft.trim().length > 0 &&
@@ -307,13 +298,19 @@ export function SettingsDrawer({
       return { label: '재연결 필요', className: 'bg-[#FFEBEE] text-[#C92A2A]' };
     }
     if (hubDetected && !isRelayPaired) {
-      return { label: 'Mac 허브 온라인', className: 'bg-[#E8F3FF] text-[#0064FF]' };
+      return {
+        label: 'Mac 허브 온라인',
+        className: 'bg-[#E8F3FF] text-[#0064FF]',
+      };
     }
     if (!isRelayPaired) {
       return { label: '연결 안 됨', className: 'bg-[#F2F4F6] text-[#4E5968]' };
     }
     if (relayConnectionState === 'connected') {
-      return { label: '실시간 연결됨', className: 'bg-[#E8FAF0] text-[#027A48]' };
+      return {
+        label: '실시간 연결됨',
+        className: 'bg-[#E8FAF0] text-[#027A48]',
+      };
     }
     if (
       isRelaySyncing ||
@@ -323,7 +320,10 @@ export function SettingsDrawer({
       return { label: '동기화 중', className: 'bg-[#E8F3FF] text-[#1B64DA]' };
     }
     if (relayConnectionState === 'offline') {
-      return { label: '오프라인 대기', className: 'bg-[#FFF5E6] text-[#B45309]' };
+      return {
+        label: '오프라인 대기',
+        className: 'bg-[#FFF5E6] text-[#B45309]',
+      };
     }
     return { label: '연결됨', className: 'bg-[#E8FAF0] text-[#027A48]' };
   })();
@@ -369,7 +369,9 @@ export function SettingsDrawer({
         }
         setRelayFeedback({
           tone: 'error',
-          text: result.error ?? '허브 연결에 실패했어요. 코드를 다시 확인해 주세요.',
+          text:
+            result.error ??
+            '허브 연결에 실패했어요. 코드를 다시 확인해 주세요.',
         });
       }
     } finally {
@@ -409,97 +411,39 @@ export function SettingsDrawer({
     toast.success('허브 연결을 해제했어요');
   };
 
-  const handleTestGitHubConnection = async () => {
-    triggerHapticLight();
-    const cleaned = sanitizeGitHubSyncConfig(syncDraft);
-    setSyncDraft(cleaned);
-
-    if (!isGitHubSyncConfigured(cleaned)) {
-      setSyncFeedback({
-        tone: 'error',
-        text: '사용자명, 데이터 레포명, 브랜치, PAT를 모두 입력해 주세요.',
-      });
+  const handleSaveMorningConfig = async (patch: {
+    morningAutoEnabled?: boolean;
+    morningTimeHHMM?: string;
+    morningScope?: HubMorningAutoScope;
+  }) => {
+    if (!hubDetected || !hubBaseUrl || isSavingMorning) return;
+    const nextEnabled = patch.morningAutoEnabled ?? morningAutoEnabled;
+    const nextTime = (patch.morningTimeHHMM ?? morningTimeHHMM).trim();
+    const nextScope = patch.morningScope ?? morningScope;
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(nextTime)) {
+      toast.error('실행 시각은 HH:MM 형식으로 입력해 주세요');
       return;
     }
 
-    setIsTesting(true);
-    setSyncFeedback(null);
+    setIsSavingMorning(true);
     try {
-      const result = await syncManager.testConnection(cleaned);
-      if (result.ok) {
-        saveGitHubSyncConfig(cleaned);
-        bumpConfigVersion();
-        setIsSyncSaved(true);
-        clearSyncError();
-        setSyncFeedback({
-          tone: 'success',
-          text: result.isPrivate
-            ? '비공개 저장소 연결을 확인하고 설정을 저장했어요.'
-            : '저장소 연결을 확인하고 설정을 저장했어요.',
-        });
-        toast.success('GitHub 연결을 확인했어요');
-      } else {
-        setSyncFeedback({ tone: 'error', text: result.error });
+      const res = await hubLocalClient.updateAiConfig(hubBaseUrl, {
+        morningAutoEnabled: nextEnabled,
+        morningTimeHHMM: nextTime,
+        morningScope: nextScope,
+      });
+      setMorningAutoEnabled(res.config.morningAutoEnabled ?? nextEnabled);
+      setMorningTimeHHMM(res.config.morningTimeHHMM ?? nextTime);
+      setMorningScope(res.config.morningScope ?? nextScope);
+      if (res.lastMorningAutoDateISO !== undefined) {
+        setLastMorningAutoDateISO(res.lastMorningAutoDateISO);
       }
+      toast.success('매일 아침 자동 생성 설정을 저장했어요');
+    } catch {
+      toast.error('매일 아침 자동 생성 설정을 저장하지 못했어요');
     } finally {
-      setIsTesting(false);
+      setIsSavingMorning(false);
     }
-  };
-
-  const handleSyncNow = async () => {
-    triggerHapticLight();
-    const cleaned = sanitizeGitHubSyncConfig(syncDraft);
-    setSyncDraft(cleaned);
-
-    if (!isGitHubSyncConfigured(cleaned)) {
-      setSyncFeedback({
-        tone: 'error',
-        text: '사용자명, 데이터 레포명, 브랜치, PAT를 모두 입력해 주세요.',
-      });
-      return;
-    }
-
-    saveGitHubSyncConfig(cleaned);
-    bumpConfigVersion();
-    setIsSyncSaved(true);
-    setSyncFeedback(null);
-
-    const result = await syncManager.syncNow();
-    if (result.ok) {
-      const aiText =
-        result.pull.status === 'loaded' && result.pull.coachStatus === 'loaded'
-          ? 'AI 조정안과 코칭 리포트를 반영했어요.'
-          : result.pull.status === 'loaded'
-            ? 'AI 조정안을 반영했어요.'
-            : result.pull.coachStatus === 'loaded'
-              ? 'AI 코칭 리포트를 반영했어요.'
-              : '아직 AI 조정안이 없어 기록만 동기화했어요.';
-      setSyncFeedback({
-        tone: 'success',
-        text: `동기화를 마쳤어요. ${aiText}`,
-      });
-      toast.success('GitHub 동기화를 완료했어요');
-    } else {
-      setSyncFeedback({
-        tone: 'error',
-        text: result.error ?? '동기화를 완료하지 못했어요. 나중에 다시 시도해 주세요.',
-      });
-    }
-  };
-
-  const handleDisconnectGitHub = () => {
-    triggerHapticLight();
-    clearGitHubSyncConfig();
-    bumpConfigVersion();
-    syncManager.resetPullCooldown();
-    setSyncDraft({ owner: '', repo: '', branch: 'main', token: '' });
-    setIsSyncSaved(false);
-    clearSyncError();
-    setSyncFeedback({
-      tone: 'success',
-      text: '연결을 해제하고 로컬 PAT를 삭제했어요.',
-    });
-    toast.success('GitHub 연결을 해제했어요');
   };
 
   const otaBusy = otaStatus === 'checking' || otaStatus === 'downloading';
@@ -518,10 +462,16 @@ export function SettingsDrawer({
       return { label: '다운로드 중', className: 'bg-[#E8F3FF] text-[#1B64DA]' };
     }
     if (otaStatus === 'ready') {
-      return { label: '업데이트 준비됨', className: 'bg-[#E8FAF0] text-[#027A48]' };
+      return {
+        label: '업데이트 준비됨',
+        className: 'bg-[#E8FAF0] text-[#027A48]',
+      };
     }
     if (otaStatus === 'native_update_required') {
-      return { label: 'APK 업데이트 필요', className: 'bg-[#FFF4E5] text-[#B45309]' };
+      return {
+        label: 'APK 업데이트 필요',
+        className: 'bg-[#FFF4E5] text-[#B45309]',
+      };
     }
     if (otaStatus === 'error') {
       return { label: '확인 실패', className: 'bg-[#FFEBEE] text-[#C92A2A]' };
@@ -848,12 +798,12 @@ export function SettingsDrawer({
           ) : null}
         </section>
 
-        {/* 2. AI 코치 설정 */}
+        {/* 2. AI 코치 및 매일 아침 자동 생성 설정 */}
         <section aria-label="AI 코치 설정" className="space-y-2.5">
           <h3 className="px-1 text-[13px] font-bold text-[#6B7684]">
             AI 코치 설정
           </h3>
-          <div className="space-y-2.5 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
+          <div className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
             <div className="flex items-center justify-between gap-2 pb-1">
               <div className="flex items-center gap-2.5">
                 <span className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-[#F2F4F6] text-[#0064FF]">
@@ -866,6 +816,95 @@ export function SettingsDrawer({
               <span className="rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF]">
                 {aiEngineLabel}
               </span>
+            </div>
+
+            {/* 매일 아침 자동 식단/운동 생성 */}
+            <div className="space-y-2.5 rounded-[14px] bg-[#F8FAFC] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock
+                    className="h-4 w-4 shrink-0 text-[#0064FF]"
+                    aria-hidden="true"
+                  />
+                  <span className="text-[13px] font-bold text-[#191F28]">
+                    매일 아침 자동 식단/운동 생성
+                  </span>
+                </div>
+                <span className="text-[11px] font-semibold text-[#6B7684] tabular-nums">
+                  마지막 생성: {lastMorningAutoDateISO ?? '기록 없음'}
+                </span>
+              </div>
+
+              {hubDetected && hubBaseUrl ? (
+                <div className="space-y-2.5">
+                  <ToggleSwitch
+                    label="매일 아침 자동 생성 켜기"
+                    description="Mac 허브가 지정 시각에 오늘 계획을 자동으로 준비해요"
+                    checked={morningAutoEnabled}
+                    onChange={(checked) => {
+                      setMorningAutoEnabled(checked);
+                      void handleSaveMorningConfig({
+                        morningAutoEnabled: checked,
+                      });
+                    }}
+                  />
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="settings-morning-time"
+                        className="block text-[12px] font-semibold text-[#4E5968]"
+                      >
+                        실행 시각
+                      </label>
+                      <input
+                        id="settings-morning-time"
+                        type="time"
+                        value={morningTimeHHMM}
+                        disabled={!morningAutoEnabled || isSavingMorning}
+                        onChange={(e) => setMorningTimeHHMM(e.target.value)}
+                        onBlur={() =>
+                          void handleSaveMorningConfig({ morningTimeHHMM })
+                        }
+                        className="min-h-10 w-full rounded-[10px] border border-[#E5E8EB] bg-white px-3 text-[13px] font-semibold text-[#191F28] tabular-nums disabled:opacity-50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <span className="block text-[12px] font-semibold text-[#4E5968]">
+                        생성 범위
+                      </span>
+                      <div className="grid grid-cols-3 gap-1 rounded-[10px] border border-[#E5E8EB] bg-white p-1">
+                        {MORNING_SCOPE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            disabled={!morningAutoEnabled || isSavingMorning}
+                            aria-pressed={morningScope === opt.value}
+                            onClick={() => {
+                              setMorningScope(opt.value);
+                              void handleSaveMorningConfig({
+                                morningScope: opt.value,
+                              });
+                            }}
+                            className={`min-h-8 cursor-pointer whitespace-nowrap rounded-[8px] px-1.5 text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                              morningScope === opt.value
+                                ? 'bg-[#E8F3FF] text-[#0064FF]'
+                                : 'text-[#6B7684]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[12px] leading-relaxed text-[#6B7684]">
+                  Mac 데스크톱 허브에서 매일 아침 자동 생성 시각과 범위를 설정할 수 있어요 (기본 {morningTimeHHMM}, 식단 + 운동).
+                </p>
+              )}
             </div>
 
             <ToggleSwitch
@@ -1007,7 +1046,9 @@ export function SettingsDrawer({
           className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4"
         >
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[15px] font-bold text-[#191F28]">앱 업데이트</h3>
+            <h3 className="text-[15px] font-bold text-[#191F28]">
+              앱 업데이트
+            </h3>
             <span
               className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-bold ${otaBadge.className}`}
             >
@@ -1048,7 +1089,8 @@ export function SettingsDrawer({
                     </span>
                   </div>
                 ) : null}
-                {otaStatus === 'native_update_required' && otaMinNativeVersion ? (
+                {otaStatus === 'native_update_required' &&
+                otaMinNativeVersion ? (
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#4E5968]">필요한 APK</span>
                     <span className="font-semibold text-[#B45309] tabular-nums">
@@ -1120,7 +1162,10 @@ export function SettingsDrawer({
                   rel="noopener noreferrer"
                   className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[14px] bg-[#FFF4E5] px-4 text-[14px] font-bold text-[#B45309] transition-colors hover:bg-[#FFE8C8]"
                 >
-                  <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <ExternalLink
+                    className="h-4 w-4 shrink-0"
+                    aria-hidden="true"
+                  />
                   <span>릴리스 페이지에서 새 APK 받기</span>
                 </a>
               ) : null}
@@ -1129,7 +1174,10 @@ export function SettingsDrawer({
         </section>
 
         {/* 5. 데이터 백업 및 모드 */}
-        <section aria-label="데이터 백업 및 앱 설치" className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
+        <section
+          aria-label="데이터 백업 및 앱 설치"
+          className="space-y-3 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4"
+        >
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-[15px] font-bold text-[#191F28]">
               데이터 백업 및 앱 설치
@@ -1199,7 +1247,10 @@ export function SettingsDrawer({
           </div>
 
           {confirmLiveReset ? (
-            <div role="alert" className="space-y-2.5 rounded-[14px] bg-[#FFEBEE] p-3.5">
+            <div
+              role="alert"
+              className="space-y-2.5 rounded-[14px] bg-[#FFEBEE] p-3.5"
+            >
               <p className="text-[13px] font-semibold text-[#C92A2A]">
                 정말 실전 기록을 비우고 1주차부터 시작할까요?
               </p>
@@ -1245,194 +1296,6 @@ export function SettingsDrawer({
             <Smartphone className="h-4 w-4" aria-hidden="true" />
             <span>Android 설치 파일(APK) 받기</span>
           </a>
-        </section>
-
-        {/* 6. 고급 / 기존 GitHub 동기화 */}
-        <section aria-label="GitHub 동기화 설정">
-          <details className="group space-y-4 rounded-[20px] border border-[#E5E8EB]/80 bg-white p-4">
-            <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <ChevronDown
-                  className="h-4 w-4 shrink-0 text-[#4E5968] transition-transform duration-150 group-open:rotate-180"
-                  aria-hidden="true"
-                />
-                <span className="text-[14px] font-bold text-[#191F28]">
-                  고급 / 기존 GitHub 동기화
-                </span>
-              </div>
-              <span
-                className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                  isSyncing
-                    ? 'bg-[#E8F3FF] text-[#1B64DA]'
-                    : isSyncSaved
-                      ? 'bg-[#E8FAF0] text-[#027A48]'
-                      : 'bg-[#F2F4F6] text-[#4E5968]'
-                }`}
-              >
-                {isSyncing ? '동기화 중' : isSyncSaved ? '연결됨' : '연결 안 됨'}
-              </span>
-            </summary>
-
-            <div className="space-y-3 pt-2">
-              <div className="space-y-1.5 rounded-[14px] bg-[#F2F4F6] px-3.5 py-3 text-[12px]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">마지막 동기화</span>
-                  <span className="font-semibold text-[#191F28] tabular-nums">
-                    {formatLocalTimestamp(lastSyncIso)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">대기 중인 업로드</span>
-                  <span className="font-semibold text-[#191F28] tabular-nums">
-                    {pendingUploadCount}건
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">AI 조정안</span>
-                  <span className="font-semibold text-[#191F28] tabular-nums">
-                    {aiPlanStatusLabel}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#4E5968]">AI 코칭 리포트</span>
-                  <span className="font-semibold text-[#191F28] tabular-nums">
-                    {aiCoachStatusLabel}
-                  </span>
-                </div>
-              </div>
-
-              <div className="space-y-2.5">
-                <div className="space-y-1">
-                  <label
-                    htmlFor="github-sync-owner"
-                    className="block text-[13px] font-semibold text-[#191F28]"
-                  >
-                    GitHub 사용자명
-                  </label>
-                  <input
-                    id="github-sync-owner"
-                    type="text"
-                    value={syncDraft.owner}
-                    onChange={(event) =>
-                      setSyncDraft((prev) => ({ ...prev, owner: event.target.value }))
-                    }
-                    placeholder="GitHub 아이디를 입력해요"
-                    autoComplete="off"
-                    className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="github-sync-repo"
-                      className="block text-[13px] font-semibold text-[#191F28]"
-                    >
-                      데이터 레포명
-                    </label>
-                    <input
-                      id="github-sync-repo"
-                      type="text"
-                      value={syncDraft.repo}
-                      onChange={(event) =>
-                        setSyncDraft((prev) => ({ ...prev, repo: event.target.value }))
-                      }
-                      placeholder="liftlog-data"
-                      autoComplete="off"
-                      className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="github-sync-branch"
-                      className="block text-[13px] font-semibold text-[#191F28]"
-                    >
-                      브랜치
-                    </label>
-                    <input
-                      id="github-sync-branch"
-                      type="text"
-                      value={syncDraft.branch}
-                      onChange={(event) =>
-                        setSyncDraft((prev) => ({ ...prev, branch: event.target.value }))
-                      }
-                      placeholder="main"
-                      autoComplete="off"
-                      className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <label
-                    htmlFor="github-sync-token"
-                    className="block text-[13px] font-semibold text-[#191F28]"
-                  >
-                    Fine-grained PAT
-                  </label>
-                  <input
-                    id="github-sync-token"
-                    type="password"
-                    value={syncDraft.token}
-                    onChange={(event) =>
-                      setSyncDraft((prev) => ({ ...prev, token: event.target.value }))
-                    }
-                    placeholder="github_pat_로 시작하는 토큰을 입력해요"
-                    autoComplete="off"
-                    className="min-h-11 w-full rounded-[12px] bg-[#F2F4F6] px-3.5 text-base text-[#191F28]"
-                  />
-                  <p className="text-[11px] text-[#6B7684]">
-                    토큰은 이 기기의 브라우저 저장소에만 로컬 전용으로 보관되며 JSON 백업에는 절대 포함되지 않아요.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={isTesting || isSyncing}
-                  onClick={() => void handleTestGitHubConnection()}
-                  className="min-h-11 cursor-pointer rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#191F28] disabled:opacity-50"
-                >
-                  {isTesting ? '확인 중...' : '연결 테스트'}
-                </button>
-                <button
-                  type="button"
-                  disabled={isTesting || isSyncing}
-                  onClick={() => void handleSyncNow()}
-                  className="inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 rounded-[12px] bg-[#0064FF] px-3 text-[13px] font-bold text-white disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>지금 동기화</span>
-                </button>
-              </div>
-
-              <button
-                type="button"
-                disabled={isTesting || isSyncing}
-                onClick={handleDisconnectGitHub}
-                className="min-h-10 w-full cursor-pointer rounded-[12px] bg-[#F2F4F6] px-3 text-[13px] font-bold text-[#4E5968] disabled:opacity-50"
-              >
-                연결 해제
-              </button>
-
-              {syncFeedback ? (
-                <p
-                  role={syncFeedback.tone === 'error' ? 'alert' : 'status'}
-                  className={`rounded-[12px] px-3.5 py-2.5 text-[12px] font-semibold ${
-                    syncFeedback.tone === 'error'
-                      ? 'bg-[#FFEBEE] text-[#C92A2A]'
-                      : 'bg-[#E8FAF0] text-[#027A48]'
-                  }`}
-                >
-                  {syncFeedback.text}
-                </p>
-              ) : null}
-            </div>
-          </details>
         </section>
       </div>
     </BottomSheet>

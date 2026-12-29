@@ -1126,4 +1126,223 @@ process.stdout.write(JSON.stringify({
     await queue.stopAndWait();
     db.close();
   });
+
+  it('injects recent 14-day diet history + weight trend into chat and generateTodayPlans prompts, applies memoryUpdates, and tracks sanitized activitySteps', async () => {
+    const db = new HubDatabase({ dbPath: ':memory:' });
+    db.setAiConfig({
+      provider: 'custom',
+      customCommand: [process.execPath, '-e', 'process.exit(0)'],
+    });
+
+    // Seed 2 daily_meal_timeline entries + 1 legacy diet_log + 2 body_checkin weights within 14d
+    const tl1: DailyMealTimeline = {
+      dateISO: '2026-12-27',
+      revision: 1,
+      targetCalories: 2200,
+      targetCarbsG: 240,
+      targetProteinG: 170,
+      targetFatG: 60,
+      slots: [
+        {
+          slotId: 's_b',
+          timeHHMM: '08:00',
+          label: '아침',
+          items: [
+            {
+              name: '그릭요거트',
+              amountText: '200g',
+              calories: 400,
+              carbsG: 40,
+              proteinG: 30,
+              fatG: 10,
+            },
+          ],
+          status: 'completed',
+        },
+        {
+          slotId: 's_l',
+          timeHHMM: '12:30',
+          label: '점심',
+          items: [
+            {
+              name: '닭가슴살 도시락',
+              amountText: '1식',
+              calories: 650,
+              carbsG: 70,
+              proteinG: 55,
+              fatG: 15,
+            },
+          ],
+          status: 'skipped',
+          adjustedBy: 'manual',
+        },
+        {
+          slotId: 's_d',
+          timeHHMM: '19:00',
+          label: '저녁',
+          items: [
+            {
+              name: '닭가슴살 도시락',
+              amountText: '1식',
+              calories: 750,
+              carbsG: 80,
+              proteinG: 65,
+              fatG: 18,
+            },
+          ],
+          status: 'adjusted',
+          adjustedBy: 'ai',
+        },
+      ],
+      updatedAt: '2026-12-27T20:00:00.000Z',
+    };
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_tl_27',
+        entityType: 'daily_meal_timeline',
+        entityKey: '2026-12-27',
+        payload: tl1 as unknown as Record<string, unknown>,
+        clientUpdatedAt: '2026-12-27T20:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-27T20:00:00.000Z',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_diet_log_25',
+        entityType: 'diet_log',
+        entityKey: '2026-12-25',
+        payload: {
+          dateISO: '2026-12-25',
+          planId: 'carb_low',
+          meals: {
+            lunch: {
+              done: true,
+              picks: {},
+              custom: {
+                name: '연어 포케',
+                kcal: 620,
+                carbG: 58,
+                proteinG: 42,
+                fatG: 20,
+              },
+            },
+          },
+        },
+        clientUpdatedAt: '2026-12-25T13:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-25T13:00:00.000Z',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_bc_1',
+        entityType: 'body_checkin',
+        entityKey: '2026-12-20',
+        payload: {
+          dateISO: '2026-12-20',
+          bodyCheckIn: { weightKg: 76.4 },
+          jointPain: [],
+          updatedAt: '2026-12-20T07:00:00.000Z',
+        },
+        clientUpdatedAt: '2026-12-20T07:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-20T07:00:00.000Z',
+    );
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_bc_2',
+        entityType: 'body_checkin',
+        entityKey: '2026-12-28',
+        payload: {
+          dateISO: '2026-12-28',
+          bodyCheckIn: { weightKg: 75.8 },
+          jointPain: [],
+          updatedAt: '2026-12-28T07:00:00.000Z',
+        },
+        clientUpdatedAt: '2026-12-28T07:00:00.000Z',
+      },
+      'client-1',
+      '2026-12-28T07:00:00.000Z',
+    );
+
+    const userMsg: ChatMessage = {
+      messageId: 'msg_diet_hist_1',
+      role: 'user',
+      text: '최근 식단 패턴 보고 내일 아침 식단 방향 알려줘. 참고로 우유는 소화가 잘 안 돼.',
+      createdAt: '2026-12-29T08:00:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsg);
+
+    let capturedPrompt = '';
+    const chatPipeline = new AiChatPipeline({
+      db,
+      cliRunner: async (inv, opts) => {
+        capturedPrompt = inv.stdinInput ?? '';
+        // Simulate stream-json thinking line containing a secret that must be masked
+        opts?.onStdoutLine?.(
+          JSON.stringify({
+            type: 'thinking',
+            text: '14일 식단 분석 중 sk-secret12345678901234567890 \u00b7 확인',
+          }),
+        );
+        return {
+          stdout: JSON.stringify({
+            replyText:
+              '최근 14일 식단과 체중 -0.6kg 추세를 반영해 유당 없는 아침 구성을 추천드려요.',
+            proposals: [],
+            memoryUpdates: [
+              {
+                op: 'upsert',
+                category: 'diet_habit',
+                content: '우유 등 유당 식품은 소화가 불편해 피하는 편임',
+              },
+            ],
+          }),
+          stderr: '',
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          durationMs: 25,
+        };
+      },
+      now: () => new Date('2026-12-29T08:01:00.000Z'),
+    });
+
+    const result = await chatPipeline.replyToUserMessage(userMsg.messageId, {
+      dateISO: '2026-12-29',
+    });
+
+    expect(result.ok).toBe(true);
+    // Verify 14-day diet history + weight trend were injected into prompt
+    expect(capturedPrompt).toContain('recentDietHistory14d');
+    expect(capturedPrompt).toContain('닭가슴살 도시락');
+    expect(capturedPrompt).toContain('연어 포케');
+    expect(capturedPrompt).toContain('-0.6kg');
+
+    // Verify memoryUpdates applied to coach_memory
+    const memories = db.listCoachMemories();
+    expect(memories).toHaveLength(1);
+    expect(memories[0]?.category).toBe('diet_habit');
+    expect(memories[0]?.content).toContain('유당');
+
+    // Verify activitySteps persisted on assistant message and secrets/punctuation sanitized
+    const steps = result.assistantMessage?.activitySteps ?? [];
+    expect(steps.length).toBeGreaterThanOrEqual(4);
+    expect(steps.some((s) => s.kind === 'context')).toBe(true);
+    expect(steps.some((s) => s.kind === 'safety_gate')).toBe(true);
+    expect(steps.some((s) => s.kind === 'memory')).toBe(true);
+    const serializedSteps = JSON.stringify(steps);
+    expect(serializedSteps).not.toContain('sk-secret12345678901234567890');
+    expect(serializedSteps).not.toContain('\u00b7');
+
+    const activeSnapshot = chatPipeline.getActiveChatActivity();
+    expect(activeSnapshot?.status).toBe('done');
+    expect(activeSnapshot?.steps.length).toBeGreaterThanOrEqual(4);
+
+    db.close();
+  });
 });

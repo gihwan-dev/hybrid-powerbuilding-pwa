@@ -24,11 +24,21 @@ import {
   type HubAiProvider,
   type HubAiRunRecord,
   type HubDeviceSummary,
+  type HubMorningAutoScope,
   type HubPairCreateResponse,
   type HubProviderAvailability,
   type HubRelayState,
   type HubStatusResponse,
 } from '../../services/hub-local-client';
+
+const MORNING_SCOPE_OPTIONS: ReadonlyArray<{
+  value: HubMorningAutoScope;
+  label: string;
+}> = [
+  { value: 'both', label: '식단 + 운동' },
+  { value: 'meal', label: '식단만' },
+  { value: 'workout', label: '운동만' },
+];
 
 export interface HubViewProps {
   onOpenSettings: () => void;
@@ -217,6 +227,13 @@ export function HubView({ onOpenSettings }: HubViewProps) {
   const [modelDraft, setModelDraft] = useState('');
   const [customCmdDraft, setCustomCmdDraft] = useState('');
   const [autoAiDraft, setAutoAiDraft] = useState(true);
+  const [morningAutoEnabledDraft, setMorningAutoEnabledDraft] = useState(true);
+  const [morningTimeDraft, setMorningTimeDraft] = useState('06:30');
+  const [morningScopeDraft, setMorningScopeDraft] =
+    useState<HubMorningAutoScope>('both');
+  const [lastMorningAutoDateISO, setLastMorningAutoDateISO] = useState<
+    string | null
+  >(null);
   const configLoadedOnceRef = useRef(false);
 
   const [pairingData, setPairingData] = useState<HubPairCreateResponse | null>(
@@ -256,6 +273,9 @@ export function HubView({ onOpenSettings }: HubViewProps) {
     setModelDraft(cfg.model ?? '');
     setCustomCmdDraft(cfg.customCommand?.join(' ') ?? '');
     setAutoAiDraft(cfg.autoAiEnabled);
+    setMorningAutoEnabledDraft(cfg.morningAutoEnabled ?? true);
+    setMorningTimeDraft(cfg.morningTimeHHMM ?? '06:30');
+    setMorningScopeDraft(cfg.morningScope ?? 'both');
   }, []);
 
   const refreshHubData = useCallback(
@@ -303,6 +323,11 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         );
         setProviders(aiCfgRes.availableProviders);
         setAiRuns(runsRes.runs);
+        setLastMorningAutoDateISO(
+          aiCfgRes.lastMorningAutoDateISO ??
+            statusRes.lastMorningAutoDateISO ??
+            null,
+        );
 
         if (options?.syncConfigForm || !configLoadedOnceRef.current) {
           syncFormFromConfig(aiCfgRes.config);
@@ -522,15 +547,29 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         return;
       }
 
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(morningTimeDraft.trim())) {
+        setAiFeedback({
+          tone: 'error',
+          text: '아침 자동 생성 시간은 HH:MM 형식(예: 06:30)으로 입력해 주세요.',
+        });
+        return;
+      }
+
       const updated = await hubLocalClient.updateAiConfig(baseUrl, {
         provider: providerDraft,
         model: modelDraft.trim() ? modelDraft.trim() : null,
         ...(providerDraft === 'custom' ? { customCommand: customParts } : {}),
         autoAiEnabled: autoAiDraft,
+        morningAutoEnabled: morningAutoEnabledDraft,
+        morningTimeHHMM: morningTimeDraft.trim(),
+        morningScope: morningScopeDraft,
       });
 
       setProviders(updated.availableProviders);
       syncFormFromConfig(updated.config);
+      if (updated.lastMorningAutoDateISO !== undefined) {
+        setLastMorningAutoDateISO(updated.lastMorningAutoDateISO);
+      }
       if (status) {
         setLiveStatus(
           status.relayState,
@@ -1168,6 +1207,94 @@ export function HubView({ onOpenSettings }: HubViewProps) {
                 />
               </span>
             </button>
+
+            {/* 매일 아침 자동 식단/운동 생성 설정 */}
+            <div className="space-y-3 rounded-[16px] bg-[#F8FAFC] p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[14px] font-bold text-[#191F28]">
+                    매일 아침 자동 식단/운동 생성
+                  </p>
+                  <p className="mt-0.5 text-[12px] text-[#6B7684] tabular-nums">
+                    마지막 자동 생성:{' '}
+                    {lastMorningAutoDateISO ?? '아직 기록 없음'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="매일 아침 자동 식단/운동 생성 켜기"
+                  aria-checked={morningAutoEnabledDraft}
+                  onClick={() => setMorningAutoEnabledDraft((prev) => !prev)}
+                  className="inline-flex min-h-10 shrink-0 cursor-pointer items-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-flex h-7 w-12 items-center rounded-full p-0.5 ${
+                      morningAutoEnabledDraft ? 'bg-[#1B64DA]' : 'bg-[#6B7684]'
+                    }`}
+                  >
+                    <span
+                      className={`h-6 w-6 rounded-full bg-white shadow-sm transition-transform duration-150 ${
+                        morningAutoEnabledDraft
+                          ? 'translate-x-5'
+                          : 'translate-x-0'
+                      }`}
+                    />
+                  </span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="hub-morning-time"
+                    className="block text-[12px] font-semibold text-[#4E5968]"
+                  >
+                    실행 시각 (24시간)
+                  </label>
+                  <input
+                    id="hub-morning-time"
+                    type="time"
+                    value={morningTimeDraft}
+                    onChange={(event) => setMorningTimeDraft(event.target.value)}
+                    disabled={!morningAutoEnabledDraft}
+                    className="min-h-11 w-full rounded-[12px] bg-white px-3.5 text-[14px] font-semibold text-[#191F28] tabular-nums border border-[#E5E8EB] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#3182F6]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <span className="block text-[12px] font-semibold text-[#4E5968]">
+                    자동 생성 범위
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="매일 아침 자동 생성 범위"
+                    className="grid grid-cols-3 gap-1 rounded-[12px] bg-white p-1 border border-[#E5E8EB]"
+                  >
+                    {MORNING_SCOPE_OPTIONS.map((opt) => {
+                      const active = morningScopeDraft === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={!morningAutoEnabledDraft}
+                          aria-pressed={active}
+                          onClick={() => setMorningScopeDraft(opt.value)}
+                          className={`min-h-9 cursor-pointer whitespace-nowrap rounded-[9px] px-2 text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                            active
+                              ? 'bg-[#E8F3FF] text-[#0064FF]'
+                              : 'text-[#6B7684] hover:text-[#191F28]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

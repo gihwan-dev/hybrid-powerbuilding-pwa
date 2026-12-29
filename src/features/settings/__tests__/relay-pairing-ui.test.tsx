@@ -10,9 +10,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
-import {
-  clearGitHubSyncConfig,
-} from '../../../services/github-sync-storage';
 import { useHubDetectionStore } from '../../../services/hub-local-client';
 import {
   relaySyncManager,
@@ -44,7 +41,6 @@ function assertCleanCopyAndStyling(root: HTMLElement) {
 describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
   beforeEach(() => {
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
@@ -55,7 +51,6 @@ describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
   afterEach(() => {
     cleanup();
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     window.history.replaceState(null, '', '/');
@@ -164,10 +159,11 @@ describe('SettingsDrawer Relay pairing UI and pairing link prefill', () => {
       within(relaySection).getByRole('button', { name: '지금 동기화' }),
     ).toBeInTheDocument();
 
-    // Legacy GitHub section is organized inside collapsible summary
+    // Legacy GitHub PAT sync section has been completely removed
     expect(
-      screen.getByText('고급 / 기존 GitHub 동기화'),
-    ).toBeInTheDocument();
+      screen.queryByText('고급 / 기존 GitHub 동기화'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Fine-grained PAT')).not.toBeInTheDocument();
 
     assertCleanCopyAndStyling(container);
 

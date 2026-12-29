@@ -18,7 +18,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../../App';
 import { useToastStore } from '../../../components/ui';
-import { clearGitHubSyncConfig } from '../../../services/github-sync-storage';
 import {
   hubLocalClient,
   useHubDetectionStore,
@@ -149,7 +148,6 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     createMatchMediaController(false);
     stopAllHubPolling();
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     useWorkoutStore.getState().resetToLiveCleanState();
@@ -159,7 +157,6 @@ describe('PR #21 blind-review regression tests (H1-H4, M1-M4, L1-L4)', () => {
     cleanup();
     stopAllHubPolling();
     relaySyncManager.disconnect();
-    clearGitHubSyncConfig();
     useHubDetectionStore.getState().reset();
     useToastStore.getState().dismiss();
     vi.useRealTimers();

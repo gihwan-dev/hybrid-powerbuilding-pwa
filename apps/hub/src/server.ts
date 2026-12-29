@@ -8,6 +8,7 @@ import {
   IsoDateSchema,
   PairCreateRequestSchema,
   SecretPayloadError,
+  TIME_HHMM_REGEX,
   assertNoSecretKeysInPayload,
   type ChatMessage,
 } from '@liftlog/sync-protocol';
@@ -20,6 +21,7 @@ import { AiRunAlreadyActiveError, type AiRunQueue } from './ai/queue';
 import {
   AI_PROVIDERS,
   CONTROL_CHAR_REGEX,
+  MORNING_AUTO_SCOPES,
   SAFE_MODEL_NAME_REGEX,
   type HubAiConfig,
   type HubDatabase,
@@ -64,6 +66,20 @@ const UpdateAiConfigBodySchema = z
       .optional(),
     autoAiEnabled: z.boolean().optional(),
     debounceMs: z.number().int().min(0).max(600_000).optional(),
+    morningAutoEnabled: z.boolean().optional(),
+    morningTimeHHMM: z
+      .string()
+      .trim()
+      .regex(TIME_HHMM_REGEX, 'Expected HH:MM 24-hour time format')
+      .optional(),
+    morningScope: z.enum(MORNING_AUTO_SCOPES).optional(),
+  })
+  .strict();
+
+const CompactChatBodySchema = z
+  .object({
+    force: z.boolean().optional(),
+    async: z.boolean().optional(),
   })
   .strict();
 
@@ -438,9 +454,11 @@ export class HubHttpServer {
             lastPulledSeq: this.db.getLastPulledSeq(),
             hubDeviceId: this.db.getHubDeviceId(),
             aiConfig,
+            lastMorningAutoDateISO: this.db.getLastMorningAutoDateISO(),
             availableProviders: this.providerDetector(aiConfig),
             activeAiRun: this.db.getActiveAiRun(),
             lastAiRun: this.db.getLastAiRun(),
+            activeChatActivity: this.aiQueue.getActiveChatActivity(),
             pendingOutboundCount: this.db.countPendingOutbound(),
             totalSyncEvents: this.db.countAllSyncEvents(),
           },
@@ -579,6 +597,7 @@ export class HubHttpServer {
             200,
             {
               config,
+              lastMorningAutoDateISO: this.db.getLastMorningAutoDateISO(),
               availableProviders: this.providerDetector(config),
             },
             cors.headers,
@@ -618,6 +637,7 @@ export class HubHttpServer {
               200,
               {
                 config: updated,
+                lastMorningAutoDateISO: this.db.getLastMorningAutoDateISO(),
                 availableProviders: this.providerDetector(updated),
               },
               cors.headers,
@@ -759,6 +779,96 @@ export class HubHttpServer {
             messages: this.db.listChatMessages(limit),
           },
           cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/chat/activity') {
+        if (method !== 'GET') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'GET',
+          });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            activity: this.aiQueue.getActiveChatActivity(),
+          },
+          cors.headers,
+        );
+        return;
+      }
+
+      if (pathname === '/api/chat/compact') {
+        if (method !== 'POST') {
+          sendError(res, 405, 'method_not_allowed', 'Method not allowed', {
+            ...cors.headers,
+            Allow: 'POST',
+          });
+          return;
+        }
+        const bodyResult = await readJsonBody(req, true);
+        if (!bodyResult.ok) {
+          sendError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.error,
+            cors.headers,
+          );
+          return;
+        }
+        const parsed = CompactChatBodySchema.safeParse(bodyResult.data);
+        if (!parsed.success) {
+          sendError(
+            res,
+            400,
+            'validation_error',
+            'Invalid chat compact request',
+            cors.headers,
+            parsed.error.flatten(),
+          );
+          return;
+        }
+        if (!this.aiQueue.hasChatPipeline()) {
+          sendError(
+            res,
+            503,
+            'chat_pipeline_unavailable',
+            'Chat AI pipeline is not configured on this hub',
+            cors.headers,
+          );
+          return;
+        }
+
+        const force = parsed.data.force !== false;
+        if (parsed.data.async === true) {
+          void this.aiQueue.enqueueCompactChat({ force }).catch(() => {
+            // Background compaction errors fall back gracefully
+          });
+          sendJson(
+            res,
+            202,
+            {
+              accepted: true,
+              status: 'queued',
+            },
+            cors.headers,
+          );
+          return;
+        }
+
+        const result = await this.aiQueue.enqueueCompactChat({ force });
+        sendJson(
+          res,
+          200,
+          result,
+          this.closing
+            ? { ...cors.headers, Connection: 'close' }
+            : cors.headers,
         );
         return;
       }

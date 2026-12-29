@@ -5,7 +5,10 @@ import {
   A2UI_MAX_DEPTH,
   A2UI_MAX_NODES,
   A2UISurfaceSchema,
+  AiActivityStepSchema,
   ChatMessageSchema,
+  ChatSessionSummarySchema,
+  CoachMemoryItemSchema,
   DailyMealTimelineSchema,
   DailyWorkoutPlanSchema,
   DietProfileSchema,
@@ -27,6 +30,8 @@ describe('v3 sync entity ownership', () => {
       'a2ui_surface',
       'dynamic_form_schema',
       'dynamic_record',
+      'coach_memory',
+      'chat_session_summary',
     ] as const;
 
     for (const entityType of v3Entities) {
@@ -514,6 +519,113 @@ describe('DailyWorkoutPlanSchema, DailyMealTimelineSchema, DietProfileSchema, Ch
         mealTimes: [],
         notes: `비밀키 ${fakeSecret}`,
         updatedAt: NOW_ISO,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe('CoachMemoryItemSchema, ChatSessionSummarySchema & AiActivityStepSchema', () => {
+  it('validates coach_memory and rejects secrets, prototype keys, and overly long content', () => {
+    const valid = CoachMemoryItemSchema.parse({
+      memoryId: 'mem_1',
+      category: 'diet_habit',
+      content: '평일 점심은 닭가슴살 도시락을 선호하고 야식은 피함',
+      source: 'ai',
+      pinned: true,
+      updatedAt: NOW_ISO,
+    });
+    expect(valid.memoryId).toBe('mem_1');
+
+    expect(
+      CoachMemoryItemSchema.safeParse({
+        ...valid,
+        memoryId: '__proto__',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CoachMemoryItemSchema.safeParse({
+        ...valid,
+        content: '토큰 github_pat_11ABCDEF0123456789_secretValue999',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CoachMemoryItemSchema.safeParse({
+        ...valid,
+        content: '가'.repeat(241),
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates chat_session_summary and enforces summaryId="current", max length, and secret/proto blocks', () => {
+    const valid = ChatSessionSummarySchema.parse({
+      summaryId: 'current',
+      summaryText: '무릎 통증 NRS 3 이하로 관리하며 감량 식단 2150kcal 유지 중',
+      coveredUntilMessageId: 'msg_10',
+      coveredMessageCount: 10,
+      compactedAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      compactionCount: 1,
+    });
+    expect(valid.compactionCount).toBe(1);
+
+    expect(
+      ChatSessionSummarySchema.safeParse({
+        ...valid,
+        summaryId: 'other',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChatSessionSummarySchema.safeParse({
+        ...valid,
+        coveredUntilMessageId: 'constructor',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChatSessionSummarySchema.safeParse({
+        ...valid,
+        summaryText: 'a'.repeat(1601),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChatSessionSummarySchema.safeParse({
+        ...valid,
+        summaryText: '비밀키 sk-secret123456789012345678901234',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates AiActivityStepSchema and ChatMessageSchema.activitySteps while blocking secrets', () => {
+    const step = AiActivityStepSchema.parse({
+      stepId: 'step_ctx',
+      kind: 'context',
+      label: '최근 14일 식단 이력 및 체중 추세 조회',
+      detail: '식단 14일치, 코치 메모리 4건 반영',
+      status: 'done',
+      startedAt: NOW_ISO,
+      finishedAt: '2026-12-28T09:00:01.200Z',
+      durationMs: 1200,
+    });
+    expect(step.durationMs).toBe(1200);
+
+    const msgWithSteps = ChatMessageSchema.parse({
+      messageId: 'msg_ai_steps_1',
+      role: 'assistant',
+      text: '오늘 식단을 조정했어요.',
+      createdAt: NOW_ISO,
+      status: 'completed',
+      activitySteps: [step],
+    });
+    expect(msgWithSteps.activitySteps).toHaveLength(1);
+
+    expect(
+      AiActivityStepSchema.safeParse({
+        ...step,
+        detail: '누출 github_pat_11ABCDEF0123456789_secretValue999',
       }).success,
     ).toBe(false);
   });

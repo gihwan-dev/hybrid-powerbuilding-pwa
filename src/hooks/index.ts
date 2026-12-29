@@ -1,4 +1,3 @@
-export * from './useGitHubAutoSync';
 export * from './useIsDesktop';
 export * from './useOtaAutoUpdate';
 export * from './useRelayAutoSync';

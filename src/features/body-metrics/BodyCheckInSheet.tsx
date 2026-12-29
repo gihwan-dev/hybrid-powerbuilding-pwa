@@ -23,11 +23,6 @@ import {
   classifyWhtr,
   type JointPainEntry,
 } from '../../domain/body-metrics';
-import {
-  isGitHubSyncConfigured,
-  loadGitHubSyncConfig,
-} from '../../services/github-sync-storage';
-import { syncManager } from '../../services/sync-manager';
 import { getLocalTodayIso, useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot, validateDynamicFormValues } from '../a2ui';
 
@@ -258,10 +253,6 @@ export function BodyCheckInSheet({
     triggerHapticSuccess();
     toast.success('신체 체크인을 저장하고 AI에 반영했어요');
     onClose();
-
-    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
-      void syncManager.pushPendingChanges();
-    }
   };
 
   return (

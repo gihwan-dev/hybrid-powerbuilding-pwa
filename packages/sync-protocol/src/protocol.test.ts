@@ -50,9 +50,11 @@ describe('entity ownership policy', () => {
       'a2ui_surface',
       'dynamic_form_schema',
       'dynamic_record',
+      'coach_memory',
+      'chat_session_summary',
     ]);
     expect(HUB_ONLY_ENTITY_TYPES).toEqual(['ai_plan', 'ai_coach']);
-    expect(SYNC_ENTITY_TYPES).toHaveLength(18);
+    expect(SYNC_ENTITY_TYPES).toHaveLength(20);
   });
 
   it('allows hub to write every entity type and blocks client from hub-only entities', () => {

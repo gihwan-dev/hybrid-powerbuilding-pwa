@@ -45,6 +45,8 @@ export interface RunCliOptions {
   homeDir?: string;
   nodeExecPath?: string;
   signal?: AbortSignal;
+  onStdoutLine?: (line: string) => void;
+  onStderrLine?: (line: string) => void;
 }
 
 export interface RunCliResult {
@@ -207,7 +209,8 @@ export function detectAvailableProviders(options?: {
 }
 
 export function buildProviderInvocation(
-  config: HubAiConfig,
+  config: Pick<HubAiConfig, 'provider' | 'model' | 'customCommand'> &
+    Partial<HubAiConfig>,
   prompt: string,
   options?: BuildProviderInvocationOptions,
 ): CliInvocation {
@@ -356,10 +359,33 @@ export function runCliProcess(
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let stdoutLineBuffer = '';
+    let stderrLineBuffer = '';
     let timedOut = false;
     let aborted = false;
     let settled = false;
     let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const emitBufferedLines = (
+      chunkText: string,
+      buffer: string,
+      callback?: (line: string) => void,
+    ): string => {
+      if (!callback) return '';
+      const combined = buffer + chunkText;
+      const parts = combined.split(/\r?\n/);
+      const tail = parts.pop() ?? '';
+      for (const line of parts) {
+        if (line.trim().length > 0) {
+          try {
+            callback(line);
+          } catch {
+            // Listener failures must never disrupt CLI capture
+          }
+        }
+      }
+      return tail;
+    };
 
     const triggerGracefulKill = (): void => {
       try {
@@ -409,6 +435,13 @@ export function runCliProcess(
         chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
       stdoutChunks.push(slice);
       stdoutBytes += slice.byteLength;
+      if (options?.onStdoutLine) {
+        stdoutLineBuffer = emitBufferedLines(
+          slice.toString('utf8'),
+          stdoutLineBuffer,
+          options.onStdoutLine,
+        );
+      }
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
@@ -418,6 +451,13 @@ export function runCliProcess(
         chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
       stderrChunks.push(slice);
       stderrBytes += slice.byteLength;
+      if (options?.onStderrLine) {
+        stderrLineBuffer = emitBufferedLines(
+          slice.toString('utf8'),
+          stderrLineBuffer,
+          options.onStderrLine,
+        );
+      }
     });
 
     child.stdin.on('error', () => {
@@ -435,6 +475,20 @@ export function runCliProcess(
       if (settled) return;
       settled = true;
       clearAllTimers();
+      if (options?.onStdoutLine && stdoutLineBuffer.trim().length > 0) {
+        try {
+          options.onStdoutLine(stdoutLineBuffer);
+        } catch {
+          // Ignore listener errors
+        }
+      }
+      if (options?.onStderrLine && stderrLineBuffer.trim().length > 0) {
+        try {
+          options.onStderrLine(stderrLineBuffer);
+        } catch {
+          // Ignore listener errors
+        }
+      }
       resolve({
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),

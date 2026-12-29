@@ -14,11 +14,6 @@ import { MUSCLE_GROUP_LABELS } from '../../domain/routine-model-a';
 import type { MuscleGroupId } from '../../domain/types';
 import { MUSCLE_GROUP_ORDER } from '../../domain/volume-engine';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
-import {
-  isGitHubSyncConfigured,
-  loadGitHubSyncConfig,
-} from '../../services/github-sync-storage';
-import { syncManager } from '../../services/sync-manager';
 import { useWorkoutStore } from '../../store/workout-store';
 
 export interface TrainingGoalSheetProps {
@@ -79,10 +74,6 @@ export function TrainingGoalSheet({ open, onClose }: TrainingGoalSheetProps) {
     });
     onClose();
     showToast(`${TRAINING_GOAL_META[primary].label} 목적으로 저장했어요`);
-
-    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
-      void syncManager.pushPendingChanges();
-    }
   };
 
   return (

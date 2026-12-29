@@ -8,11 +8,6 @@ import {
   type CyclePhaseId,
 } from '../../domain/mesocycle';
 import { useSoundHaptics } from '../../hooks/useSoundHaptics';
-import {
-  isGitHubSyncConfigured,
-  loadGitHubSyncConfig,
-} from '../../services/github-sync-storage';
-import { syncManager } from '../../services/sync-manager';
 import { useWorkoutStore } from '../../store/workout-store';
 
 export interface CycleSwitchSheetProps {
@@ -63,10 +58,6 @@ export function CycleSwitchSheet({ open, onClose }: CycleSwitchSheetProps) {
     if (!created) return;
     onClose();
     showToast(`${selectedMeta.label} ${plannedWeeks}주 사이클을 시작했어요`);
-
-    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
-      void syncManager.pushPendingChanges();
-    }
   };
 
   const handleClearCycle = () => {
@@ -74,10 +65,6 @@ export function CycleSwitchSheet({ open, onClose }: CycleSwitchSheetProps) {
     clearActiveCycle();
     onClose();
     showToast('기본 프로그램 모드로 되돌렸어요');
-
-    if (isGitHubSyncConfigured(loadGitHubSyncConfig())) {
-      void syncManager.pushPendingChanges();
-    }
   };
 
   return (

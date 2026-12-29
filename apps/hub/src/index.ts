@@ -5,6 +5,10 @@ import {
   AiChatPipeline,
   type AiChatPipelineOptions,
 } from './ai/chat-pipeline';
+import {
+  MorningAutoScheduler,
+  type MorningAutoSchedulerOptions,
+} from './ai/morning-scheduler';
 import { AiPipeline, type AiPipelineOptions } from './ai/pipeline';
 import { AiRunQueue } from './ai/queue';
 import {
@@ -35,6 +39,7 @@ export interface CreateHubDaemonOptions {
   relayOptions?: Partial<RelayBridgeOptions>;
   pipelineOptions?: Partial<AiPipelineOptions>;
   chatPipelineOptions?: Partial<AiChatPipelineOptions>;
+  morningSchedulerOptions?: Partial<MorningAutoSchedulerOptions>;
   serverOptions?: Partial<HubHttpServerOptions>;
 }
 
@@ -45,6 +50,7 @@ export interface HubDaemon {
   readonly aiPipeline: AiPipeline;
   readonly chatPipeline: AiChatPipeline;
   readonly aiQueue: AiRunQueue;
+  readonly morningScheduler: MorningAutoScheduler;
   readonly server: HubHttpServer;
   start(): Promise<{ host: typeof HUB_HOST; port: number; url: string }>;
   stop(): Promise<void>;
@@ -114,6 +120,12 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
   });
   aiQueueRef = aiQueue;
 
+  const morningScheduler = new MorningAutoScheduler({
+    db,
+    aiQueue,
+    ...options?.morningSchedulerOptions,
+  });
+
   const parsedEnvPort = Number(process.env.LIFTLOG_HUB_PORT);
   const port =
     options?.port ??
@@ -144,15 +156,18 @@ export function createHubDaemon(options?: CreateHubDaemonOptions): HubDaemon {
     aiPipeline,
     chatPipeline,
     aiQueue,
+    morningScheduler,
     server,
     async start() {
       const addr = await server.listen();
       if (autoConnectRelay) {
         relayBridge.start();
       }
+      morningScheduler.start();
       return addr;
     },
     async stop() {
+      morningScheduler.stop();
       const serverClosePromise = server.close();
       relayBridge.stop();
       await aiQueue.stopAndWait();
@@ -175,12 +190,18 @@ export {
   DEFAULT_AI_PROVIDER,
   DEFAULT_DEBOUNCE_MS,
   DEFAULT_HUB_DEVICE_ID,
+  DEFAULT_MORNING_AUTO_ENABLED,
+  DEFAULT_MORNING_SCOPE,
+  DEFAULT_MORNING_TIME_HHMM,
   HubDatabase,
+  MORNING_AUTO_SCOPES,
+  MorningAutoScopeSchema,
   SAFE_MODEL_NAME_REGEX,
   assertMetaKeyNotSecret,
   resolveHubDataDir,
   validateCustomCommand,
   validateModelName,
+  validateMorningTimeHHMM,
   type AiProvider,
   type AiRunRecord,
   type AiRunStatus,
@@ -189,6 +210,7 @@ export {
   type HubOverviewSnapshot,
   type HubV3StateSnapshot,
   type LocalSyncEventRecord,
+  type MorningAutoScope,
 } from './db';
 export {
   DEFAULT_FETCH_TIMEOUT_MS,
@@ -230,12 +252,21 @@ export {
   type TempJsonSchemaFile,
 } from './ai/output-json-schema';
 export {
+  CHAT_COMPACTION_OUTPUT_JSON_SCHEMA,
+  CHAT_COMPACTION_OUTPUT_JSON_SCHEMA_STRING,
+  ChatCompactionAiOutputSchema,
+  ChatMemoryUpdateSchema,
   HUB_CHAT_AI_OUTPUT_JSON_SCHEMA,
   HUB_CHAT_AI_OUTPUT_JSON_SCHEMA_STRING,
+  HUB_CHAT_MAX_MEMORY_UPDATES,
   HUB_CHAT_MAX_PROPOSALS,
   HUB_CHAT_MAX_REPLY_LENGTH,
+  HUB_CHAT_MAX_SUMMARY_LENGTH,
   HubChatAiOutputSchema,
+  writeChatCompactionOutputJsonSchemaFile,
   writeHubChatAiOutputJsonSchemaFile,
+  type ChatCompactionAiOutput,
+  type ChatMemoryUpdate,
   type HubChatAiOutput,
 } from './ai/chat-output-json-schema';
 export {
@@ -243,15 +274,41 @@ export {
   buildChatContextBundle,
   buildChatPrompt,
   buildChatRetryPrompt,
+  buildRecentDietHistoryContext,
   buildTodayPlansPrompt,
   extractChatJsonFromCliOutput,
+  type ActiveChatActivitySnapshot,
   type AiChatPipelineOptions,
   type AiChatRunResult,
   type ChatContextBundle,
   type ChatTurnOptions,
   type GenerateTodayPlansResult,
+  type RecentDietDaySummary,
+  type RecentDietHistoryContext,
   type TodayPlanScope,
 } from './ai/chat-pipeline';
+export {
+  COMPACTION_CHAR_THRESHOLD,
+  COMPACTION_MESSAGE_THRESHOLD,
+  COMPACTION_PRESERVE_RECENT_COUNT,
+  applyMemoryUpdatesToDb,
+  buildDeterministicFallbackSummary,
+  evaluateCompactionNeed,
+  getUncompressedMessages,
+  runChatCompaction,
+  type ApplyMemoryUpdatesResult,
+  type ChatCompactionResult,
+  type CompactionNeedAssessment,
+  type RunChatCompactionOptions,
+} from './ai/compaction';
+export {
+  DEFAULT_MORNING_MAX_RETRIES_PER_DAY,
+  DEFAULT_MORNING_SCHEDULER_INTERVAL_MS,
+  MorningAutoScheduler,
+  type MorningAutoSchedulerOptions,
+  type MorningSchedulerQueueLike,
+  type MorningTickResult,
+} from './ai/morning-scheduler';
 export {
   DEFAULT_AI_TIMEOUT_MS,
   DEFAULT_KILL_GRACE_MS,

@@ -36,7 +36,6 @@ import {
   type CompletedDynamicWorkoutResult,
   type DynamicWorkoutDraft,
 } from './features/workout';
-import { useGitHubAutoSync } from './hooks/useGitHubAutoSync';
 import { useIsDesktop } from './hooks/useIsDesktop';
 import { useOtaAutoUpdate } from './hooks/useOtaAutoUpdate';
 import { useRelayAutoSync } from './hooks/useRelayAutoSync';
@@ -46,6 +45,7 @@ import {
   type HubAiProvider,
 } from './services/hub-local-client';
 import { useRelaySyncUiStore } from './services/relay-sync-manager';
+import { cleanupLegacyGitHubSyncStorage } from './services/relay-sync-storage';
 import { useWorkoutStore } from './store/workout-store';
 
 type MobileTab = 'today' | 'diet' | 'coach' | 'dashboard';
@@ -134,8 +134,11 @@ export default function App() {
   useRelayAutoSync({
     onPairingLinkDetected: handleOpenSettings,
   });
-  useGitHubAutoSync();
   useOtaAutoUpdate();
+
+  useEffect(() => {
+    cleanupLegacyGitHubSyncStorage();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

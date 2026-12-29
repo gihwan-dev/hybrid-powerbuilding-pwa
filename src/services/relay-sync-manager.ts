@@ -3,6 +3,8 @@ import {
   AiCoachReportSchema,
   AiPlanSchema,
   ChatMessageSchema,
+  ChatSessionSummarySchema,
+  CoachMemoryItemSchema,
   DailyMealTimelineSchema,
   DailyWorkoutPlanSchema,
   DietProfileSchema,
@@ -15,6 +17,7 @@ import {
   findPrototypePollutionPaths,
   type A2UISurfaceId,
   type ChatMessage,
+  type CoachMemoryItem,
   type ClientWritableEntityType,
   type DynamicRecord,
   type StoredSyncEvent,
@@ -42,7 +45,6 @@ import {
   type PersistedAppState,
 } from '../store/schemas';
 import { useWorkoutStore, type WorkoutStore } from '../store/workout-store';
-import { getOrCreateDeviceId } from './github-sync-storage';
 import {
   RELAY_RECONNECT_DELAYS_MS,
   RelaySyncError,
@@ -57,6 +59,7 @@ import {
   clearRelaySyncConfig,
   clearRelaySyncMeta,
   disableRelaySyncForReauth,
+  getOrCreateDeviceId,
   inferDefaultDeviceName,
   isRelaySyncConfigured,
   loadPendingRelayEvents,
@@ -391,6 +394,22 @@ export function extractClientEntitiesFromState(
     );
   }
 
+  for (const memory of state.coachMemories) {
+    register(
+      'coach_memory',
+      memory.memoryId,
+      memory as unknown as Record<string, unknown>,
+    );
+  }
+
+  if (state.chatSessionSummary) {
+    register(
+      'chat_session_summary',
+      'current',
+      state.chatSessionSummary as unknown as Record<string, unknown>,
+    );
+  }
+
   for (const [dateISO, plan] of Object.entries(state.dailyWorkoutPlans)) {
     register(
       'daily_workout_plan',
@@ -491,6 +510,12 @@ function getLocalUpdatedAtForEntity(
     intrinsic = state.chatMessages.find(
       (m) => m.messageId === entityKey,
     )?.createdAt;
+  } else if (entityType === 'coach_memory') {
+    intrinsic = state.coachMemories.find(
+      (m) => m.memoryId === entityKey,
+    )?.updatedAt;
+  } else if (entityType === 'chat_session_summary') {
+    intrinsic = state.chatSessionSummary?.updatedAt;
   } else if (entityType === 'daily_workout_plan') {
     intrinsic = state.dailyWorkoutPlans[entityKey]?.generatedAt;
   } else if (entityType === 'daily_meal_timeline') {
@@ -1045,6 +1070,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
         let dismissedCycleProposalIds = prev.dismissedCycleProposalIds;
         let isDemoMode = prev.isDemoMode;
         let chatMessages = prev.chatMessages;
+        let coachMemories = prev.coachMemories;
+        let chatSessionSummary = prev.chatSessionSummary;
         let dailyWorkoutPlans = prev.dailyWorkoutPlans;
         let dailyMealTimelines = prev.dailyMealTimelines;
         let dietProfile = prev.dietProfile;
@@ -1120,6 +1147,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
               bodyCheckInLogs,
               coachRequests,
               chatMessages,
+              coachMemories,
+              chatSessionSummary,
               dailyWorkoutPlans,
               dailyMealTimelines,
               dietProfile,
@@ -1332,6 +1361,68 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
             continue;
           }
 
+          if (event.entityType === 'coach_memory') {
+            if (event.deleted || event.payload === null) {
+              coachMemories = coachMemories.filter(
+                (item) => item.memoryId !== event.entityKey,
+              );
+            } else {
+              if (
+                findPrototypePollutionPaths(event.payload, 'coach_memory')
+                  .length > 0
+              ) {
+                continue;
+              }
+              const parsed = CoachMemoryItemSchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              const incomingMem: CoachMemoryItem = clonePlainObject(parsed.data);
+              if (incomingMem.archived) {
+                coachMemories = coachMemories.filter(
+                  (item) => item.memoryId !== incomingMem.memoryId,
+                );
+              } else {
+                const exists = coachMemories.some(
+                  (item) => item.memoryId === incomingMem.memoryId,
+                );
+                coachMemories = exists
+                  ? coachMemories.map((item) =>
+                      item.memoryId === incomingMem.memoryId
+                        ? incomingMem
+                        : item,
+                    )
+                  : [incomingMem, ...coachMemories];
+              }
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
+          if (event.entityType === 'chat_session_summary') {
+            if (event.deleted || event.payload === null) {
+              chatSessionSummary = null;
+            } else {
+              if (
+                findPrototypePollutionPaths(
+                  event.payload,
+                  'chat_session_summary',
+                ).length > 0
+              ) {
+                continue;
+              }
+              const parsed = ChatSessionSummarySchema.safeParse(event.payload);
+              if (!parsed.success) continue;
+              chatSessionSummary = clonePlainObject(parsed.data);
+            }
+            nextEntityUpdatedAt[composite] = event.clientUpdatedAt;
+            winningRemoteUpdatedAtByKey.set(composite, event.clientUpdatedAt);
+            appliedCompositeKeys.add(composite);
+            mutated = true;
+            continue;
+          }
+
           if (event.entityType === 'daily_workout_plan') {
             if (event.deleted || event.payload === null) {
               const copy = { ...dailyWorkoutPlans };
@@ -1536,6 +1627,8 @@ export function createRelaySyncManager(options: RelaySyncManagerOptions = {}) {
           dismissedCycleProposalIds,
           isDemoMode,
           chatMessages,
+          coachMemories,
+          chatSessionSummary,
           dailyWorkoutPlans,
           dailyMealTimelines,
           dietProfile,

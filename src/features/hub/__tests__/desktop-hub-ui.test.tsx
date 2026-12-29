@@ -469,6 +469,9 @@ describe('Desktop responsive sidebar and Hub Management Console UI', () => {
         provider: 'gemini',
         model: 'gemini-2.5-pro',
         autoAiEnabled: true,
+        morningAutoEnabled: true,
+        morningTimeHHMM: '06:30',
+        morningScope: 'both',
       });
     });
 

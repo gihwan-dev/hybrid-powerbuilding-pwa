@@ -25,6 +25,7 @@ export interface OverlayScrollAreaProps {
   viewportClassName?: string;
   contentClassName?: string;
   viewportRef?: Ref<HTMLDivElement>;
+  contentRef?: Ref<HTMLDivElement>;
   onScroll?: UIEventHandler<HTMLDivElement>;
   ariaLabel?: string;
   role?: AriaRole;
@@ -48,6 +49,7 @@ export function OverlayScrollArea({
   viewportClassName = '',
   contentClassName = '',
   viewportRef,
+  contentRef,
   onScroll,
   ariaLabel,
   role,
@@ -121,6 +123,7 @@ export function OverlayScrollArea({
         } ${viewportClassName}`.trim()}
       >
         <ScrollArea.Content
+          ref={contentRef}
           style={
             orientation === 'vertical'
               ? { minWidth: 0, width: '100%' }

@@ -17,6 +17,8 @@ export const CLIENT_WRITABLE_ENTITY_TYPES = [
   'a2ui_surface',
   'dynamic_form_schema',
   'dynamic_record',
+  'coach_memory',
+  'chat_session_summary',
 ] as const;
 
 export const HUB_ONLY_ENTITY_TYPES = [
