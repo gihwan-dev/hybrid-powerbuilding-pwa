@@ -35,6 +35,12 @@ import {
 
 const COMPONENT_SET = new Set<string>(A2UI_COMPONENT_TYPES);
 const ACTION_SET = new Set<string>(A2UI_ACTION_TYPES);
+const SAFE_HEX_COLOR_REGEX =
+  /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+function resolveSafeHexColor(raw: string, fallback = '#0064FF'): string {
+  return SAFE_HEX_COLOR_REGEX.test(raw) ? raw : fallback;
+}
 
 export interface A2UIIntentEvent {
   action: A2UIActionType;
@@ -289,6 +295,22 @@ export function A2UISurfaceRenderer({
     });
   };
 
+  const clearFieldValue = (fieldKey: string) => {
+    setDraftValues((prev) => {
+      if (!(fieldKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[fieldKey];
+      return next;
+    });
+    setFieldErrors((prev) => {
+      if (!prev[fieldKey] && !prev._form) return prev;
+      const next = { ...prev };
+      delete next[fieldKey];
+      delete next._form;
+      return next;
+    });
+  };
+
   const handleSubmitForm = (node: A2UINode) => {
     if (!formSchema) {
       setFieldErrors({ _form: '연결된 입력 폼 정의를 찾을 수 없어요' });
@@ -344,11 +366,17 @@ export function A2UISurfaceRenderer({
     const nodeType = rawType as A2UIComponentType;
     const props = node.props;
     const renderChildren = () =>
-      (node.children ?? []).map((child) => (
-        <div key={child.id} className="min-w-0">
-          {renderNode(child, depth + 1)}
-        </div>
-      ));
+      (node.children ?? []).flatMap((child) => {
+        const rendered = renderNode(child, depth + 1);
+        if (rendered === null || rendered === undefined) {
+          return [];
+        }
+        return [
+          <div key={child.id} className="min-w-0">
+            {rendered}
+          </div>,
+        ];
+      });
 
     switch (nodeType) {
       case 'SectionCard': {
@@ -522,7 +550,10 @@ export function A2UISurfaceRenderer({
           getStringProp(props, 'variant', 'line') === 'bar' ? 'bar' : 'line';
         const unit = getStringProp(props, 'unit');
         const ariaLabel = getStringProp(props, 'ariaLabel', '추이 차트');
-        const color = getStringProp(props, 'color', '#0064FF');
+        const color = resolveSafeHexColor(
+          getStringProp(props, 'color', '#0064FF'),
+          '#0064FF',
+        );
         return (
           <SparklineChart
             data={data}
@@ -555,15 +586,14 @@ export function A2UISurfaceRenderer({
         const unit = getStringProp(props, 'unit', field?.unit ?? '');
         const min = getNumberProp(props, 'min', field?.min ?? 0) ?? 0;
         const max = getNumberProp(props, 'max', field?.max ?? 9999) ?? 9999;
-        const step = getNumberProp(props, 'step', field?.step ?? 1) ?? 1;
+        const rawStep = getNumberProp(props, 'step', field?.step ?? 1) ?? 1;
+        const step = rawStep > 0 ? rawStep : 1;
         const allowDecimal = !Number.isInteger(step);
         const currentVal = draftValues[fieldKey];
         const numericValue =
           typeof currentVal === 'number' && Number.isFinite(currentVal)
             ? currentVal
-            : typeof field?.defaultValue === 'number'
-              ? field.defaultValue
-              : min;
+            : null;
 
         return (
           <NumberStepper
@@ -578,6 +608,7 @@ export function A2UISurfaceRenderer({
             placeholder={field?.placeholder}
             error={fieldErrors[fieldKey]}
             onChange={(nextVal) => setFieldValue(fieldKey, nextVal)}
+            onClear={() => clearFieldValue(fieldKey)}
           />
         );
       }
@@ -801,9 +832,13 @@ export function A2UISurfaceRenderer({
         ) : null}
 
         <div className="space-y-3">
-          {surface.nodes.map((node) => (
-            <div key={node.id}>{renderNode(node, 1)}</div>
-          ))}
+          {surface.nodes.flatMap((node) => {
+            const rendered = renderNode(node, 1);
+            if (rendered === null || rendered === undefined) {
+              return [];
+            }
+            return [<div key={node.id}>{rendered}</div>];
+          })}
         </div>
       </motion.section>
     </AnimatePresence>

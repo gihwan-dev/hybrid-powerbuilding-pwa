@@ -8,6 +8,7 @@ import type {
   DynamicRecord,
 } from '@liftlog/sync-protocol';
 import { describe, expect, it } from 'vitest';
+import { PersistedAppStateSchema } from '../schemas';
 import { createWorkoutStore, STORAGE_KEY } from '../workout-store';
 
 const NOW_ISO = '2026-12-28T09:00:00.000Z';
@@ -271,5 +272,83 @@ describe('v3 store migration and actions', () => {
     });
     const secretRes = freshStore.getState().importBackupJson(secretBackup);
     expect(secretRes.ok).toBe(false);
+  });
+
+  it('deep-clones A2UI surfaces on upsert/revert, validates record keys and internal IDs, and rejects top-level secrets in backups (M-3)', () => {
+    const storage = createMemoryStorage();
+    const store = createWorkoutStore(storage);
+
+    const inputV1 = makeSurface(1);
+    const returnedV1 = store.getState().upsertA2uiSurface(inputV1);
+    expect(returnedV1).not.toBeNull();
+
+    // Mutating caller input or returned object must not mutate stored state
+    inputV1.title = '외부 변이 1';
+    if (inputV1.nodes[0]?.props) {
+      inputV1.nodes[0].props.text = '변조됨';
+    }
+    if (returnedV1) {
+      returnedV1.title = '외부 변이 2';
+    }
+    expect(store.getState().a2uiSurfaces.today_top?.title).toBe('오늘 브리핑 v1');
+    expect(store.getState().a2uiSurfaces.today_top?.nodes[0]?.props?.text).toBe(
+      '리비전 1 안내',
+    );
+
+    store.getState().upsertA2uiSurface(makeSurface(2));
+    const reverted = store.getState().revertA2uiSurface('today_top');
+    expect(reverted?.revision).toBe(1);
+    if (reverted) {
+      reverted.title = '복원 반환 변이';
+    }
+    expect(store.getState().a2uiSurfaces.today_top?.title).toBe('오늘 브리핑 v1');
+
+    // Schema rejects invalid/mismatched keys in a2uiSurfaces, a2uiSurfaceHistory, dynamicFormSchemas
+    const exportedObj = JSON.parse(store.getState().exportBackupJson()) as Record<
+      string,
+      unknown
+    >;
+
+    expect(
+      PersistedAppStateSchema.safeParse({
+        ...exportedObj,
+        a2uiSurfaces: {
+          checkin_form: makeSurface(1), // mismatched surfaceId 'today_top'
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      PersistedAppStateSchema.safeParse({
+        ...exportedObj,
+        dynamicFormSchemas: {
+          invalid_key: {
+            schemaId: 'other_id',
+            version: 1,
+            title: '불일치',
+            targetSurfaceId: 'checkin_form',
+            createdBy: 'ai',
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+            fields: [{ key: 'weight', label: '체중', type: 'number' }],
+          },
+        },
+      }).success,
+    ).toBe(false);
+
+    // Top-level secret keys and prototype pollution must be rejected BEFORE schema stripping
+    for (const badField of [
+      { pat: 'top_level_pat_value' },
+      { deviceToken: 'tok_0123456789abcdef' },
+      { bootstrapSecret: 'super_secret_bootstrap' },
+    ]) {
+      const res = store
+        .getState()
+        .importBackupJson(JSON.stringify({ ...exportedObj, ...badField }));
+      expect(res.ok).toBe(false);
+    }
+
+    const pollutedRaw = `{"__proto__":{"polluted":true},${JSON.stringify(exportedObj).slice(1)}`;
+    expect(store.getState().importBackupJson(pollutedRaw).ok).toBe(false);
   });
 });

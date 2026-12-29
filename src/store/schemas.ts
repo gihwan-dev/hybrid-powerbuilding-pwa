@@ -6,7 +6,10 @@ import {
   DailyWorkoutPlanSchema,
   DietProfileSchema,
   DynamicFormSchemaDefSchema,
+  DynamicFormSchemaIdSchema,
   DynamicRecordSchema,
+  findPrototypePollutionPaths,
+  isForbiddenPrototypeKey,
 } from '@liftlog/sync-protocol';
 import { z } from 'zod';
 import {
@@ -387,6 +390,98 @@ export const LastCompletedSummarySchema = z.object({
   sbdTotalKg: z.number().min(0),
 });
 
+function createSafeKeyedRecordSchema<
+  KeySchema extends z.ZodType<string>,
+  ValSchema extends z.ZodTypeAny,
+>(
+  keySchema: KeySchema,
+  valSchema: ValSchema,
+  fieldLabel: string,
+  checkEntry: (
+    key: string,
+    value: z.infer<ValSchema>,
+    ctx: z.RefinementCtx,
+  ) => void,
+) {
+  return z
+    .custom<Record<string, unknown>>(
+      (raw) => raw !== null && typeof raw === 'object' && !Array.isArray(raw),
+      { message: `${fieldLabel} must be a plain object` },
+    )
+    .superRefine((raw, ctx) => {
+      const protoPaths = findPrototypePollutionPaths(raw, fieldLabel);
+      for (const path of protoPaths) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Forbidden prototype key at ${path}`,
+        });
+      }
+      for (const key of Object.getOwnPropertyNames(raw)) {
+        if (isForbiddenPrototypeKey(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [key],
+            message: `Forbidden prototype key "${key}"`,
+          });
+        }
+      }
+    })
+    .pipe(z.record(keySchema, valSchema))
+    .superRefine((record, ctx) => {
+      for (const [key, value] of Object.entries(record)) {
+        checkEntry(key, value, ctx);
+      }
+    });
+}
+
+const A2UISurfacesMapSchema = createSafeKeyedRecordSchema(
+  A2UISurfaceIdSchema,
+  A2UISurfaceSchema,
+  'a2uiSurfaces',
+  (key, surface, ctx) => {
+    if (surface.surfaceId !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key, 'surfaceId'],
+        message: `Surface key "${key}" must match surfaceId "${surface.surfaceId}"`,
+      });
+    }
+  },
+);
+
+const A2UISurfaceHistoryMapSchema = createSafeKeyedRecordSchema(
+  A2UISurfaceIdSchema,
+  z.array(A2UISurfaceSchema).max(5),
+  'a2uiSurfaceHistory',
+  (key, history, ctx) => {
+    for (let i = 0; i < history.length; i += 1) {
+      const surface = history[i]!;
+      if (surface.surfaceId !== key) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key, i, 'surfaceId'],
+          message: `History key "${key}" must match surfaceId "${surface.surfaceId}"`,
+        });
+      }
+    }
+  },
+);
+
+const DynamicFormSchemasMapSchema = createSafeKeyedRecordSchema(
+  DynamicFormSchemaIdSchema,
+  DynamicFormSchemaDefSchema,
+  'dynamicFormSchemas',
+  (key, schema, ctx) => {
+    if (schema.schemaId !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key, 'schemaId'],
+        message: `Schema key "${key}" must match schemaId "${schema.schemaId}"`,
+      });
+    }
+  },
+);
+
 export const PersistedAppStateSchema = z.object({
   schemaVersion: z.literal(1),
   isDemoMode: z.boolean(),
@@ -427,14 +522,10 @@ export const PersistedAppStateSchema = z.object({
     .record(IsoDateSchema, DailyMealTimelineSchema)
     .default({}),
   dietProfile: DietProfileSchema.nullable().default(null),
-  a2uiSurfaces: z.record(z.string(), A2UISurfaceSchema).default({}),
-  a2uiSurfaceHistory: z
-    .record(z.string(), z.array(A2UISurfaceSchema).max(5))
-    .default({}),
+  a2uiSurfaces: A2UISurfacesMapSchema.default({}),
+  a2uiSurfaceHistory: A2UISurfaceHistoryMapSchema.default({}),
   hiddenA2uiSurfaceIds: z.array(A2UISurfaceIdSchema).default([]),
-  dynamicFormSchemas: z
-    .record(z.string(), DynamicFormSchemaDefSchema)
-    .default({}),
+  dynamicFormSchemas: DynamicFormSchemasMapSchema.default({}),
   dynamicRecords: z.array(DynamicRecordSchema).default([]),
 });
 

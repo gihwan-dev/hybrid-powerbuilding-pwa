@@ -11,7 +11,7 @@ export interface NrsSeverityMeta {
 }
 
 export function getNrsSeverityMeta(score: number): NrsSeverityMeta {
-  if (score <= 0) {
+  if (!Number.isFinite(score) || score <= 0) {
     return {
       label: '통증 없음',
       badgeClass: 'bg-[#E8F8F0] text-[#03B26C]',

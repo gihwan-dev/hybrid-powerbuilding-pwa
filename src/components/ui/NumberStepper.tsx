@@ -1,11 +1,11 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { clamp } from '../../domain/math';
 import { triggerHapticLight } from './haptics';
 import { NumericPadSheet } from './NumericPadSheet';
 
 export interface NumberStepperProps {
   label: string;
-  value: number;
+  value: number | null;
   step?: number;
   min?: number;
   max?: number;
@@ -20,6 +20,7 @@ export interface NumberStepperProps {
   placeholder?: string;
   error?: string;
   onChange: (nextValue: number) => void;
+  onClear?: () => void;
   onStepFeedback?: () => void;
 }
 
@@ -40,48 +41,97 @@ export function NumberStepper({
   placeholder,
   error,
   onChange,
+  onClear,
   onStepFeedback,
 }: NumberStepperProps) {
+  const safeMin = Number.isFinite(min) ? min : 0;
+  const safeMax = Number.isFinite(max) && max >= safeMin ? max : safeMin;
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 1;
+  const hasFiniteValue = typeof value === 'number' && Number.isFinite(value);
+  const safeNumericValue = hasFiniteValue ? value : safeMin;
+
   const [isPadOpen, setIsPadOpen] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const [draftText, setDraftText] = useState<string>(() =>
+    hasFiniteValue ? String(value) : '',
+  );
   const inputId = useId();
   const errorId = useId();
+
+  useEffect(() => {
+    if (!isFocused) {
+      setDraftText(hasFiniteValue ? String(value) : '');
+    }
+  }, [hasFiniteValue, value, isFocused]);
 
   const resolvedUnit = unitLabel ?? unit ?? '';
   const effectivePadUnit = padUnitLabel ?? resolvedUnit;
 
+  const roundValue = (raw: number): number =>
+    allowDecimal ? Number(raw.toFixed(2)) : Math.round(raw);
+
   const commitStep = (direction: -1 | 1) => {
-    const rawNext = value + direction * step;
-    const clamped = clamp(rawNext, min, max);
-    const rounded = allowDecimal
-      ? Number(clamped.toFixed(2))
-      : Math.round(clamped);
-    if (rounded !== value) {
+    const rawNext = hasFiniteValue
+      ? safeNumericValue + direction * safeStep
+      : safeMin;
+    const clamped = clamp(rawNext, safeMin, safeMax);
+    const rounded = roundValue(clamped);
+    if (!hasFiniteValue || rounded !== safeNumericValue) {
       onChange(rounded);
+      setDraftText(String(rounded));
       triggerHapticLight();
       onStepFeedback?.();
     }
   };
 
   const handleDirectInputChange = (rawText: string) => {
+    setDraftText(rawText);
     const trimmed = rawText.trim();
-    if (trimmed === '' || trimmed === '-') {
+    if (trimmed === '') {
+      onClear?.();
+      return;
+    }
+    if (trimmed === '-' || trimmed === '.' || trimmed === '-.' || trimmed.endsWith('.')) {
       return;
     }
     const parsed = Number(trimmed);
     if (!Number.isFinite(parsed)) {
       return;
     }
-    const clamped = clamp(parsed, min, max);
-    const rounded = allowDecimal
-      ? Number(clamped.toFixed(2))
-      : Math.round(clamped);
-    onChange(rounded);
+    if (parsed >= safeMin && parsed <= safeMax) {
+      const rounded = roundValue(parsed);
+      onChange(rounded);
+    }
   };
 
-  const showZeroOverride = value === 0 && Boolean(zeroOverrideLabel);
+  const commitDraftText = () => {
+    const trimmed = draftText.trim();
+    if (trimmed === '') {
+      if (onClear) {
+        onClear();
+        setDraftText('');
+      } else {
+        setDraftText(hasFiniteValue ? String(value) : '');
+      }
+      return;
+    }
+
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setDraftText(hasFiniteValue ? String(value) : '');
+      return;
+    }
+
+    const clamped = clamp(parsed, safeMin, safeMax);
+    const rounded = roundValue(clamped);
+    onChange(rounded);
+    setDraftText(String(rounded));
+  };
+
+  const showZeroOverride = safeNumericValue === 0 && Boolean(zeroOverrideLabel);
   const accessibleValueText = showZeroOverride
     ? zeroOverrideLabel
-    : `${prefix}${value}${resolvedUnit}`;
+    : `${prefix}${safeNumericValue}${resolvedUnit}`;
 
   return (
     <div className="space-y-1.5">
@@ -104,11 +154,11 @@ export function NumberStepper({
         <button
           type="button"
           onClick={() => commitStep(-1)}
-          disabled={value <= min}
-          aria-label={`${label} ${step}${effectivePadUnit} 감소`}
+          disabled={!hasFiniteValue || safeNumericValue <= safeMin}
+          aria-label={`${label} ${safeStep}${effectivePadUnit} 감소`}
           className="min-h-[56px] min-w-[64px] shrink-0 cursor-pointer rounded-[16px] bg-[#F2F4F6] px-3 text-[16px] font-bold text-[#191F28] tabular-nums transition-transform duration-150 hover:bg-[#E5E8EB] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
         >
-          -{step}
+          -{safeStep}
         </button>
 
         {directInput ? (
@@ -120,17 +170,27 @@ export function NumberStepper({
             ) : null}
             <input
               id={inputId}
-              type="number"
+              type="text"
               inputMode={allowDecimal ? 'decimal' : 'numeric'}
-              min={min}
-              max={max}
-              step={step}
-              value={Number.isFinite(value) ? value : ''}
+              value={draftText}
               placeholder={placeholder}
               aria-invalid={error ? 'true' : undefined}
               aria-describedby={error ? errorId : undefined}
+              onFocus={() => {
+                setIsFocused(true);
+                setDraftText(hasFiniteValue ? String(value) : '');
+              }}
+              onBlur={() => {
+                setIsFocused(false);
+                commitDraftText();
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  commitDraftText();
+                }
+              }}
               onChange={(event) => handleDirectInputChange(event.target.value)}
-              className="w-full min-w-0 bg-transparent text-center text-[26px] font-bold leading-none tracking-tight text-[#191F28] tabular-nums focus:outline-none"
+              className="w-full min-w-0 bg-transparent text-center text-[26px] font-bold leading-none tracking-tight text-[#191F28] tabular-nums placeholder:text-[18px] placeholder:font-semibold placeholder:text-[#8B95A1] focus:outline-none"
             />
             {resolvedUnit ? (
               <span className="shrink-0 text-[14px] font-semibold leading-none text-[#6B7684]">
@@ -153,7 +213,7 @@ export function NumberStepper({
               <span className="inline-flex items-baseline gap-1">
                 <span className="text-[26px] font-bold leading-none tracking-tight text-[#191F28]">
                   {prefix}
-                  {value}
+                  {safeNumericValue}
                 </span>
                 {resolvedUnit ? (
                   <span className="text-[14px] font-semibold leading-none text-[#6B7684]">
@@ -168,11 +228,11 @@ export function NumberStepper({
         <button
           type="button"
           onClick={() => commitStep(1)}
-          disabled={value >= max}
-          aria-label={`${label} ${step}${effectivePadUnit} 증가`}
+          disabled={hasFiniteValue && safeNumericValue >= safeMax}
+          aria-label={`${label} ${safeStep}${effectivePadUnit} 증가`}
           className="min-h-[56px] min-w-[64px] shrink-0 cursor-pointer rounded-[16px] bg-[#F2F4F6] px-3 text-[16px] font-bold text-[#191F28] tabular-nums transition-transform duration-150 hover:bg-[#E5E8EB] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0064FF]"
         >
-          +{step}
+          +{safeStep}
         </button>
       </div>
 
@@ -187,9 +247,9 @@ export function NumberStepper({
           open={isPadOpen}
           onClose={() => setIsPadOpen(false)}
           title={padTitle ?? `${label} 입력`}
-          value={value}
-          min={min}
-          max={max}
+          value={safeNumericValue}
+          min={safeMin}
+          max={safeMax}
           allowDecimal={allowDecimal}
           unitLabel={effectivePadUnit}
           onConfirm={(nextVal) => {

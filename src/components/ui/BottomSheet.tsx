@@ -100,14 +100,7 @@ export function BottomSheet({
       }}
     >
       <Drawer.Portal>
-        <Drawer.Overlay
-          className="fixed inset-0 z-50 bg-[#191F28]/45 backdrop-blur-[1px]"
-          onClick={() => {
-            if (dismissible) {
-              onClose();
-            }
-          }}
-        />
+        <Drawer.Overlay className="fixed inset-0 z-50 bg-[#191F28]/45 backdrop-blur-[1px]" />
         <Drawer.Content
           onEscapeKeyDown={(event) => {
             event.preventDefault();

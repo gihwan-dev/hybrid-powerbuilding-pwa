@@ -52,8 +52,11 @@ export function resolveJointPainArea(
   );
 
   for (const candidate of candidates) {
+    const normalized = candidate
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/[_-]+/g, ' ');
     for (const rule of REGION_TO_JOINT_AREA) {
-      if (rule.patterns.some((pattern) => pattern.test(candidate))) {
+      if (rule.patterns.some((pattern) => pattern.test(normalized))) {
         return rule.area;
       }
     }
@@ -367,10 +370,11 @@ export function toStandardJointPainEntries(
     if (!item.area) continue;
     const existing = byArea.get(item.area);
     if (!existing || item.score > existing.score) {
+      const safeNote = (item.note ?? item.label).trim().slice(0, 200);
       byArea.set(item.area, {
         area: item.area,
         score: item.score,
-        note: item.note ?? item.label,
+        ...(safeNote ? { note: safeNote } : {}),
       });
     }
   }

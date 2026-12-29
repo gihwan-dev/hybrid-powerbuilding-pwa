@@ -422,4 +422,52 @@ describe('DailyWorkoutPlanSchema, DailyMealTimelineSchema, DietProfileSchema, Ch
     });
     expect(chat.proposals).toHaveLength(3);
   });
+
+  it('rejects embedded secrets inside DailyWorkoutPlanSchema, DailyMealTimelineSchema, and DietProfileSchema', () => {
+    const fakeSecret = 'github_pat_11ABCDEF0123456789_secretValue999';
+
+    expect(
+      DailyWorkoutPlanSchema.safeParse({
+        dateISO: '2026-12-28',
+        revision: 1,
+        title: '상체 루틴',
+        focusSummary: '집중',
+        estimatedMinutes: 50,
+        safetyBadges: [],
+        generatedBy: 'ai',
+        generatedAt: NOW_ISO,
+        reason: `누출 테스트 ${fakeSecret}`,
+        exercises: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      DailyMealTimelineSchema.safeParse({
+        dateISO: '2026-12-28',
+        revision: 1,
+        targetCalories: 2400,
+        targetCarbsG: 280,
+        targetProteinG: 170,
+        targetFatG: 65,
+        slots: [],
+        updatedAt: NOW_ISO,
+        reason: `토큰 ${fakeSecret}`,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      DietProfileSchema.safeParse({
+        goalSummary: '유지',
+        dailyCalories: 2400,
+        carbsG: 280,
+        proteinG: 170,
+        fatG: 65,
+        preferredFoods: [],
+        avoidedFoods: [],
+        mealTimes: [],
+        notes: `비밀키 ${fakeSecret}`,
+        updatedAt: NOW_ISO,
+      }).success,
+    ).toBe(false);
+  });
 });

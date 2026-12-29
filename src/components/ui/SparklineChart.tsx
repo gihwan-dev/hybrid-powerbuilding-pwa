@@ -89,7 +89,7 @@ export function SparklineChart({
 
   if (variant === 'bar') {
     const slotW = usableW / Math.max(points.length, 1);
-    const barW = Math.max(6, Math.min(24, slotW * 0.62));
+    const barW = Math.min(slotW * 0.85, Math.max(2, Math.min(24, slotW * 0.62)));
 
     return (
       <div className="space-y-1.5">

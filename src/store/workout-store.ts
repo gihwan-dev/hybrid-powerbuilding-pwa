@@ -7,6 +7,7 @@ import {
   DietProfileSchema,
   DynamicFormSchemaDefSchema,
   DynamicRecordSchema,
+  findPrototypePollutionPaths,
   findSecretIssuesInPayload,
   type A2UISurface,
   type A2UISurfaceId,
@@ -139,6 +140,17 @@ const DEFAULT_SETTINGS: AppSettings = {
   vibrationEnabled: true,
   preferAlternatives: {},
 };
+
+function cloneDeep<T>(value: T): T {
+  if (typeof structuredClone === 'function') {
+    return structuredClone(value);
+  }
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+const LEGACY_IGNORED_BACKUP_SECRET_PATHS = new Set<string>([
+  'backup.settings.geminiApiKey',
+]);
 
 export function getLocalTodayIso(now: Date = new Date()): string {
   const year = now.getFullYear();
@@ -2932,28 +2944,28 @@ export function createWorkoutStore(customStorage?: Storage | null) {
         if (findSecretIssuesInPayload(parsed.data, 'a2ui_surface').length > 0) {
           return null;
         }
-        const nextSurface = parsed.data;
+        const storedSurface = cloneDeep(parsed.data);
         commitPersisted((state) => {
-          const prevSurface = state.a2uiSurfaces[nextSurface.surfaceId];
+          const prevSurface = state.a2uiSurfaces[storedSurface.surfaceId];
           const prevHistory =
-            state.a2uiSurfaceHistory[nextSurface.surfaceId] ?? [];
+            state.a2uiSurfaceHistory[storedSurface.surfaceId] ?? [];
           const nextHistory = prevSurface
-            ? [prevSurface, ...prevHistory].slice(0, 5)
+            ? [cloneDeep(prevSurface), ...prevHistory].slice(0, 5)
             : prevHistory;
 
           return {
             a2uiSurfaces: {
               ...state.a2uiSurfaces,
-              [nextSurface.surfaceId]: nextSurface,
+              [storedSurface.surfaceId]: storedSurface,
             },
             a2uiSurfaceHistory: {
               ...state.a2uiSurfaceHistory,
-              [nextSurface.surfaceId]: nextHistory,
+              [storedSurface.surfaceId]: nextHistory,
             },
             syncMeta: markProfileDirty(state.syncMeta),
           };
         });
-        return nextSurface;
+        return cloneDeep(storedSurface);
       },
 
       revertA2uiSurface: (surfaceId) => {
@@ -2964,11 +2976,12 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           const history = state.a2uiSurfaceHistory[parsedId.data] ?? [];
           const [previous, ...remaining] = history;
           if (!previous) return null;
-          restored = previous;
+          const clonedPrevious = cloneDeep(previous);
+          restored = clonedPrevious;
           return {
             a2uiSurfaces: {
               ...state.a2uiSurfaces,
-              [parsedId.data]: previous,
+              [parsedId.data]: clonedPrevious,
             },
             a2uiSurfaceHistory: {
               ...state.a2uiSurfaceHistory,
@@ -2977,7 +2990,7 @@ export function createWorkoutStore(customStorage?: Storage | null) {
             syncMeta: markProfileDirty(state.syncMeta),
           };
         });
-        return restored;
+        return restored ? cloneDeep(restored) : null;
       },
 
       toggleHideA2uiSurface: (surfaceId, hidden) => {
@@ -3164,6 +3177,24 @@ export function createWorkoutStore(customStorage?: Storage | null) {
           return {
             ok: false,
             error: '올바른 JSON 백업 파일 형식이 아니에요',
+          };
+        }
+
+        if (findPrototypePollutionPaths(parsed, 'backup').length > 0) {
+          return {
+            ok: false,
+            error: '허용되지 않는 키가 포함된 백업은 가져올 수 없어요',
+          };
+        }
+
+        const rawSecretIssues = findSecretIssuesInPayload(
+          parsed,
+          'backup',
+        ).filter((issue) => !LEGACY_IGNORED_BACKUP_SECRET_PATHS.has(issue.path));
+        if (rawSecretIssues.length > 0) {
+          return {
+            ok: false,
+            error: '민감한 키 또는 토큰이 포함된 백업은 가져올 수 없어요',
           };
         }
 

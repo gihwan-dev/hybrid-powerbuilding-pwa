@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import {
   A2UI_COMPONENT_TYPES,
+  JointPainEntrySchema,
   type A2UISurface,
   type DynamicFormSchemaDef,
   type DynamicRecord,
@@ -10,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   A2UISurfaceRenderer,
   extractDynamicJointPainRecords,
+  resolveJointPainArea,
   toStandardJointPainEntries,
   validateDynamicFormValues,
 } from '../index';
@@ -383,5 +385,158 @@ describe('A2UISurfaceRenderer & dynamic form engine', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '숨기기' }));
     expect(onHide).toHaveBeenCalledWith('today_top');
+
+    // Unknown component does not leave an empty wrapper div
+    const nodesContainer = screen.getByText('안전한 노드만 정상 렌더링됩니다').parentElement?.parentElement;
+    expect(nodesContainer?.children).toHaveLength(1);
+  });
+
+  it('normalizes camelCase/snake_case joint regions and truncates 300-char notes to pass JointPainEntrySchema (H-1)', () => {
+    expect(resolveJointPainArea('right_shoulder')).toBe('shoulder');
+    expect(resolveJointPainArea('left_knee')).toBe('knee');
+    expect(resolveJointPainArea(undefined, 'shoulderPainNrs')).toBe('shoulder');
+    expect(resolveJointPainArea('shoulder_pain')).toBe('shoulder');
+
+    const schema: DynamicFormSchemaDef = {
+      schemaId: 'joint_check_regions',
+      version: 1,
+      title: '관절 통증 세부 체크',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      fields: [
+        {
+          key: 'shoulderPainNrs',
+          label: '우측 어깨 통증',
+          type: 'nrs_0_10',
+          safetyTag: 'joint_pain',
+          bodyRegion: 'right_shoulder',
+        },
+        {
+          key: 'leftKneePain',
+          label: '좌측 무릎 통증',
+          type: 'nrs_0_10',
+          safetyTag: 'joint_pain',
+          bodyRegion: 'left_knee',
+        },
+      ],
+    };
+
+    const longNote = '어깨 전면 불편감이 벤치프레스 하강 구간에서 발생함 '.repeat(15);
+    expect(longNote.length).toBeGreaterThan(300);
+
+    const record: DynamicRecord = {
+      schemaId: schema.schemaId,
+      schemaVersion: 1,
+      dateISO: '2026-12-28',
+      recordedAt: NOW_ISO,
+      values: {
+        shoulderPainNrs: 6,
+        leftKneePain: 4,
+      },
+      note: longNote.slice(0, 300),
+    };
+
+    const extracted = extractDynamicJointPainRecords([schema], [record], {
+      dateISO: '2026-12-28',
+    });
+    expect(extracted).toHaveLength(2);
+
+    const entries = toStandardJointPainEntries(extracted);
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      const parsed = JointPainEntrySchema.safeParse(entry);
+      expect(parsed.success).toBe(true);
+      expect((entry.note ?? '').length).toBeLessThanOrEqual(200);
+    }
+  });
+
+  it('keeps required NumberStepper without defaultValue empty until entered, guards non-positive step, and sanitizes sparkline color (M-2, L-1, L-4)', () => {
+    const schema: DynamicFormSchemaDef = {
+      schemaId: 'required_num_check',
+      version: 1,
+      title: '필수 숫자 체크',
+      targetSurfaceId: 'checkin_form',
+      createdBy: 'ai',
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      fields: [
+        {
+          key: 'sleepHours',
+          label: '수면 시간',
+          type: 'number',
+          unit: '시간',
+          min: 1,
+          max: 16,
+          required: true,
+        },
+      ],
+    };
+
+    const surface: A2UISurface = {
+      surfaceId: 'checkin_form',
+      revision: 1,
+      createdBy: 'ai',
+      updatedAt: NOW_ISO,
+      schemaId: schema.schemaId,
+      nodes: [
+        {
+          id: 'card',
+          type: 'SectionCard',
+          children: [
+            {
+              id: 'num',
+              type: 'NumberStepper',
+              props: { fieldKey: 'sleepHours', step: -2 },
+            },
+            {
+              id: 'spark',
+              type: 'LineSparkline',
+              props: {
+                data: [6, 7, 8],
+                color: 'red; background:url(javascript:alert(1))',
+                ariaLabel: '수면 추이',
+              },
+            },
+            {
+              id: 'submit',
+              type: 'SubmitFormButton',
+              props: { label: '저장' },
+            },
+          ],
+        },
+      ],
+    };
+
+    const onSubmit = vi.fn();
+    render(
+      <A2UISurfaceRenderer
+        surface={surface}
+        formSchema={schema}
+        dateISO="2026-12-28"
+        onSubmitDynamicRecord={onSubmit}
+      />,
+    );
+
+    const input = screen.getByLabelText('수면 시간') as HTMLInputElement;
+    expect(input.value).toBe('');
+    // Negative step falls back to 1
+    expect(screen.getByRole('button', { name: '수면 시간 1시간 증가' })).toBeInTheDocument();
+
+    // Unsafe sparkline color falls back to #0064FF
+    const svg = screen.getByRole('img', { name: '수면 추이' });
+    expect(svg.innerHTML).toContain('#0064FF');
+    expect(svg.innerHTML).not.toContain('javascript:');
+
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('수면 시간 항목을 입력해 주세요');
+
+    fireEvent.change(input, { target: { value: '7' } });
+    fireEvent.blur(input);
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0]?.values).toEqual({ sleepHours: 7 });
   });
 });

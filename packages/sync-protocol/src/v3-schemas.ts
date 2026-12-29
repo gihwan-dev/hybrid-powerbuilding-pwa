@@ -460,19 +460,29 @@ export const DailyWorkoutExerciseSchema = z.object({
 
 export type DailyWorkoutExercise = z.infer<typeof DailyWorkoutExerciseSchema>;
 
-export const DailyWorkoutPlanSchema = z.object({
-  dateISO: IsoDateSchema,
-  revision: z.number().int().min(1),
-  title: z.string().trim().min(1).max(120),
-  focusSummary: z.string().trim().min(1).max(240),
-  estimatedMinutes: z.number().int().min(5).max(240),
-  cyclePhase: CyclePhaseIdSchema.optional(),
-  safetyBadges: z.array(z.string().trim().min(1).max(64)).max(12).default([]),
-  generatedBy: z.enum(['ai', 'user']),
-  generatedAt: IsoTimestampSchema,
-  reason: z.string().trim().min(1).max(400),
-  exercises: z.array(DailyWorkoutExerciseSchema).max(20),
-});
+export const DailyWorkoutPlanSchema = z
+  .object({
+    dateISO: IsoDateSchema,
+    revision: z.number().int().min(1),
+    title: z.string().trim().min(1).max(120),
+    focusSummary: z.string().trim().min(1).max(240),
+    estimatedMinutes: z.number().int().min(5).max(240),
+    cyclePhase: CyclePhaseIdSchema.optional(),
+    safetyBadges: z.array(z.string().trim().min(1).max(64)).max(12).default([]),
+    generatedBy: z.enum(['ai', 'user']),
+    generatedAt: IsoTimestampSchema,
+    reason: z.string().trim().min(1).max(400),
+    exercises: z.array(DailyWorkoutExerciseSchema).max(20),
+  })
+  .superRefine((plan, ctx) => {
+    const secretIssues = findSecretIssuesInPayload(plan, 'workoutPlan');
+    for (const issue of secretIssues) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `${issue.path}: ${issue.reason}`,
+      });
+    }
+  });
 
 export type DailyWorkoutPlan = z.infer<typeof DailyWorkoutPlanSchema>;
 
@@ -510,39 +520,59 @@ export const MealSlotSchema = z.object({
 
 export type MealSlot = z.infer<typeof MealSlotSchema>;
 
-export const DailyMealTimelineSchema = z.object({
-  dateISO: IsoDateSchema,
-  revision: z.number().int().min(1),
-  targetCalories: z.number().finite().min(0).max(12000),
-  targetCarbsG: z.number().finite().min(0).max(2000),
-  targetProteinG: z.number().finite().min(0).max(1000),
-  targetFatG: z.number().finite().min(0).max(1000),
-  slots: z.array(MealSlotSchema).max(12),
-  updatedAt: IsoTimestampSchema,
-  reason: z.string().max(400).optional(),
-});
+export const DailyMealTimelineSchema = z
+  .object({
+    dateISO: IsoDateSchema,
+    revision: z.number().int().min(1),
+    targetCalories: z.number().finite().min(0).max(12000),
+    targetCarbsG: z.number().finite().min(0).max(2000),
+    targetProteinG: z.number().finite().min(0).max(1000),
+    targetFatG: z.number().finite().min(0).max(1000),
+    slots: z.array(MealSlotSchema).max(12),
+    updatedAt: IsoTimestampSchema,
+    reason: z.string().max(400).optional(),
+  })
+  .superRefine((timeline, ctx) => {
+    const secretIssues = findSecretIssuesInPayload(timeline, 'mealTimeline');
+    for (const issue of secretIssues) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `${issue.path}: ${issue.reason}`,
+      });
+    }
+  });
 
 export type DailyMealTimeline = z.infer<typeof DailyMealTimelineSchema>;
 
-export const DietProfileSchema = z.object({
-  goalSummary: z.string().trim().min(1).max(240),
-  dailyCalories: z.number().finite().min(0).max(12000),
-  carbsG: z.number().finite().min(0).max(2000),
-  proteinG: z.number().finite().min(0).max(1000),
-  fatG: z.number().finite().min(0).max(1000),
-  preferredFoods: z.array(z.string().trim().min(1).max(80)).max(40).default([]),
-  avoidedFoods: z.array(z.string().trim().min(1).max(80)).max(40).default([]),
-  mealTimes: z
-    .array(
-      z
-        .string()
-        .regex(TIME_HHMM_REGEX, 'Expected HH:MM 24-hour time format'),
-    )
-    .max(12)
-    .default([]),
-  notes: z.string().max(600).optional(),
-  updatedAt: IsoTimestampSchema,
-});
+export const DietProfileSchema = z
+  .object({
+    goalSummary: z.string().trim().min(1).max(240),
+    dailyCalories: z.number().finite().min(0).max(12000),
+    carbsG: z.number().finite().min(0).max(2000),
+    proteinG: z.number().finite().min(0).max(1000),
+    fatG: z.number().finite().min(0).max(1000),
+    preferredFoods: z.array(z.string().trim().min(1).max(80)).max(40).default([]),
+    avoidedFoods: z.array(z.string().trim().min(1).max(80)).max(40).default([]),
+    mealTimes: z
+      .array(
+        z
+          .string()
+          .regex(TIME_HHMM_REGEX, 'Expected HH:MM 24-hour time format'),
+      )
+      .max(12)
+      .default([]),
+    notes: z.string().max(600).optional(),
+    updatedAt: IsoTimestampSchema,
+  })
+  .superRefine((profile, ctx) => {
+    const secretIssues = findSecretIssuesInPayload(profile, 'dietProfile');
+    for (const issue of secretIssues) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `${issue.path}: ${issue.reason}`,
+      });
+    }
+  });
 
 export type DietProfile = z.infer<typeof DietProfileSchema>;
 

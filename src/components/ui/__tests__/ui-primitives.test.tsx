@@ -3,7 +3,10 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  APP_TOASTER_MOBILE_OFFSET,
+  APP_TOASTER_OFFSET,
   AnimatedTabs,
+  AppToaster,
   BottomSheet,
   CollapsibleSection,
   NrsScale,
@@ -11,6 +14,7 @@ import {
   SegmentedChoice,
   SparklineChart,
   ToggleSwitch,
+  getNrsSeverityMeta,
 } from '../index';
 
 afterEach(() => {
@@ -219,5 +223,121 @@ describe('v3 UI primitives', () => {
     const barSvg = screen.getByRole('img', { name: '막대 차트' });
     expect(barSvg.querySelectorAll('rect')).toHaveLength(3);
     expect(barSvg.innerHTML).not.toContain('NaN');
+  });
+
+  it('allows intermediate typing in directInput NumberStepper and clamps on blur or Enter, plus guards non-finite value (M-2)', () => {
+    const onChange = vi.fn();
+    function Harness() {
+      const [val, setVal] = useState<number | null>(75);
+      return (
+        <NumberStepper
+          label="체중"
+          value={val}
+          step={0.5}
+          min={40}
+          max={150}
+          unit="kg"
+          allowDecimal={true}
+          directInput={true}
+          onChange={(next) => {
+            setVal(next);
+            onChange(next);
+          }}
+        />
+      );
+    }
+
+    render(<Harness />);
+    const input = screen.getByLabelText('체중') as HTMLInputElement;
+    fireEvent.focus(input);
+
+    // Typing '7' below min=40 stays '7' while typing instead of immediately clamping to 40
+    fireEvent.change(input, { target: { value: '7' } });
+    expect(input.value).toBe('7');
+    expect(onChange).not.toHaveBeenCalled();
+
+    // Continuing to '72.' keeps trailing decimal
+    fireEvent.change(input, { target: { value: '72.' } });
+    expect(input.value).toBe('72.');
+
+    // Typing '12' and blurring clamps to min=40
+    fireEvent.change(input, { target: { value: '12' } });
+    fireEvent.blur(input);
+    expect(onChange).toHaveBeenLastCalledWith(40);
+    expect(input.value).toBe('40');
+
+    // Typing '250' and pressing Enter clamps to max=150
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '250' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenLastCalledWith(150);
+    expect(input.value).toBe('150');
+
+    // Non-finite value in pad mode falls back safely to min without NaN
+    cleanup();
+    render(
+      <NumberStepper
+        label="중량"
+        value={Number.NaN}
+        min={20}
+        max={300}
+        step={2.5}
+        unitLabel="kg"
+        onChange={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByRole('button', { name: '중량 20kg, 직접 입력 열기' }),
+    ).toBeInTheDocument();
+  });
+
+  it('configures AppToaster mobile safe-area offsets and unstyled Tailwind classes (M-1)', () => {
+    expect(APP_TOASTER_OFFSET).toEqual({
+      top: 'max(12px, env(safe-area-inset-top, 12px))',
+    });
+    expect(APP_TOASTER_MOBILE_OFFSET).toEqual({
+      top: 'max(12px, env(safe-area-inset-top, 12px))',
+      left: 16,
+      right: 16,
+    });
+
+    const { container } = render(<AppToaster />);
+    expect(container.querySelector('section[aria-label*="Notifications"]')).toBeInTheDocument();
+  });
+
+  it('guards NaN in getNrsSeverityMeta and keeps SparklineChart bar width within slot width for dense series (L-2, L-4)', () => {
+    expect(getNrsSeverityMeta(Number.NaN).label).toBe('통증 없음');
+    expect(getNrsSeverityMeta(Number.POSITIVE_INFINITY).label).toBe('통증 없음');
+
+    const denseData = Array.from({ length: 60 }, (_, idx) => 70 + (idx % 5));
+    render(
+      <SparklineChart
+        data={denseData}
+        variant="bar"
+        ariaLabel="고밀도 바 차트"
+      />,
+    );
+    const svg = screen.getByRole('img', { name: '고밀도 바 차트' });
+    const rects = Array.from(svg.querySelectorAll('rect'));
+    expect(rects).toHaveLength(60);
+    const slotW = (240 - 20) / 60;
+    for (const rect of rects) {
+      const width = Number(rect.getAttribute('width'));
+      expect(width).toBeGreaterThan(0);
+      expect(width).toBeLessThanOrEqual(slotW);
+    }
+
+    // Clicking BottomSheet overlay should not invoke onClose twice
+    const onClose = vi.fn();
+    render(
+      <BottomSheet open={true} onClose={onClose} title="오버레이 테스트">
+        <p>내용</p>
+      </BottomSheet>,
+    );
+    const overlay = document.querySelector('[data-vaul-overlay]');
+    if (overlay) {
+      fireEvent.click(overlay);
+      expect(onClose.mock.calls.length).toBeLessThanOrEqual(1);
+    }
   });
 });
