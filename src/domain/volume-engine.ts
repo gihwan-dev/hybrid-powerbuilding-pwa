@@ -37,73 +37,125 @@ export const WEEKLY_VOLUME_TARGETS: Record<
 
 const MUSCLE_GROUP_SET = new Set<string>(MUSCLE_GROUP_ORDER);
 
-/**
- * Resolves a dynamic/PT exercise's muscle group label or exercise name into a
- * canonical `MuscleGroupId` so completed PT and custom workouts contribute to
- * weekly muscle volume summaries alongside static routine exercises.
- */
-export function resolveMuscleGroupId(
-  muscleGroup?: string,
-  exerciseName?: string,
-): MuscleGroupId | null {
-  const raw = muscleGroup?.trim().toLowerCase() ?? '';
-  if (raw && MUSCLE_GROUP_SET.has(raw)) {
+function classifyMuscleGroupLabel(raw: string): MuscleGroupId | null {
+  if (!raw || raw === 'custom' || raw === 'other' || raw === 'full_body') {
+    return null;
+  }
+  if (MUSCLE_GROUP_SET.has(raw)) {
     return raw as MuscleGroupId;
   }
-
-  const combined = `${raw} ${exerciseName?.trim().toLowerCase() ?? ''}`.trim();
-  if (!combined) return null;
-
   if (
-    /\b(back|lats?|rhomboids?|traps?|upper[_ -]?back|mid[_ -]?back)\b/.test(
-      combined,
-    ) ||
-    /등|광배|승모|풀다운|pulldown|로우|row|풀업|pull[\s_-]?up|친업|chin[\s_-]?up/.test(
-      combined,
-    )
-  ) {
-    return 'back';
-  }
-  if (
-    /\b(chest|pecs?|pectorals?)\b/.test(combined) ||
-    /가슴|흉근|벤치|bench|체스트|딥스|dip|플라이|fly|푸쉬업|push[\s_-]?up/.test(
-      combined,
-    )
-  ) {
-    return 'chest';
-  }
-  if (
-    /\b(posterior[_ -]?chain|hamstrings?|glutes?|hinge)\b/.test(combined) ||
-    /후면|햄스트링|둔근|엉덩이|데드리프트|deadlift|\brdl\b|힙\s*쓰러스트|hip\s*thrust|레그\s*컬|leg\s*curl/.test(
-      combined,
-    )
+    /\b(posterior[_ -]?chain|hamstrings?|glutes?|hinge)\b/.test(raw) ||
+    /후면|햄스트링|둔근|엉덩이/.test(raw)
   ) {
     return 'posterior_chain';
   }
   if (
-    /\b(quads?|quadriceps?|legs?|lower[_ -]?body)\b/.test(combined) ||
-    /하체|대퇴|허벅지|스쿼트|squat|레그\s*프레스|leg\s*press|레그\s*익스텐션|leg\s*extension|런지|lunge/.test(
-      combined,
-    )
+    /\b(quads?|quadriceps?|legs?|lower[_ -]?body)\b/.test(raw) ||
+    /하체|대퇴|허벅지/.test(raw)
   ) {
     return 'quads';
   }
   if (
-    /\b(shoulders?|delts?|arms?|biceps?|triceps?)\b/.test(combined) ||
-    /어깨|삼각근|팔|이두|삼두|숄더|사이드\s*레터럴|레터럴\s*레이즈|lateral\s*raise|컬|curl|트라이셉|오버헤드|\bohp\b/.test(
-      combined,
+    /\b(shoulders?|delts?|arms?|biceps?|triceps?|upper[_ -]?arms?)\b/.test(raw) ||
+    /어깨|삼각근|팔|이두|삼두|숄더/.test(raw)
+  ) {
+    return 'shoulders_arms';
+  }
+  if (/\b(chest|pecs?|pectorals?)\b/.test(raw) || /가슴|흉근|체스트/.test(raw)) {
+    return 'chest';
+  }
+  if (
+    /\b(back|lats?|rhomboids?|traps?|upper[_ -]?back|mid[_ -]?back)\b/.test(raw) ||
+    /등|광배|승모/.test(raw)
+  ) {
+    return 'back';
+  }
+  if (
+    /\b(core|abs?|functional|carry|conditioning)\b/.test(raw) ||
+    /코어|복근|기능성/.test(raw)
+  ) {
+    return 'functional_core';
+  }
+  return null;
+}
+
+function classifyExerciseNameToMuscleGroup(name: string): MuscleGroupId | null {
+  if (!name) return null;
+
+  // 1. Compound & disambiguated patterns first so e.g. "back squat" / "로우 바 스쿼트"
+  //    never fall into "back", and "rear delt fly" / "upright row" never fall into "chest" or "back".
+  if (
+    /레그\s*컬|leg\s*curl|햄스트링|hamstrings?|둔근|엉덩이|glutes?|힙\s*쓰러스트|hip\s*thrust|데드리프트|deadlift|\brdl\b|굿\s*모닝|good\s*morning|백\s*익스텐션|back\s*extension/.test(
+      name,
+    )
+  ) {
+    return 'posterior_chain';
+  }
+
+  if (
+    /스쿼트|squat|레그\s*프레스|leg\s*press|레그\s*익스텐션|leg\s*extension|런지|lunge|하체|대퇴|허벅지|\bquads?\b/.test(
+      name,
+    )
+  ) {
+    return 'quads';
+  }
+
+  if (
+    /리어\s*델트|rear\s*delt|후면\s*삼각근|업라이트\s*로우|upright\s*row|페이스\s*풀|face\s*pull|레터럴\s*레이즈|사이드\s*레터럴|lateral\s*raise|숄더|어깨|삼각근|\bshoulders?\b|\bdelts?\b|오버헤드|overhead|밀리터리|military|\bohp\b|이두|삼두|\bbiceps?\b|\btriceps?\b|푸쉬다운|pushdown|해머\s*컬|바벨\s*컬|덤벨\s*컬|프리처\s*컬|인클라인\s*컬|\bcurls?\b|컬\b|\barms?\b/.test(
+      name,
     )
   ) {
     return 'shoulders_arms';
   }
+
   if (
-    /\b(core|abs?|functional|carry|conditioning)\b/.test(combined) ||
-    /코어|복근|플랭크|plank|레그\s*레이즈|캐리|carry|파머스/.test(combined)
+    /가슴|흉근|벤치|bench|체스트|chest|pecs?|딥스|\bdips?\b|플라이|\bfly\b|푸쉬업|push[\s_-]?up/.test(
+      name,
+    )
+  ) {
+    return 'chest';
+  }
+
+  if (
+    /풀다운|pulldown|풀업|pull[\s_-]?up|친업|chin[\s_-]?up|로우|\brows?\b|등|광배|승모|\b(back|lats?|rhomboids?|traps?)\b/.test(
+      name,
+    )
+  ) {
+    return 'back';
+  }
+
+  if (
+    /코어|복근|플랭크|plank|레그\s*레이즈|leg\s*raise|캐리|carry|파머스|farmers|\b(core|abs?|functional)\b/.test(
+      name,
+    )
   ) {
     return 'functional_core';
   }
 
   return null;
+}
+
+/**
+ * Resolves a dynamic/PT exercise's muscle group label or exercise name into a
+ * canonical `MuscleGroupId` so completed PT and custom workouts contribute to
+ * weekly muscle volume summaries alongside static routine exercises.
+ *
+ * Classifies `muscleGroup` strictly first, falling back to `exerciseName` only
+ * when `muscleGroup` is omitted or unrecognized (such as `'custom'`).
+ */
+export function resolveMuscleGroupId(
+  muscleGroup?: string,
+  exerciseName?: string,
+): MuscleGroupId | null {
+  const rawMuscle = muscleGroup?.trim().toLowerCase() ?? '';
+  const fromMuscle = classifyMuscleGroupLabel(rawMuscle);
+  if (fromMuscle) {
+    return fromMuscle;
+  }
+
+  const rawName = exerciseName?.trim().toLowerCase() ?? '';
+  return classifyExerciseNameToMuscleGroup(rawName);
 }
 
 function roundVolumeSets(value: number): number {

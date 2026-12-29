@@ -11,7 +11,10 @@ import { toast } from 'sonner';
 import { OverlayScrollArea, triggerHapticLight } from '../../components/ui';
 import { useWorkoutStore } from '../../store/workout-store';
 import { A2UISurfaceSlot } from '../a2ui';
-import { sendCoachChatMessage } from '../coach/chat-service';
+import {
+  persistV3EntityToLocalHub,
+  sendCoachChatMessage,
+} from '../coach/chat-service';
 import type { CompletedDynamicWorkoutResult } from './DynamicWorkoutSession';
 
 export interface WorkoutCompleteViewProps {
@@ -41,6 +44,17 @@ export function WorkoutCompleteView({
     triggerHapticLight();
     setSelectedCondition(chip);
     updateLatestWorkoutNote(result.sessionId, `운동 후 컨디션: ${chip}`);
+    const updatedSession = useWorkoutStore
+      .getState()
+      .weightLogs.find((item) => item.id === result.sessionId);
+    if (updatedSession) {
+      persistV3EntityToLocalHub(
+        'workout_session',
+        updatedSession.id,
+        updatedSession,
+        updatedSession.updatedAt,
+      );
+    }
     toast.success(`운동 후 컨디션(${chip})을 기록했어요`);
   };
 

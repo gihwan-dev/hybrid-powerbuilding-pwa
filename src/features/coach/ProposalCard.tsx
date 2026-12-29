@@ -980,8 +980,8 @@ export function ProposalCard({
             </div>
 
             <ul className="divide-y divide-[#E5E8EB]/70 rounded-[14px] bg-[#F2F4F6] px-3 py-1.5 text-[13px]">
-              {completion.exercises.map((ex) => (
-                <li key={ex.exerciseId} className="space-y-0.5 py-2">
+              {completion.exercises.map((ex, idx) => (
+                <li key={`${ex.exerciseId}-${idx}`} className="space-y-0.5 py-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="min-w-0 truncate font-semibold text-[#191F28]">
                       {ex.name}

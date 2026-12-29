@@ -1111,24 +1111,31 @@ export function normalizeChatProposalsForReply(
       }
       case 'workout_log_completion': {
         let latestExistingTs: string | undefined;
+        let latestExistingMs = -Infinity;
+        const considerTs = (candidate: string | undefined): void => {
+          if (!candidate) return;
+          const ms = Date.parse(candidate);
+          if (Number.isFinite(ms) && ms > latestExistingMs) {
+            latestExistingMs = ms;
+            latestExistingTs = candidate;
+          }
+        };
         const workoutSnaps = db.listSnapshots('workout_session', {
           includeDeleted: true,
           limit: 100,
         });
         for (const snap of workoutSnaps) {
+          if (snap.deleted) {
+            considerTs(snap.updatedAt);
+            continue;
+          }
           const snapDate =
             snap.payload && typeof snap.payload.dateISO === 'string'
               ? snap.payload.dateISO
               : null;
           if (snapDate !== proposal.completion.dateISO) continue;
-          const candidateTs =
-            getSnapshotTimestamp(snap, 'updatedAt') ?? snap.updatedAt;
-          if (
-            !latestExistingTs ||
-            Date.parse(candidateTs) > Date.parse(latestExistingTs)
-          ) {
-            latestExistingTs = candidateTs;
-          }
+          considerTs(getSnapshotTimestamp(snap, 'updatedAt'));
+          considerTs(snap.updatedAt);
         }
         return {
           ...proposal,

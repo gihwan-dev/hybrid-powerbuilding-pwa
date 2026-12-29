@@ -2071,6 +2071,80 @@ process.stdout.write(JSON.stringify({
       ),
     ).toBe(true);
 
+    // 4. [L2] normalizeChatProposalsForReply considers both deleted tombstones and max(payload.updatedAt, snap.updatedAt)
+    db.recordLocalEvent(
+      {
+        eventId: 'evt_tombstone_workout_later',
+        entityType: 'workout_session',
+        entityKey: 'pt_workout_20261229_applied',
+        payload: null,
+        deleted: true,
+        clientUpdatedAt: '2026-12-29T12:00:00.000Z',
+      },
+      'hub-primary',
+      '2026-12-29T12:00:00.000Z',
+    );
+
+    const userMsgAfterTombstone: ChatMessage = {
+      messageId: 'msg_user_after_tombstone',
+      role: 'user',
+      text: '등 PT 기록 다시 반영해줘',
+      createdAt: '2026-12-29T11:50:00.000Z',
+      status: 'pending',
+    };
+    recordUserChatMessage(db, userMsgAfterTombstone);
+
+    const chatPipelineAfterTombstone = new AiChatPipeline({
+      db,
+      now: () => new Date('2026-12-29T11:55:00.000Z'),
+      cliRunner: async () => ({
+        stdout: JSON.stringify({
+          replyText: '등 PT 기록을 다시 정리했어요.',
+          proposals: [
+            {
+              kind: 'workout_log_completion',
+              proposalId: 'prop_after_tombstone',
+              summary: '등 PT 재반영',
+              completion: {
+                dateISO: '2026-12-29',
+                title: '등 PT 완료 기록',
+                sessionKind: 'pt',
+                mergeMode: 'replace',
+                exercises: [
+                  {
+                    exerciseId: 'lat_pulldown',
+                    name: '랫 풀다운',
+                    muscleGroup: 'back',
+                    sets: [{ setNumber: 1, weightKg: 45, reps: 10 }],
+                  },
+                ],
+                updatedAt: '2026-12-29T11:40:00.000Z',
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        durationMs: 10,
+      }),
+    });
+
+    const afterTombstoneRes = await chatPipelineAfterTombstone.replyToUserMessage(
+      userMsgAfterTombstone.messageId,
+      { dateISO: '2026-12-29' },
+    );
+    expect(afterTombstoneRes.ok).toBe(true);
+    const reissued = afterTombstoneRes.assistantMessage?.proposals?.[0];
+    expect(reissued?.kind).toBe('workout_log_completion');
+    if (reissued?.kind === 'workout_log_completion') {
+      expect(Date.parse(reissued.completion.updatedAt)).toBeGreaterThan(
+        Date.parse('2026-12-29T12:00:00.000Z'),
+      );
+    }
+
     db.close();
   });
 });

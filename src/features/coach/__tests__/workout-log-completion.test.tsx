@@ -13,8 +13,12 @@ import { toast } from 'sonner';
 import { AppToaster } from '../../../components/ui';
 import { getMondayIsoDate } from '../../../domain/fatigue-engine';
 import type { WeightSessionLog } from '../../../domain/types';
-import { calculateWeeklyMuscleVolume } from '../../../domain/volume-engine';
 import {
+  calculateWeeklyMuscleVolume,
+  resolveMuscleGroupId,
+} from '../../../domain/volume-engine';
+import {
+  HubLocalApiError,
   hubLocalClient,
   useHubDetectionStore,
 } from '../../../services/hub-local-client';
@@ -25,15 +29,19 @@ import {
 } from '../../../services/relay-sync-storage';
 import { getLocalTodayIso, useWorkoutStore } from '../../../store/workout-store';
 import { TodayView } from '../../today/TodayView';
+import { WorkoutCompleteView } from '../../workout/WorkoutCompleteView';
 import { WorkoutHistoryView } from '../../workout/WorkoutHistoryView';
 import { ProposalCard } from '../ProposalCard';
 import {
+  flushPendingLocalHubV3Ops,
+  persistV3EntityToLocalHub,
   resetV3EntityDeletionCache,
   stopAllHubPolling,
   syncLocalHubChatAndV3State,
 } from '../chat-service';
 import {
   formatCompletedExerciseSetsSummary,
+  prepareWorkoutLogCompletionForApply,
   resolveProposalApplyStatus,
 } from '../proposal-apply';
 
@@ -578,5 +586,429 @@ describe('workout_log_completion 7th proposal card, TodayView/History/Volume, me
           (ev.payload as { title?: string } | null)?.title === '등 PT 완료 기록',
       ),
     ).toBe(true);
+  });
+
+  it('H1: preserves monotonic Relay upsert and delete tombstone timestamps under mobile clock skew so Undo never resurrects on Relay pull or Hub poll', async () => {
+    const todayISO = getLocalTodayIso();
+    // Hub clock is ahead of mobile clock by 2 seconds
+    const hubAheadMs = Date.now() + 2_000;
+    let mobileNowMs = hubAheadMs - 2_000;
+    const hubProposalTs = new Date(hubAheadMs).toISOString();
+
+    saveRelaySyncConfig({
+      relayUrl: 'https://relay.example.test',
+      deviceId: 'dev_mobile_skew',
+      deviceToken: 'tok_mobile_skew_123456',
+      deviceName: 'Skewed Mobile',
+      pairedAt: `${todayISO}T05:00:00.000Z`,
+      enabled: true,
+    });
+    saveRelaySyncMeta({
+      lastServerSeq: 1,
+      initialPullCompleted: true,
+      syncedHashes: {},
+      entityUpdatedAt: {},
+      lastSyncAt: `${todayISO}T05:00:00.000Z`,
+      lastError: null,
+      needsRepairing: false,
+    });
+
+    const pushedLog: SyncEventInput[] = [];
+    let serverSeqCounter = 1;
+    let remotePullEvents: Array<{
+      eventId: string;
+      serverSeq: number;
+      deviceId: string;
+      entityType: 'workout_session';
+      entityKey: string;
+      payload: Record<string, unknown> | null;
+      deleted: boolean;
+      clientUpdatedAt: string;
+      receivedAt: string;
+    }> = [];
+
+    const manager = createRelaySyncManager({
+      store: useWorkoutStore,
+      nowMs: () => mobileNowMs,
+      isOnline: () => true,
+      client: {
+        claimPairingCode: vi.fn(),
+        pullEvents: vi.fn(async () => ({
+          events: remotePullEvents,
+          latestSeq: serverSeqCounter,
+          hasMore: false,
+        })),
+        pushEvents: vi.fn(async (_cfg, events: readonly SyncEventInput[]) => {
+          pushedLog.push(...events);
+          return {
+            acceptedCount: events.length,
+            duplicateCount: 0,
+            latestSeq: serverSeqCounter + events.length,
+            events: events.map((ev) => {
+              serverSeqCounter += 1;
+              return {
+                eventId: ev.eventId,
+                serverSeq: serverSeqCounter,
+                duplicate: false,
+              };
+            }),
+          };
+        }),
+        issueWsTicket: vi.fn(),
+      },
+    });
+
+    const proposal = buildBackPtProposal(
+      todayISO,
+      { proposalId: 'prop_clock_skew_1' },
+      { updatedAt: hubProposalTs },
+    );
+
+    render(<ProposalCard proposal={proposal} />);
+
+    // 1. Mobile applies proposal while mobile clock is 2s behind Hub
+    fireEvent.click(
+      screen.getByRole('button', { name: '운동 완료로 기록하기' }),
+    );
+    const appliedLog = useWorkoutStore.getState().weightLogs[0]!;
+    expect(Date.parse(appliedLog.updatedAt!)).toBeGreaterThan(hubAheadMs);
+
+    await manager.syncNow();
+    const upsertEvent = pushedLog.find(
+      (ev) => ev.entityType === 'workout_session' && !ev.deleted,
+    );
+    expect(upsertEvent).toBeDefined();
+    expect(Date.parse(upsertEvent!.clientUpdatedAt)).toBeGreaterThanOrEqual(
+      Date.parse(appliedLog.updatedAt!),
+    );
+
+    // 2. Mobile taps 1-tap Undo 1 second later (mobile clock STILL behind Hub/upsert timestamp!)
+    mobileNowMs += 1_000;
+    expect(mobileNowMs).toBeLessThan(Date.parse(upsertEvent!.clientUpdatedAt));
+
+    fireEvent.click(screen.getByRole('button', { name: '되돌리기' }));
+    expect(useWorkoutStore.getState().weightLogs).toHaveLength(0);
+
+    await manager.syncNow();
+    const deleteEvent = pushedLog.find(
+      (ev) => ev.entityType === 'workout_session' && ev.deleted === true,
+    );
+    expect(deleteEvent).toBeDefined();
+    // Delete tombstone MUST be strictly newer than the upsert timestamp despite slow mobile clock
+    expect(Date.parse(deleteEvent!.clientUpdatedAt)).toBeGreaterThan(
+      Date.parse(upsertEvent!.clientUpdatedAt),
+    );
+
+    // 3. Subsequent Relay pull echoing the older upsert MUST NOT resurrect the undone workout
+    serverSeqCounter += 1;
+    remotePullEvents = [
+      {
+        eventId: 'evt_echo_old_upsert',
+        serverSeq: serverSeqCounter,
+        deviceId: 'hub_1',
+        entityType: 'workout_session',
+        entityKey: appliedLog.id,
+        payload: appliedLog as unknown as Record<string, unknown>,
+        deleted: false,
+        clientUpdatedAt: upsertEvent!.clientUpdatedAt,
+        receivedAt: upsertEvent!.clientUpdatedAt,
+      },
+    ];
+    await manager.syncNow();
+    expect(useWorkoutStore.getState().weightLogs).toHaveLength(0);
+
+    // 4. Subsequent Hub poll returning stale snapshot MUST NOT resurrect the undone workout
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    vi.spyOn(hubLocalClient, 'getChatMessages').mockResolvedValue({
+      messages: [],
+    });
+    vi.spyOn(hubLocalClient, 'getV3State').mockResolvedValue({
+      dailyWorkoutPlans: {},
+      dailyMealTimelines: {},
+      dietProfile: null,
+      a2uiSurfaces: {},
+      dynamicFormSchemas: {},
+      recentDynamicRecords: [],
+      workoutSessions: [appliedLog],
+      deletedWorkoutSessions: [
+        {
+          sessionId: appliedLog.id,
+          deletedAt: deleteEvent!.clientUpdatedAt,
+        },
+      ],
+      lastPulledSeq: serverSeqCounter,
+    });
+    await act(async () => {
+      await syncLocalHubChatAndV3State('http://127.0.0.1:4318');
+    });
+    expect(useWorkoutStore.getState().weightLogs).toHaveLength(0);
+  });
+
+  it('M1: clamps append mergedDuration to 600 min, splits into a separate same-day session when exceeding 30 exercises, and drops non-retryable HTTP 400 Hub ops', async () => {
+    const todayISO = getLocalTodayIso();
+
+    // 1. Duration clamp at 600 min when total exercises <= 30
+    const longMorningLog: WeightSessionLog = {
+      id: 'long_am_1',
+      dateISO: todayISO,
+      dayKey: 'tue',
+      cycleWeek: 2,
+      title: '장시간 오전 세션',
+      durationMinutes: 420,
+      updatedAt: `${todayISO}T09:00:00.000Z`,
+      exercises: [
+        {
+          exerciseId: 'ex_1',
+          exerciseName: '벤치프레스',
+          role: 'top',
+          muscleGroup: 'chest',
+          usedAlternative: false,
+          sets: [
+            { setNumber: 1, weightKg: 80, actualReps: 5, rir: 2, completed: true },
+          ],
+        },
+      ],
+    };
+    const clampedPrepared = prepareWorkoutLogCompletionForApply(
+      [longMorningLog],
+      buildBackPtProposal(todayISO, {}, {
+        mergeMode: 'append',
+        durationMinutes: 300,
+        exercises: [
+          {
+            exerciseId: 'ex_2',
+            name: '랫 풀다운',
+            muscleGroup: 'back',
+            sets: [{ setNumber: 1, weightKg: 45, reps: 10 }],
+          },
+        ],
+      }).completion,
+      2,
+    );
+    expect(clampedPrepared.nextLog.id).toBe('long_am_1');
+    expect(clampedPrepared.nextLog.durationMinutes).toBe(600);
+    expect(clampedPrepared.nextLog.exercises).toHaveLength(2);
+
+    // 2. Exceeding 30 exercises splits into a separate same-day session without mutating existing log
+    const heavyExistingLog: WeightSessionLog = {
+      id: 'heavy_am_25',
+      dateISO: todayISO,
+      dayKey: 'tue',
+      cycleWeek: 2,
+      title: '기존 25종목 세션',
+      durationMinutes: 90,
+      updatedAt: `${todayISO}T10:00:00.000Z`,
+      exercises: Array.from({ length: 25 }, (_, idx) => ({
+        exerciseId: `existing_ex_${idx + 1}`,
+        exerciseName: `기존 종목 ${idx + 1}`,
+        role: 'accessory' as const,
+        muscleGroup: 'back',
+        usedAlternative: false,
+        sets: [
+          { setNumber: 1, weightKg: 30, actualReps: 10, rir: 2, completed: true },
+        ],
+      })),
+    };
+    useWorkoutStore.getState().upsertWeightSessionLog(heavyExistingLog);
+
+    const extra10Proposal = buildBackPtProposal(
+      todayISO,
+      { proposalId: 'prop_split_over_30' },
+      {
+        mergeMode: 'append',
+        title: '오후 추가 10종목',
+        durationMinutes: 50,
+        exercises: Array.from({ length: 10 }, (_, idx) => ({
+          exerciseId: `extra_ex_${idx + 1}`,
+          name: `추가 종목 ${idx + 1}`,
+          muscleGroup: 'back',
+          sets: [{ setNumber: 1, weightKg: 25, reps: 12 }],
+        })),
+      },
+    );
+
+    render(<ProposalCard proposal={extra10Proposal} />);
+    fireEvent.click(
+      screen.getByRole('button', { name: '운동 완료로 기록하기' }),
+    );
+
+    const logsAfterSplit = useWorkoutStore.getState().weightLogs;
+    expect(logsAfterSplit).toHaveLength(2);
+    expect(logsAfterSplit[0]?.id).toBe('heavy_am_25');
+    expect(logsAfterSplit[0]?.exercises).toHaveLength(25);
+    expect(logsAfterSplit[1]?.id).not.toBe('heavy_am_25');
+    expect(logsAfterSplit[1]?.exercises).toHaveLength(10);
+
+    // Undo removes ONLY the split session while leaving existing 25-exercise session intact
+    fireEvent.click(screen.getByRole('button', { name: '되돌리기' }));
+    expect(useWorkoutStore.getState().weightLogs).toHaveLength(1);
+    expect(useWorkoutStore.getState().weightLogs[0]?.id).toBe('heavy_am_25');
+
+    // 3. Non-retryable HTTP 400 Hub error discards the invalid op instead of retrying forever
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+    const upsert400Spy = vi
+      .spyOn(hubLocalClient, 'upsertV3Entity')
+      .mockRejectedValue(
+        new HubLocalApiError('Invalid workout_session payload', 400, 'validation_error'),
+      );
+
+    persistV3EntityToLocalHub(
+      'workout_session',
+      'bad_session_400',
+      { id: 'bad_session_400', updatedAt: `${todayISO}T12:00:00.000Z` },
+      `${todayISO}T12:00:00.000Z`,
+    );
+    await flushPendingLocalHubV3Ops('http://127.0.0.1:4318');
+    expect(upsert400Spy).toHaveBeenCalledTimes(1);
+    expect(
+      localStorage.getItem('liftlog-hub-local-pending-v3-ops-v1'),
+    ).toBeNull();
+
+    // Subsequent flush does NOT retry the discarded HTTP 400 op
+    await flushPendingLocalHubV3Ops('http://127.0.0.1:4318');
+    expect(upsert400Spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('M2: classifies muscleGroup strictly before exerciseName fallback and disambiguates compound exercise names', () => {
+    // Explicit muscleGroup always takes priority over exerciseName keywords
+    expect(resolveMuscleGroupId('shoulders', '덤벨 로우')).toBe('shoulders_arms');
+    expect(resolveMuscleGroupId('어깨', '업라이트 로우')).toBe('shoulders_arms');
+    expect(resolveMuscleGroupId('quads', '백 스쿼트')).toBe('quads');
+    expect(resolveMuscleGroupId('chest', '케이블 플라이')).toBe('chest');
+
+    // Fallback to exerciseName only when muscleGroup is missing or 'custom'
+    expect(resolveMuscleGroupId('custom', 'Back Squat')).toBe('quads');
+    expect(resolveMuscleGroupId(undefined, '로우 바 스쿼트')).toBe('quads');
+    expect(resolveMuscleGroupId('custom', 'Rear Delt Fly')).toBe('shoulders_arms');
+    expect(resolveMuscleGroupId('custom', '리어 델트 플라이')).toBe(
+      'shoulders_arms',
+    );
+    expect(resolveMuscleGroupId('custom', '업라이트 로우')).toBe(
+      'shoulders_arms',
+    );
+    expect(resolveMuscleGroupId(undefined, 'Upright Row')).toBe(
+      'shoulders_arms',
+    );
+    expect(resolveMuscleGroupId('custom', '라잉 레그 컬')).toBe(
+      'posterior_chain',
+    );
+    expect(resolveMuscleGroupId('custom', '스트레이트 암 풀다운')).toBe('back');
+    expect(resolveMuscleGroupId('custom', '원암 덤벨 로우')).toBe('back');
+  });
+
+  it('L1 & L2: persists WorkoutCompleteView condition note to local Hub and renders duplicate exerciseIds in ProposalCard without React key warnings', () => {
+    const todayISO = getLocalTodayIso();
+    useHubDetectionStore.getState().setDetection({
+      detected: true,
+      baseUrl: 'http://127.0.0.1:4318',
+    });
+
+    const baseLog: WeightSessionLog = {
+      id: 'dyn_session_complete_1',
+      dateISO: todayISO,
+      dayKey: 'tue',
+      cycleWeek: 2,
+      title: '오늘의 상체',
+      sessionKind: 'ai_dynamic',
+      durationMinutes: 45,
+      updatedAt: `${todayISO}T10:00:00.000Z`,
+      exercises: [
+        {
+          exerciseId: 'incline_press',
+          exerciseName: '인클라인 덤벨 프레스',
+          role: 'accessory',
+          muscleGroup: 'chest',
+          usedAlternative: false,
+          sets: [
+            { setNumber: 1, weightKg: 24, actualReps: 10, rir: 2, completed: true },
+          ],
+        },
+      ],
+    };
+    useWorkoutStore.getState().upsertWeightSessionLog(baseLog);
+
+    const upsertSpy = vi
+      .spyOn(hubLocalClient, 'upsertV3Entity')
+      .mockResolvedValue({
+        ok: true,
+        ignored: false,
+        entityType: 'workout_session',
+        entityKey: baseLog.id,
+        updatedAt: `${todayISO}T10:05:00.000Z`,
+      });
+
+    const { unmount } = render(
+      <WorkoutCompleteView
+        result={{
+          sessionId: baseLog.id,
+          dateISO: todayISO,
+          title: baseLog.title,
+          durationMinutes: 45,
+          tonnageKg: 240,
+          completedExercises: 1,
+          totalExercises: 1,
+          completedSets: 1,
+          topSetHighlight: '인클라인 덤벨 프레스 24kg 10회',
+          safetyBadges: [],
+          reason: '테스트 완료',
+        }}
+        onBackHome={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '매우 좋음' }));
+    expect(upsertSpy).toHaveBeenCalledWith(
+      'http://127.0.0.1:4318',
+      expect.objectContaining({
+        entityType: 'workout_session',
+        entityKey: baseLog.id,
+        payload: expect.objectContaining({
+          id: baseLog.id,
+          note: '운동 후 컨디션: 매우 좋음',
+        }),
+      }),
+    );
+    unmount();
+
+    // L2: duplicate exerciseId in workout_log_completion renders with zero React key warnings
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const dupExerciseProposal = buildBackPtProposal(
+      todayISO,
+      { proposalId: 'prop_dup_ex_id' },
+      {
+        exercises: [
+          {
+            exerciseId: 'cable_row',
+            name: '케이블 로우 (와이드)',
+            muscleGroup: 'back',
+            sets: [{ setNumber: 1, weightKg: 40, reps: 12 }],
+          },
+          {
+            exerciseId: 'cable_row',
+            name: '케이블 로우 (내로우)',
+            muscleGroup: 'back',
+            sets: [{ setNumber: 1, weightKg: 45, reps: 10 }],
+          },
+        ],
+      },
+    );
+
+    render(<ProposalCard proposal={dupExerciseProposal} />);
+    expect(screen.getByText('케이블 로우 (와이드)')).toBeInTheDocument();
+    expect(screen.getByText('케이블 로우 (내로우)')).toBeInTheDocument();
+    const keyWarnings = consoleErrorSpy.mock.calls.filter((args) =>
+      args.some(
+        (arg) => typeof arg === 'string' && arg.includes('same key'),
+      ),
+    );
+    expect(keyWarnings).toHaveLength(0);
   });
 });

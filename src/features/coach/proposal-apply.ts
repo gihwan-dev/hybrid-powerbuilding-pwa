@@ -37,6 +37,8 @@ export interface ProposalStatusContext {
 }
 
 const MAX_MEAL_SLOTS = 12;
+const MAX_WORKOUT_SESSION_EXERCISES = 30;
+const MAX_WORKOUT_SESSION_DURATION_MINUTES = 600;
 
 /**
  * Produces an ISO timestamp strictly greater than every valid previous timestamp
@@ -587,41 +589,85 @@ export function prepareWorkoutLogCompletionForApply(
 
   if (completion.mergeMode === 'append' && previousLogsForDate.length > 0) {
     const targetLog = previousLogsForDate[previousLogsForDate.length - 1]!;
-    const mergedExercises = [
-      ...targetLog.exercises,
-      ...deduplicateAppendedExerciseIds(targetLog.exercises, incomingExercises),
-    ];
-    const mergedTitle =
-      targetLog.title.trim() === trimmedTitle
-        ? targetLog.title.trim()
-        : `${targetLog.title.trim()} + ${trimmedTitle}`.slice(0, 120);
-    const mergedDuration =
-      targetLog.durationMinutes !== undefined ||
+    if (
+      targetLog.exercises.length + incomingExercises.length <=
+      MAX_WORKOUT_SESSION_EXERCISES
+    ) {
+      const mergedExercises = [
+        ...targetLog.exercises,
+        ...deduplicateAppendedExerciseIds(targetLog.exercises, incomingExercises),
+      ];
+      const mergedTitle =
+        targetLog.title.trim() === trimmedTitle
+          ? targetLog.title.trim()
+          : `${targetLog.title.trim()} + ${trimmedTitle}`.slice(0, 120);
+      const mergedDuration =
+        targetLog.durationMinutes !== undefined ||
+        completion.durationMinutes !== undefined
+          ? Math.min(
+              MAX_WORKOUT_SESSION_DURATION_MINUTES,
+              Math.max(
+                1,
+                (targetLog.durationMinutes ?? 0) +
+                  (completion.durationMinutes ?? 0),
+              ),
+            )
+          : undefined;
+      const mergedNote = [targetLog.note?.trim(), trimmedNote]
+        .filter((part): part is string => Boolean(part))
+        .join('\n')
+        .slice(0, 600);
+
+      const nextLog: WeightSessionLog = {
+        ...targetLog,
+        title: mergedTitle,
+        sessionKind: targetLog.sessionKind ?? completion.sessionKind,
+        ...(mergedDuration !== undefined
+          ? { durationMinutes: mergedDuration }
+          : {}),
+        ...(mergedNote ? { note: mergedNote } : {}),
+        updatedAt: nextUpdatedAt,
+        exercises: mergedExercises,
+      };
+
+      return {
+        nextLog,
+        removeSessionIds: [],
+        previousLogsForDate: [targetLog],
+      };
+    }
+
+    // Exceeding the 30-exercise per-session sync limit splits into a separate
+    // same-day session so existing records stay intact and sync validation passes.
+    const splitSessionId = createId(
+      completion.sessionKind === 'pt' ? 'pt_workout' : 'chat_workout',
+    );
+    const clampedDuration =
       completion.durationMinutes !== undefined
-        ? Math.max(
-            1,
-            (targetLog.durationMinutes ?? 0) + (completion.durationMinutes ?? 0),
+        ? Math.min(
+            MAX_WORKOUT_SESSION_DURATION_MINUTES,
+            Math.max(1, completion.durationMinutes),
           )
         : undefined;
-    const mergedNote = [targetLog.note?.trim(), trimmedNote]
-      .filter((part): part is string => Boolean(part))
-      .join('\n')
-      .slice(0, 600);
-
-    const nextLog: WeightSessionLog = {
-      ...targetLog,
-      title: mergedTitle,
-      sessionKind: targetLog.sessionKind ?? completion.sessionKind,
-      ...(mergedDuration !== undefined ? { durationMinutes: mergedDuration } : {}),
-      ...(mergedNote ? { note: mergedNote } : {}),
+    const splitLog: WeightSessionLog = {
+      id: splitSessionId,
+      dateISO: completion.dateISO,
+      dayKey,
+      cycleWeek,
+      title: trimmedTitle,
+      sessionKind: completion.sessionKind,
+      ...(clampedDuration !== undefined
+        ? { durationMinutes: clampedDuration }
+        : {}),
+      ...(trimmedNote ? { note: trimmedNote } : {}),
       updatedAt: nextUpdatedAt,
-      exercises: mergedExercises,
+      exercises: incomingExercises,
     };
 
     return {
-      nextLog,
+      nextLog: splitLog,
       removeSessionIds: [],
-      previousLogsForDate: [targetLog],
+      previousLogsForDate: [],
     };
   }
 
@@ -636,6 +682,13 @@ export function prepareWorkoutLogCompletionForApply(
     previousLogsForDate.length > 1
       ? previousLogsForDate.slice(0, -1).map((log) => log.id)
       : [];
+  const clampedDuration =
+    completion.durationMinutes !== undefined
+      ? Math.min(
+          MAX_WORKOUT_SESSION_DURATION_MINUTES,
+          Math.max(1, completion.durationMinutes),
+        )
+      : undefined;
 
   const nextLog: WeightSessionLog = {
     id: sessionId,
@@ -644,8 +697,8 @@ export function prepareWorkoutLogCompletionForApply(
     cycleWeek,
     title: trimmedTitle,
     sessionKind: completion.sessionKind,
-    ...(completion.durationMinutes !== undefined
-      ? { durationMinutes: completion.durationMinutes }
+    ...(clampedDuration !== undefined
+      ? { durationMinutes: clampedDuration }
       : {}),
     ...(trimmedNote ? { note: trimmedNote } : {}),
     updatedAt: nextUpdatedAt,

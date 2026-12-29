@@ -7,6 +7,7 @@ import type {
 } from '@liftlog/sync-protocol';
 import { toast } from 'sonner';
 import {
+  HubLocalApiError,
   hubLocalClient,
   useHubDetectionStore,
   type HubAiRunRecord,
@@ -235,8 +236,18 @@ function scheduleSerializedLocalHubV3Flush(
           break;
         }
         // A newer coalesced op arrived while in flight; continue flushing sequentially
-      } catch {
-        // Retain pending op in memory + localStorage for retry on next syncLocalHubChatAndV3State
+      } catch (error) {
+        if (error instanceof HubLocalApiError && error.status === 400) {
+          // Non-retryable HTTP 400 validation error: drop this op so the queue
+          // never loops indefinitely, while still flushing any newer coalesced op.
+          clearPendingLocalHubV3OpIfMatching(compositeKey, op.opId);
+          const latest = pendingLocalHubV3Ops.get(compositeKey);
+          if (latest && latest.opId !== op.opId) {
+            continue;
+          }
+          break;
+        }
+        // Retain transient/network errors in memory + localStorage for retry on next syncLocalHubChatAndV3State
         break;
       }
     }
