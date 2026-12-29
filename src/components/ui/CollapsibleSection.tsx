@@ -68,7 +68,7 @@ export function CollapsibleSection({
         />
       </Collapsible.Trigger>
 
-      <Collapsible.Panel className="overflow-hidden transition-all duration-200">
+      <Collapsible.Panel className="overflow-hidden transition-opacity duration-200">
         <div className="border-t border-[#F2F4F6] px-4 pt-3 pb-4">
           {children}
         </div>

@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { OverlayScrollArea, showToast } from '../../components/ui';
+import { FullHeightPage, OverlayScrollArea, showToast } from '../../components/ui';
 import { ensureHubActiveRunPolling } from '../coach/chat-service';
 import {
   ALLOWED_HUB_AI_PROVIDERS,
@@ -590,25 +590,28 @@ export function HubView({ onOpenSettings }: HubViewProps) {
 
   if (!detected || !baseUrl) {
     return (
-      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
-        <header className="flex shrink-0 items-center justify-between gap-2">
-          <div>
-            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-              허브 관리
-            </h1>
-            <p className="mt-0.5 text-[13px] font-medium text-[#4E5968]">
-              로컬 데스크톱 허브 상태와 개인 AI 코칭을 관리해요
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="설정 열기"
-            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] lg:hidden"
-          >
-            <Settings className="h-5 w-5" aria-hidden="true" />
-          </button>
-        </header>
+      <FullHeightPage
+        header={
+          <header className="flex items-center justify-between gap-2">
+            <div>
+              <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+                허브 관리
+              </h1>
+              <p className="mt-0.5 text-[13px] font-medium text-[#4E5968]">
+                로컬 데스크톱 허브 상태와 개인 AI 코칭을 관리해요
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="설정 열기"
+              className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] lg:hidden"
+            >
+              <Settings className="h-5 w-5" aria-hidden="true" />
+            </button>
+          </header>
+        }
+      >
 
         <section
           aria-label="데스크톱 허브 안내"
@@ -655,7 +658,7 @@ export function HubView({ onOpenSettings }: HubViewProps) {
             <span>모바일 Relay 페어링 설정 열기</span>
           </button>
         </section>
-      </main>
+      </FullHeightPage>
     );
   }
 
@@ -664,41 +667,46 @@ export function HubView({ onOpenSettings }: HubViewProps) {
   const totalEventsCount = status?.totalSyncEvents ?? status?.lastPulledSeq ?? 0;
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-5 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-            허브 관리
-          </h1>
-          <p className="mt-0.5 text-[13px] font-medium text-[#4E5968]">
-            데스크톱 허브 동기화, 모바일 기기 페어링, 개인 AI 코칭 실행을 한곳에서 제어해요
-          </p>
-        </div>
+    <FullHeightPage
+      className="gap-5"
+      bodyClassName="gap-5"
+      header={
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+              허브 관리
+            </h1>
+            <p className="mt-0.5 text-[13px] font-medium text-[#4E5968]">
+              데스크톱 허브 동기화, 모바일 기기 페어링, 개인 AI 코칭 실행을 한곳에서 제어해요
+            </p>
+          </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={isLoading}
-            onClick={() => void refreshHubData({ forceStatusFetch: true })}
-            className="inline-flex min-h-12 cursor-pointer items-center gap-1.5 rounded-full bg-white px-4 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
-          >
-            <RefreshCw
-              className={`h-4 w-4 shrink-0 text-[#1B64DA] ${isLoading ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>상태 새로고침</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => void refreshHubData({ forceStatusFetch: true })}
+              className="inline-flex min-h-12 cursor-pointer items-center gap-1.5 rounded-full bg-white px-4 text-[13px] font-bold text-[#191F28] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 disabled:opacity-50 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6]"
+            >
+              <RefreshCw
+                className={`h-4 w-4 shrink-0 text-[#1B64DA] ${isLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>상태 새로고침</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="설정 열기"
-            className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] lg:hidden"
-          >
-            <Settings className="h-5 w-5" aria-hidden="true" />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="설정 열기"
+              className="inline-flex min-h-12 min-w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#E5E8EB]/60 active:scale-[0.97] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3182F6] lg:hidden"
+            >
+              <Settings className="h-5 w-5" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+      }
+    >
 
       {hubError ? (
         <p
@@ -1280,6 +1288,6 @@ export function HubView({ onOpenSettings }: HubViewProps) {
         </OverlayScrollArea>
       </div>
       </OverlayScrollArea>
-    </main>
+    </FullHeightPage>
   );
 }

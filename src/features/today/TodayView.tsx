@@ -13,6 +13,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import {
   BottomSheet,
+  FullHeightPage,
   OverlayScrollArea,
   SparklineChart,
   triggerHapticLight,
@@ -279,59 +280,63 @@ export function TodayView({
 
   return (
     <>
-      <main className="mx-auto w-full max-w-md space-y-4 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(9.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
-        <header className="flex shrink-0 items-start justify-between gap-3">
-          <div className="space-y-1.5">
-            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-              {formatTodayHeading(todayISO)}
-            </h1>
-            <button
-              type="button"
-              onClick={() => {
-                triggerHapticLight();
-                setIsCycleConsultOpen(true);
-              }}
-              className="inline-flex cursor-pointer items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
-            >
-              {cycleBadgeText}
-            </button>
-          </div>
+      <FullHeightPage
+        hasFloatingBottomBar
+        header={
+          <header className="flex items-start justify-between gap-3">
+            <div className="space-y-1.5">
+              <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+                {formatTodayHeading(todayISO)}
+              </h1>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHapticLight();
+                  setIsCycleConsultOpen(true);
+                }}
+                className="inline-flex cursor-pointer items-center whitespace-nowrap rounded-full bg-[#E8F3FF] px-3 py-1 text-[12px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
+              >
+                {cycleBadgeText}
+              </button>
+            </div>
 
-          {isDesktop ? (
-            <button
-              type="button"
-              disabled={isGeneratingWorkout}
-              onClick={() => void handleGenerateWorkout()}
-              className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
-            >
-              {isGeneratingWorkout ? (
-                <>
-                  <Loader2
-                    className="h-4 w-4 shrink-0 animate-spin"
-                    aria-hidden="true"
-                  />
-                  <span className="tabular-nums">
-                    AI가 오늘 운동을 만들고 있어요 ({workoutElapsed}초)
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-4 w-4" aria-hidden="true" />
-                  <span>오늘 운동 새로 생성</span>
-                </>
-              )}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              aria-label="설정 열기"
-              className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E5E8EB]/60"
-            >
-              <Settings className="h-5 w-5" aria-hidden="true" />
-            </button>
-          )}
-        </header>
+            {isDesktop ? (
+              <button
+                type="button"
+                disabled={isGeneratingWorkout}
+                onClick={() => void handleGenerateWorkout()}
+                className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[14px] bg-[#0064FF] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#1B64DA] disabled:cursor-not-allowed disabled:opacity-70"
+              >
+                {isGeneratingWorkout ? (
+                  <>
+                    <Loader2
+                      className="h-4 w-4 shrink-0 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span className="tabular-nums">
+                      AI가 오늘 운동을 만들고 있어요 ({workoutElapsed}초)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>오늘 운동 새로 생성</span>
+                  </>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                aria-label="설정 열기"
+                className="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white text-[#4E5968] shadow-[0_1px_2px_rgba(25,31,40,0.05)] transition-colors hover:bg-[#E5E8EB]/60"
+              >
+                <Settings className="h-5 w-5" aria-hidden="true" />
+              </button>
+            )}
+          </header>
+        }
+      >
 
         <OverlayScrollArea
           orientation="vertical"
@@ -984,7 +989,7 @@ export function TodayView({
           </section>
         ) : null}
         </OverlayScrollArea>
-      </main>
+      </FullHeightPage>
 
       {!isDesktop && !isWorkoutOverlayActive ? (
         <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] z-20 px-4">

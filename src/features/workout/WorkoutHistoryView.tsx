@@ -1,6 +1,6 @@
 import { Calendar, Clock, Dumbbell } from 'lucide-react';
 import { useMemo } from 'react';
-import { OverlayScrollArea } from '../../components/ui';
+import { FullHeightPage, OverlayScrollArea } from '../../components/ui';
 import { useWorkoutStore } from '../../store/workout-store';
 
 export interface WorkoutHistoryViewProps {
@@ -16,24 +16,28 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
   );
 
   return (
-    <main className="mx-auto w-full max-w-md space-y-5 px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] lg:flex lg:h-full lg:min-h-0 lg:max-w-none lg:flex-col lg:gap-5 lg:space-y-0 lg:overflow-hidden lg:px-7 lg:py-6">
-      <header className="flex shrink-0 items-center justify-between gap-2">
-        <div>
-          <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
-            운동 기록
-          </h1>
-          <p className="mt-0.5 text-[13px] font-medium text-[#6B7684]">
-            완료한 세션의 볼륨과 세트 기록을 확인해요
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={onGoToday}
-          className="min-h-10 shrink-0 cursor-pointer whitespace-nowrap rounded-[12px] bg-[#E8F3FF] px-3.5 text-[13px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
-        >
-          오늘 타임라인
-        </button>
-      </header>
+    <FullHeightPage
+      className="gap-5"
+      header={
+        <header className="flex items-center justify-between gap-2">
+          <div>
+            <h1 className="text-[22px] font-bold tracking-tight text-[#191F28] lg:text-[26px]">
+              운동 기록
+            </h1>
+            <p className="mt-0.5 text-[13px] font-medium text-[#6B7684]">
+              완료한 세션의 볼륨과 세트 기록을 확인해요
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onGoToday}
+            className="min-h-10 shrink-0 cursor-pointer whitespace-nowrap rounded-[12px] bg-[#E8F3FF] px-3.5 text-[13px] font-bold text-[#0064FF] transition-colors hover:bg-[#D5E8FF]"
+          >
+            오늘 타임라인
+          </button>
+        </header>
+      }
+    >
 
       {sortedLogs.length === 0 ? (
         <section className="space-y-3 rounded-[20px] bg-white p-6 text-center shadow-[0_2px_10px_rgba(25,31,40,0.04)] lg:flex lg:flex-1 lg:flex-col lg:items-center lg:justify-center">
@@ -122,6 +126,6 @@ export function WorkoutHistoryView({ onGoToday }: WorkoutHistoryViewProps) {
           })}
         </OverlayScrollArea>
       )}
-    </main>
+    </FullHeightPage>
   );
 }

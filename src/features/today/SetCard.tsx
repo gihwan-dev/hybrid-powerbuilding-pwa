@@ -46,8 +46,8 @@ function formatPlateGuide(weightKg: number): string {
 function sanitizeSummary(summary: string | null): string | null {
   if (!summary) return null;
   return summary
-    .replace(/\s*·\s*RIR\s+([0-9.]+)/g, ' (RIR $1)')
-    .replace(/[·—]/g, ' ')
+    .replace(/\s*\u00B7\s*RIR\s+([0-9.]+)/g, ' (RIR $1)')
+    .replace(/[\u00B7\u2014]/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }

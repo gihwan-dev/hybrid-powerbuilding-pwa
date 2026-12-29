@@ -1,6 +1,7 @@
 export * from './ai-coach';
 export * from './ai-plan';
 export * from './body-metrics';
+export * from './date-utils';
 export * from './demo-seed';
 export * from './e1rm-engine';
 export * from './fatigue-engine';
