@@ -46,7 +46,7 @@
 
 ---
 
-## 실제 화면으로 보는 3가지 장면
+## 실제 화면으로 보는 4가지 장면
 
 ### 눈 뜨면 오늘 운동과 식단이 이미 와 있습니다
 
@@ -217,7 +217,7 @@ npm run lint:harness
 
 ## 시스템 아키텍처
 
-오프라인 우선 클라이언트(PWA / Capacitor Android), Cloudflare Workers Relay, Mac 로컬 데스크톱 허브(Node 24 + SQLite + 개인 AI CLI)의 3-Tier 구조로 동작합니다.
+스마트폰 앱과 데스크톱 웹, 클라우드 중계 서버, Mac 로컬 허브가 실시간으로 연결되는 3-Tier 구조입니다.
 
 ```mermaid
 flowchart TB
