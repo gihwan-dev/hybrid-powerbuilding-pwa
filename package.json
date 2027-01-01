@@ -19,10 +19,10 @@
     "check:all": "npm run lint:harness && npm run typecheck:all && npm run test:all && npm run build && npm run build -w @liftlog/hub"
   },
   "dependencies": {
-    "@assistant-ui/react": "^0.16.0",
+    "@assistant-ui/react": "^0.16.1",
     "@base-ui/react": "^1.10.0",
-    "@capacitor/android": "^7.6.10",
-    "@capacitor/core": "^7.6.10",
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
     "@capacitor/haptics": "^7.0.5",
     "@capacitor/status-bar": "^7.0.6",
     "@capgo/capacitor-updater": "^7.54.14",
@@ -37,19 +37,19 @@
     "use-stick-to-bottom": "^1.1.6",
     "vaul": "^1.1.2",
     "zod": "^3.24.0",
-    "zustand": "^5.0.0"
+    "zustand": "^5.1.1"
   },
   "devDependencies": {
-    "@capacitor/cli": "^7.6.10",
+    "@capacitor/cli": "^7.6.11",
     "@tailwindcss/vite": "^4.0.0",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.2.0",
-    "@types/node": "^26.6.6",
-    "@types/react": "^19.0.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "jsdom": "^26.0.0",
-    "playwright": "^1.51.0",
+    "playwright": "^1.66.1",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",
     "vite": "^6.1.0",
